@@ -8,7 +8,7 @@
      3. No timer, retry or "auto" anything ever sends. A failed send is reported, never repeated.
      4. The private key never leaves the phone: it is generated non-extractable and only signs. */
 'use strict';
-const BUILD = 'v55';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
+const BUILD = 'v56';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
 
 // ---------------------------------------------------------------------------
 // 1. Service worker. Without this, a dead tailnet shows Safari's error page and
@@ -1708,7 +1708,7 @@ function newProjectForm(box, focusIt) {
 }
 
 // ---- Existing folder: a folder you already have, opened as a herdr project. The host lists the folders in ~/Projects that herdr has no
-// terminal in (newest conversation first); you pick Claude or Codex, resume or fresh, and see the exact command. Nothing is created.
+// terminal in (newest conversation first); you pick Claude, Codex or Antigravity, resume or fresh, and see the exact command. Nothing is created.
 function existingFolderPicker(box) {
   const local = () => (S.hello && S.hello.name) || '';
   let mode = store.get('shepr.openmode', 'continue') === 'fresh' ? 'fresh' : 'continue';
@@ -1735,10 +1735,10 @@ function existingFolderPicker(box) {
       const r = el('div', 'hrow wake'); r.dataset.dir = it.dir;
       const meta = el('div', 'meta'), tt = el('div', 'ttl');
       tt.append(it.dir); if (it.git) tt.append(el('span', 'exgit', 'git'));
-      const seen = [it.claude ? 'Claude ' + agoText(it.claude) : '', it.codex ? 'Codex ' + agoText(it.codex) : ''].filter(Boolean).join(' · ');
+      const seen = START_AGENTS.filter(([ag]) => it[ag]).map(([ag, name]) => name + ' ' + agoText(it[ag])).join(' · ');
       meta.append(tt, el('div', 'sub', seen || 'No conversations yet'));
       r.append(meta);
-      [['claude', 'Claude'], ['codex', 'Codex']].forEach(([agent, name]) => {
+      START_AGENTS.forEach(([agent, name]) => {
         const b = btn(name, 'mini-btn', () => prepare({ kind: 'open_folder', host: local(), dir: it.dir, mode, agent }));
         if (mode === 'continue' && !it[agent]) { b.disabled = true; b.title = 'no ' + name + ' conversation here to resume'; }   // resuming needs something to resume
         r.append(b);
@@ -1753,6 +1753,9 @@ function existingFolderPicker(box) {
     .catch((e) => { list.textContent = ''; list.append(el('div', 'empty', 'Could not list folders: ' + e.message)); });
 }
 
+// The agents Shepr can start, as herdr names them, with the name shown on their button. herdr calls Antigravity "agy".
+const START_AGENTS = [['claude', 'Claude'], ['codex', 'Codex'], ['agy', 'Antigravity']];
+const agentName = (a) => (START_AGENTS.find(([k]) => k === a) || [a, a])[1];
 // ---- wake a PROJECT: start Claude in a terminal that has no agent in it. Pick, then confirm the exact command.
 const agoText = (ts) => {
   const s = Math.max(0, Math.floor(Date.now() / 1000 - ts));
@@ -1763,7 +1766,7 @@ function openAsleep() {
   const box = el('div');
   box.style.cssText = 'display:flex;flex-direction:column;min-height:0';
   box.append(el('h3', null, 'Wake a project'),
-             el('div', 'sub', 'Starts Claude or Codex in that project’s terminal. You see the exact command before anything runs.'));
+             el('div', 'sub', 'Starts Claude, Codex or Antigravity in that project’s terminal. You see the exact command before anything runs.'));
   let mode = store.get('shepr.wakemode', 'continue') === 'fresh' ? 'fresh' : 'continue';
   const seg = el('div', 'seg');
   const bR = btn('Resume last', 'mini-btn', () => setMode('continue')), bN = btn('Fresh session', 'mini-btn', () => setMode('fresh'));
@@ -1788,15 +1791,17 @@ function openAsleep() {
     hits.slice(0, 80).forEach((it) => {
       const r = el('div', 'hrow wake');
       const meta = el('div', 'meta');
-      const seen = [it.claude ? 'Claude ' + agoText(it.claude) : '', it.codex ? 'Codex ' + agoText(it.codex) : ''].filter(Boolean).join(' · ');
+      const seen = START_AGENTS.filter(([ag]) => it[ag]).map(([ag, name]) => name + ' ' + agoText(it[ag])).join(' · ');
       const tt = el('div', 'ttl'); if (multiHost()) tt.append(hostPill(it.host)); tt.append(it.label);
       meta.append(tt,
                   el('div', 'sub', (seen ? seen + ' · ' : '') + it.cwd.replace(/^\/home\/[^/]+/, '~')));
       r.append(meta);
-      [['claude', 'Claude'], ['codex', 'Codex']].forEach(([agent, name]) => {
+      START_AGENTS.forEach(([agent, name]) => {
         const b = btn(name, 'mini-btn', () => prepare({ kind: 'start', host: it.host, pane: it.pane, mode, agent }));
         // Resuming needs something to resume. That is known for this host; for another host it is unknown, so offered.
         if (mode === 'continue' && it.host === local() && !it[agent]) { b.disabled = true; b.title = 'no ' + name + ' conversation here to resume'; }
+        // Antigravity is resumed by the id of its conversation, which Shepr reads from its own host's files only
+        else if (mode === 'continue' && agent === 'agy' && it.host !== local()) { b.disabled = true; b.title = 'resume Antigravity on ' + it.host + ' from its own terminal (/resume)'; }
         r.append(b);
       });
       list.append(r);
@@ -2418,7 +2423,7 @@ function paintDock() {
   // Short on purpose: the box is narrow now (the / button), and a placeholder that wraps makes the box grow.
   const ph = st === 'blocked' ? (m && m.options.length ? (m.options.some((o) => o.free) ? 'Your own answer (goes in the \u270e row)' : (m.form ? 'Tap an option. Words here cancel the form' : 'Tap an option, or write to skip it')) : 'Answer, sent with \u23ce')
            : st === 'working' ? 'Queue a message'
-           : 'Message ' + (S.agent ? S.agent.agent : '');
+           : 'Message ' + (S.agent ? agentName(S.agent.agent) : '');
   $('msg').placeholder = ph;
   $('send').disabled = !S.agent;
   paintSlash();
@@ -2966,4 +2971,4 @@ async function boot() {
   hideSplash(false);
 }
 boot();
-window.shepr = { openBurn, ACT, BURN, isQuiet, fmtTok, awayWords, checkAway, noteLook, openActivity, openChanges, burnCard, fetchBurn, loadActivity, safeRender, S, ping, fetchQueue, standalone, signHeaders, renderBlocks, appIsStale, BUILD, liveCut, syncHistory, prepareUpload, loadLedger, fmtDur, paceLive, budgetVerdict, drafts, prefs, PREFS, currentModel, seenStore, isSeen, finished, finishedSeen, paintMain, paintHostbar, budgetGuidance, hostRow, paintTailAge, subCard, switchTab, api };
+window.shepr = { openBurn, ACT, BURN, isQuiet, fmtTok, awayWords, checkAway, noteLook, openActivity, openChanges, burnCard, fetchBurn, loadActivity, safeRender, S, ping, fetchQueue, standalone, signHeaders, renderBlocks, appIsStale, BUILD, liveCut, syncHistory, prepareUpload, loadLedger, fmtDur, paceLive, budgetVerdict, drafts, prefs, PREFS, currentModel, seenStore, isSeen, finished, finishedSeen, paintMain, paintHostbar, budgetGuidance, hostRow, paintTailAge, subCard, switchTab, api, openAsleep, openNewProject };

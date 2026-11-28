@@ -125,7 +125,7 @@ To remove it, run `omarchy plugin remove nixfred.shepr`. That deletes the plugin
 | **Radar** | Every session on every host as a radar, with the counts (waiting, finished, working, idle) and the longest wait above it (below). |
 | **Subs** | Your Claude and Grok subscriptions (Codex and Kimi too, if you turn them on in Settings > Subs) on one animated page: how much of each plan is used, and whether you are banked, on pace or behind (below). |
 | **Hosts** | Hosts herdr can reach (turn saved ones on or off), tmux sessions on machines that have no herdr (read only), and a scan for more: your tailnet, and a LAN range if you name one. |
-| **Settings** | Four sections that each fit one screen. **Display**: text size, splash screen (Full, Short or Off), animations, which tab to open on, how often to refresh, slash commands, top spacing. **Alerts**: notifications. **Phones**: this phone's key, the phones the host trusts (revoke), pair another, forget this one. **About**: the build, gestures, reload, clear unsent drafts. Two links sit at the very bottom: nixfred.com and this repository. |
+| **Settings** | Five sections that each fit one screen. **Display**: text size, splash screen (Full, Short or Off), animations, which tab to open on, how often to refresh, slash commands, top spacing. **Alerts**: notifications. **Subs**: which subscriptions the Subs tab tracks (Claude and Grok until you choose). **Phones**: this phone's key, the phones the host trusts (revoke), pair another, forget this one. **About**: the build, gestures, reload, clear unsent drafts. Two links sit at the very bottom: nixfred.com and this repository. |
 
 The Queue and Radar show **every host at once**; each session carries a coloured pill naming its machine (`GUS`, `VIC`), and the chips on top (`All hosts`, `gus 3`, `vic 1`) are only a filter if you tap one. The bar lists only hosts that are answering right now: one that is down or switched off is not drawn (the Hosts tab still lists every machine, with its state), and it comes back on the bar by itself when it answers. To take a host off the bar yourself, tap its chip and then the **×** on it; the **Hosts** tab marks it hidden and has a **Show** button. That is a display choice kept on the phone: it never turns the machine off or changes what Shepr can send. `SHEPR_LOCAL_ONLY=1` makes the server ignore remote machines and other sessions (the tests use it).
 
@@ -188,10 +188,10 @@ An optional **First message** gives the new project its opening task: it is appe
 
 **Existing folder** (the second tab) opens a folder you already have as a herdr project, without creating anything. The host lists the
 folders directly inside `~/Projects` that herdr has no terminal in (the same plain names Start new accepts), newest conversation first,
-with a `git` mark and when Claude or Codex last ran there. Search narrows the list. **Resume last** (the default) continues the last
-conversation in that folder and is offered only where there is one; **Fresh session** starts a new one. Tap **Claude** or **Codex** on a
+with a `git` mark and when Claude, Codex or Antigravity last ran there. Search narrows the list. **Resume last** (the default) continues the last
+conversation in that folder and is offered only where there is one; **Fresh session** starts a new one. Tap **Claude**, **Codex** or **Antigravity** on a
 folder and the confirm sheet shows the project name, that the folder already exists and nothing in it will be created or changed, and the
-exact command (`cd ~/Projects/<folder> && claude --continue`, or `codex resume --last`). A folder that is not there is refused: this tab never
+exact command (`cd ~/Projects/<folder> && claude --continue`, `codex resume --last`, or `agy --conversation <id>`). A folder that is not there is refused: this tab never
 runs `mkdir`. It works on the machine Shepr runs on, so other machines are not listed.
 
 ### Photos and files
@@ -329,13 +329,30 @@ In a Claude session that is waiting for its next prompt, the **Model** chip next
 
 ### Wake a project that is asleep
 
-At the bottom of the Queue, **Asleep (N)** counts herdr projects whose terminal has no Claude or Codex session running. **Wake…**
-opens a searchable list, most recently used first, with **Resume last** or **Start new** at the top and **Claude** or **Codex**
-on each project. Tapping one shows exactly what will be typed (`claude --continue`, `codex resume --last`, or a plain
+At the bottom of the Queue, **Asleep (N)** counts herdr projects whose terminal has no agent running. **Wake…**
+opens a searchable list, most recently used first, with **Resume last** or **Start new** at the top and **Claude**, **Codex** or
+**Antigravity** on each project. Tapping one shows exactly what will be typed (`claude --continue`, `codex resume --last`, or a plain
 `claude` / `codex`) and the directory, and nothing runs until you confirm. It refuses unless that terminal is sitting at an
 idle shell prompt, so it can never type into a build, an editor or a running program, and it checks again at the moment you
 confirm. Resume is greyed out for a project with no earlier conversation on this host. The commands can be changed with
 `SHEPR_CLAUDE_CMD` and `SHEPR_CODEX_CMD` (the tests set them to an echo). Once started, the agent appears in the Queue within seconds.
+
+### Antigravity
+
+Antigravity CLI runs in herdr like any other agent (herdr calls it `agy`; `herdr integration install
+antigravity-cli` once per machine). Its sessions are in the Queue with an `AGY` tag, you read and answer them as usual, and Wake and
+Existing folder can start it. Three things are its own:
+
+- **Its questions show as waiting.** herdr 0.9.5 reports an agy pane that is showing a permission prompt ("Run this command?" with
+  numbered choices) as done, not blocked. Shepr reads the screen of an idle or finished agy, and a live menu of agy's (its options
+  right above its `↑/↓ Navigate` hint) makes it a blocked session with that question. Shepr never answers it by itself: you tap the
+  option, and it moves there with the arrow keys, because agy does not pick an option on a digit.
+- **Its folder-trust prompt** ("Do you trust the contents of this project?") is pressed for you, once, like Claude Code's
+  (`SHEPR_AUTOTRUST=0` turns that off). agy draws that dialog on the terminal's alternate screen, which keeps nothing in scrollback, so
+  when a pane's scrollback is empty Shepr reads the screen as drawn.
+- **Resume names the conversation.** **Resume last** types `agy --conversation <id>` with the id of the newest Antigravity conversation
+  that ran in that folder, read from agy's own `conversation_summaries.db` on the machine Shepr runs on. On another machine that file is
+  not read, so there only **Fresh session** (`agy`) is offered for Antigravity; resume it in its terminal with `/resume`.
 
 ### Wake
 
@@ -450,7 +467,8 @@ Every setting is an environment variable on the server. Nothing needs setting fo
 | Variable | Default | What it does |
 |---|---|---|
 | `SHEPR_NEW_CMD` | `claude` | The command typed to start a session in Start new and Existing folder. Point it at a shell alias of your own to add flags, for example one that runs `claude` with your preferred options. |
-| `SHEPR_CLAUDE_CMD` / `SHEPR_CODEX_CMD` | `claude` / `codex` | The commands typed to wake a sleeping Claude or Codex project. |
+| `SHEPR_CLAUDE_CMD` / `SHEPR_CODEX_CMD` / `SHEPR_AGY_CMD` | `claude` / `codex` / `agy` | The commands typed to wake a sleeping Claude, Codex or Antigravity project. |
+| `SHEPR_AGY_HOME` | `~/.gemini/antigravity-cli` | Where Antigravity keeps `conversation_summaries.db`, read (read-only) to find the conversation to resume in a folder. |
 | `SHEPR_PROJECTS` | `~/Projects` | The base folder Start new creates in and Existing folder lists. |
 | `SHEPR_STATE` | `~/.local/state/shepr` | Where paired devices, the audit log, push keys and (with `--tailnet`) the TLS certificate and its key live. Files are mode 0600 in a 0700 folder. |
 | `SHEPR_LABEL` | the hostname | The name this machine shows in the app. |
@@ -575,7 +593,8 @@ python3 server.py 8743 &
 node tests/ui.mjs; node tests/small_screen.mjs; node tests/sw_offline.mjs; node tests/push_sw.mjs; node tests/format.mjs; node tests/draft_commit.mjs; python3 tests/pair_cli_test.py
 node tests/tmux_ui.mjs                         # starts its own server (port 8746) with a stand-in ssh; no real machine is asked
 node tests/hostbar_ui.mjs                      # starts its own server (port 8747): the top bar shows only answering, unhidden hosts; hide/show; Hosts tab lists all
-for t in menu_parse server_hardening history push usage ledger status qr_secret live autoadd network_gate plan_host open_folder sessions tailscale_off watch watch_server fixes_v49 tailnet tmux lan_scan; do python3 tests/${t}_test.py; done   # pure Python, no server needed
+node tests/agy_ui.mjs                          # starts its own server (port 8749): Antigravity in Wake and Existing folder, rows fit 390 and 375 px
+for t in menu_parse server_hardening history push usage ledger status qr_secret live autoadd network_gate plan_host open_folder sessions tailscale_off watch watch_server fixes_v49 tailnet tmux lan_scan trust_confirm agy; do python3 tests/${t}_test.py; done   # pure Python, no server needed
 # the host-served mode over a real tailnet listener: start the test server with --tailnet and SHEPR_URL=https://<node>.<tailnet>.ts.net:8743, then
 #   SHEPR_TEST_BASE=https://<node>.<tailnet>.ts.net:8743 node tests/ui.mjs     (this machine reaches its own tailnet address)
 #   tests/hostile_lan.sh 8743                                                (asks sudo: from a network namespace that is not on the tailnet, the port must be closed)

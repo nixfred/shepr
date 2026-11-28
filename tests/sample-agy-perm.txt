@@ -1,0 +1,18 @@
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+> Run exactly this shell command and nothing else: ls -la . Then reply with the number of lines it printed.
+● Ran (ls -la .) (ctrl+o to expand)
+Command
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Requesting permission for:
+   ls -la .
+Run this command?
+> 1. Yes, run command
+  2. Yes, and always allow in this conversation for commands that start with 'ls'
+  3. Yes, and always allow for commands that start with 'ls' (Persist to settings.json)
+  4. No, cancel
+  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command
+● Gemini 4 Neon (High) │ ctx □□□□□□□□□□ 3% 28k/1.0M │ ● tool_use [accept-edits]
+▸ /srv/work/newthing │ ⎇ main
+◎ status line row three
+⏳ weekly 96% left ↻6d
+as user@example.com (plan)

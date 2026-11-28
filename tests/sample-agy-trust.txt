@@ -1,0 +1,12 @@
+Accessing workspace:
+/srv/work/newthing
+Do you trust the contents of this project?
+Antigravity CLI requires permission to read, edit, and execute files here.
+> Yes, I trust this folder
+  No, exit
+  ↑/↓ Navigate · enter Confirm
+● Gemini 4 Neon (High) │ ctx □□□□□□□□□□ 0% 0/1.0M │ [auto]
+▸ /srv/work/newthing │ ⎇ main
+◎ status line row three
+⏳ weekly 96% left ↻6d
+as user@example.com (plan)

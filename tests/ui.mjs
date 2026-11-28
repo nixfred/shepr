@@ -506,7 +506,7 @@ const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', arg
     await page.screenshot({ path: `${OUT}/a2-asleep-picker.png` });
     await page.fill('#sheet .search', 'dorm'); await page.waitForTimeout(250);
     check('asleep: search narrows the list', (await page.$$('#sheet .hrow')).length === 1);
-    check('asleep: every project can be woken with Claude or Codex', (await page.$$eval('#sheet .hrow button', (b) => b.map((x) => x.textContent))).join() === 'Claude,Codex');
+    check('asleep: every project can be woken with Claude, Codex or Antigravity', (await page.$$eval('#sheet .hrow button', (b) => b.map((x) => x.textContent))).join() === 'Claude,Codex,Antigravity');
     check('asleep: Resume last is the default', (await page.$$eval('#sheet .seg .on', (b) => b.map((x) => x.textContent))).join() === 'Resume last');
     await page.click('#sheet .hrow button:first-of-type');
     await page.waitForSelector('#sheet:not([hidden]) .kv', { timeout: 8000 });

@@ -27,6 +27,7 @@ import base64
 import calendar
 import concurrent.futures
 import contextlib
+import datetime
 import email.header
 import errno
 import fcntl
@@ -44,6 +45,7 @@ import shlex
 import shutil
 import socket
 import socketserver
+import sqlite3
 import ssl
 import stat
 import struct
@@ -468,7 +470,13 @@ def read_tail(host, pane, lines, max_bytes=TAIL_MAX_BYTES):
         return tmux_tail(host["machine"], pane, lines, max_bytes)
     out = run_herdr(host["machine"], ["agent", "read", pane, "--source", "recent-unwrapped",
                                       "--lines", str(lines)], timeout=10 if lines <= 200 else 20, want_json=False)
-    return _tail_text(out, lines, max_bytes)
+    text = _tail_text(out, lines, max_bytes)
+    if not text.strip():
+        # A full-screen (alternate screen) view keeps nothing in scrollback: Antigravity draws its folder-trust dialog that way
+        # (seen 2026-11-28, recent-unwrapped came back empty while the dialog was up). Then the screen as drawn is what there is.
+        out = run_herdr(host["machine"], ["agent", "read", pane, "--source", "visible", "--lines", str(lines)], timeout=10, want_json=False)
+        text = _tail_text(out, lines, max_bytes)
+    return text
 
 
 # ---- Claude Code's folder-trust prompt ("Do you trust the files in this folder?"). herdr does not call it "blocked" (the session has not
@@ -477,50 +485,98 @@ def read_tail(host, pane, lines, max_bytes=TAIL_MAX_BYTES):
 # Fred, 2026-11-21: "you may always choose YES on Claude folder-trust prompts, it only ever opens my own code", so with SHEPR_AUTOTRUST
 # on (the default) Shepr itself presses the trust option, ONCE per prompt. It is the one answer Shepr gives alone, and only this one:
 # the screen must be the trust dialog and the option must be the one that says it trusts the folder; no other dialog is ever touched.
-TRUST_RE = re.compile(r"do you trust the (?:files|contents) in this (?:folder|directory)|is this a project you (?:created|trust)|trust this (?:folder|directory)", re.I)
+# Antigravity (herdr calls it "agy") draws the same kind of dialog on start in a new folder ("Do you trust the contents of this project?",
+# "> Yes, I trust this folder" / "  No, exit", seen in a real herdr pane 2026-11-28). The same standing rule covers it.
+TRUST_RE = re.compile(r"do you trust the (?:files|contents) (?:in|of) this (?:folder|directory|project)|is this a project you (?:created|trust)|trust this (?:folder|directory)", re.I)
 TRUST_OPT_RE = re.compile(r"^yes\b.*\btrust\b|^yes,?\s+proceed\b|^trust\b", re.I)
-TRUST_FOOT_RE = re.compile(r"enter to (?:confirm|continue)|esc to (?:cancel|exit)", re.I)   # the dialog ends with its key hint
+TRUST_FOOT_RE = re.compile(r"enter to (?:confirm|continue)|esc to (?:cancel|exit)", re.I)   # Claude's dialog ends with its key hint
+# agy's key hint under every live menu of its own ("↑/↓ Navigate · enter Confirm", "↑/↓ Navigate · tab Amend · ..."). Its status line
+# (one to several lines, the user's own statusLine script) is drawn UNDER the hint, so the hint is not the last line of the screen.
+AGY_FOOT_RE = re.compile(r"^\s*↑/↓ Navigate\b")
+AGY_FOOT_MAX = 12   # how far above the bottom agy's hint may sit: its status line plus the input box around it
+TRUST_AGENTS = ("claude", "agy")   # the agents whose folder-trust dialog Shepr knows, and may answer
 AUTOTRUST = os.environ.get("SHEPR_AUTOTRUST", "1") != "0" and not READONLY
 TRUST_TTL_S = 5.0
-TRUST_CACHE = {}   # (host, pane) -> (time, menu or None)
+TRUST_CACHE = {}   # (host, pane) -> (time, ("trust" | "ask", menu) or None)
 TRUST_SENT = {}    # (host, pane) -> time Shepr pressed trust there; never pressed again for TRUST_RETRY_S (rule 3: a write is never retried)
 TRUST_RETRY_S = 600.0
 
 
+def _trust_foot(lines):
+    """Where a trust dialog's key hint is, or None. Claude Code's is the last line of the screen (blank lines aside); agy's has the
+    agent's status line under it, so it may sit up to AGY_FOOT_MAX lines from the bottom."""
+    n = len(lines)
+    while n and not lines[n - 1].strip():
+        n -= 1
+    if n and TRUST_FOOT_RE.search(lines[n - 1]):
+        return n - 1
+    return next((i for i in range(n - 1, max(-1, n - 1 - AGY_FOOT_MAX), -1) if AGY_FOOT_RE.match(lines[i])), None)
+
+
 def trust_menu_in(screen, m=None):
     """The trust dialog's menu if this screen shows it, else None. m: the screen's menu when the caller already parsed it."""
-    text = "\n".join(screen.split("\n")[-22:])   # the dialog is the whole bottom of the screen, never old scrollback
-    foot = "\n".join(text.rstrip().split("\n")[-4:])
-    if not (TRUST_RE.search(text) and TRUST_FOOT_RE.search(foot)):
+    lines = screen.split("\n")[-22:]   # the dialog is the whole bottom of the screen, never old scrollback
+    f = _trust_foot(lines)
+    if f is None or not TRUST_RE.search("\n".join(lines[:f + 1])):
         return None
-    m = m if m is not None else parse_menu(text)
+    m = m if m is not None else parse_menu("\n".join(lines))
     return m if m and not m.get("multi") and any(TRUST_OPT_RE.match(o["label"]) for o in m["options"]) else None
 
 
-def trust_dialog(host, a, fresh=False):
-    """The trust dialog's menu when this idle Claude is showing it, else None."""
-    if host.get("kind") == "tmux" or a.get("agent") != "claude" or a.get("agent_status") not in ("idle", "unknown", "done"):
+def agy_menu_in(screen):
+    """A live numbered menu of agy's own (a permission prompt such as "Run this command?" / "> 1. Yes, run command" ... "4. No, cancel",
+    or a question it asks), else None. herdr 0.9.5 reports an agy pane showing one as done, not blocked (seen 2026-11-28), so Shepr reads
+    it off the screen. Live means: the hint line is near the bottom and the menu's last option sits right above it."""
+    lines = screen.rstrip().split("\n")[-30:]
+    n = len(lines)
+    f = next((i for i in range(n - 1, max(-1, n - 1 - AGY_FOOT_MAX), -1) if AGY_FOOT_RE.match(lines[i])), None)
+    if f is None:
+        return None
+    above = next((i for i in range(f - 1, max(-1, f - 4), -1) if lines[i].strip()), None)
+    if above is None or not OPT_RE.match(lines[above]):
+        return None
+    m = _parse_numbered_menu("\n".join(lines[:f]))
+    return m if m and m["options"] and m["options"][-1]["n"] == int(OPT_RE.match(lines[above]).group(2)) else None
+
+
+def idle_menu(host, a, fresh=False):
+    """What an agent herdr calls idle or done is really waiting on, read off its screen: ("trust", menu) for a folder-trust dialog
+    (Claude Code or Antigravity), ("ask", menu) for a menu of Antigravity's own, else None."""
+    if host.get("kind") == "tmux" or a.get("agent") not in TRUST_AGENTS or a.get("agent_status") not in ("idle", "unknown", "done"):
         return None
     key, now = (host["id"], a["pane_id"]), time.time()
     hit = TRUST_CACHE.get(key)
     if hit and not fresh and now - hit[0] < TRUST_TTL_S:
         return hit[1]
     try:
-        menu = trust_menu_in(read_tail(host, a["pane_id"], 40))
+        scr = read_tail(host, a["pane_id"], 40)
+        tm = trust_menu_in(scr)
+        am = None if tm or a.get("agent") != "agy" else agy_menu_in(scr)
+        got = ("trust", tm) if tm else (("ask", am) if am else None)
     except HerdrError:
-        menu = None
-    TRUST_CACHE[key] = (now, menu)
-    return menu
+        got = None
+    TRUST_CACHE[key] = (now, got)
+    return got
+
+
+def trust_dialog(host, a, fresh=False):
+    """The trust dialog's menu when this idle Claude or Antigravity is showing it, else None."""
+    got = idle_menu(host, a, fresh)
+    return got[1] if got and got[0] == "trust" else None
 
 
 def apply_trust(host, a, fresh=False):
-    """Show a trust dialog as the blocked question it is. Returns the menu or None."""
-    m = trust_dialog(host, a, fresh)
-    if m:
-        a["agent_status"] = "blocked"
+    """Show a trust dialog, or a menu of agy's that herdr reads as done, as the blocked question it is. Returns the TRUST menu, the one
+    kind Shepr may answer by itself, or None. agy's own menus (permission prompts) are shown as blocked and never answered here."""
+    got = idle_menu(host, a, fresh)
+    if not got:
+        return None
+    kind, m = got
+    a["agent_status"] = "blocked"
+    if kind == "trust":
         a["_trust"] = True
-        a["_ask"] = {"q": m.get("question"), "n": len(m["options"]), "menu": True}
-    return m
+    a["_ask"] = {"q": m.get("question"), "n": len(m["options"]), "menu": True}
+    return m if kind == "trust" else None
 
 
 def auto_trust(host, a, menu, label):
@@ -1016,7 +1072,7 @@ def _poll_host(host):
             a["_ask"] = None
             continue
         # A herdr that DOES call the trust prompt blocked: the same auto-yes, from this one read (no second read of the pane)
-        tm = a.get("agent") == "claude" and host.get("kind") != "tmux" and m and trust_menu_in(scr, m)
+        tm = a.get("agent") in TRUST_AGENTS and host.get("kind") != "tmux" and m and trust_menu_in(scr, m)
         if tm:
             a["_trust"] = True
             auto_trust(host, a, tm, os.path.basename((a.get("cwd") or a.get("foreground_cwd") or "").rstrip("/")) or a["pane_id"])
@@ -1188,7 +1244,7 @@ def build_queue():
 # --------------------------------------------------------------------------------------------
 # reading a dialog, and planning a send
 # --------------------------------------------------------------------------------------------
-BARE_OPT_RE = re.compile(r"^(\s*)(❯\s+)?(\S.*?)\s*$")
+BARE_OPT_RE = re.compile(r"^(\s*)((?:❯|>)\s+)?(\S.*?)\s*$")   # Claude draws its cursor as ❯, agy as >
 
 
 def parse_bare_trust_menu(text):
@@ -1196,10 +1252,11 @@ def parse_bare_trust_menu(text):
     seen on Fred's screen 2026-11-21, which v52 missed because parse_menu only reads numbered rows). Read only when the screen is that
     dialog (its wording AND its key hint at the bottom), so an idle Claude's empty "❯" input line can never pass for a menu. The rows
     are the cursor row plus the unbroken lines beside it whose text starts in the same column; each gets a number 1..k for the phone."""
-    lines = text.split("\n")
-    tail = "\n".join(lines[-22:])
-    if not (TRUST_RE.search(tail) and TRUST_FOOT_RE.search(text.rstrip().split("\n")[-1])):   # the key hint is the LAST line: a live dialog
+    lines = text.split("\n")[-22:]
+    f = _trust_foot(lines)   # the key hint at the bottom (Claude: the last line; agy: right above its status line): a live dialog
+    if f is None or not TRUST_RE.search("\n".join(lines[:f + 1])):
         return None
+    lines = lines[:f]   # the hint, and agy's status line under it, are never options
     cur = next((i for i in range(len(lines) - 1, max(-1, len(lines) - 22), -1)
                 if (m := BARE_OPT_RE.match(lines[i])) and m.group(2)), None)
     if cur is None:
@@ -1216,7 +1273,7 @@ def parse_bare_trust_menu(text):
     while hi + 1 < len(lines) and row(hi + 1):
         hi += 1
     rows = list(range(lo, hi + 1))
-    if not 2 <= len(rows) <= 6:
+    if not 2 <= len(rows) <= 6 or any(l.strip() for l in lines[hi + 1:]):   # a live dialog's options end right above its hint
         return None
     opts = []
     for k, i in enumerate(rows):
@@ -2562,8 +2619,87 @@ SHELLS = {"bash", "zsh", "fish", "sh", "dash"}
 START_CMD = os.environ.get("SHEPR_CLAUDE_CMD", "claude")   # the command typed into the terminal (tests use an echo)
 CODEX_CMD = os.environ.get("SHEPR_CODEX_CMD", "codex")
 CODEX_HOME = os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
-AGENTS = {"claude": "Claude", "codex": "Codex"}
+AGY_CMD = os.environ.get("SHEPR_AGY_CMD", "agy")   # Antigravity CLI (herdr's agent name for it is "agy")
+AGY_HOME = os.environ.get("SHEPR_AGY_HOME") or os.path.expanduser("~/.gemini/antigravity-cli")
+AGENTS = {"claude": "Claude", "codex": "Codex", "agy": "Antigravity"}
+AGENT_CHOICES = "claude, codex or agy"
 _codex_idx = {"t": 0.0, "map": {}, "cwd_of": {}}
+_agy_idx = {"t": 0.0, "map": {}}
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+_AGY_TS_RE = re.compile(r"^(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)?$")
+
+
+def _agy_time(v):
+    """agy writes "2026-11-28 17:07:16.850256825+00:00" (nanoseconds, which datetime does not take): epoch seconds, or None."""
+    m = _AGY_TS_RE.match(str(v or "").strip())
+    if not m:
+        return None
+    z = m.group(4) or "+00:00"
+    try:
+        t = datetime.datetime.fromisoformat(f"{m.group(1)}T{m.group(2)}{'+00:00' if z == 'Z' else z}").timestamp()
+    except ValueError:
+        return None
+    return t + float("0." + m.group(3)) if m.group(3) else t
+
+
+def agy_last(cwd):
+    """Local only: (time, conversation id) of the newest Antigravity conversation that ran in this folder, or None. agy keeps one row
+    per conversation in conversation_summaries.db, with the folder(s) it ran in as file:// URIs. Read read-only, top-level
+    conversations only (a subagent's row names its parent), and the index is rebuilt at most once a minute."""
+    ix = _agy_idx
+    if time.time() - ix["t"] > 60:
+        m, rows = {}, []
+        db = os.path.join(AGY_HOME, "conversation_summaries.db")
+        if os.path.exists(db):
+            try:
+                con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
+                try:
+                    rows = con.execute("SELECT conversation_id, workspace_uris, last_modified_time FROM conversation_summaries "
+                                       "WHERE parent_conversation_id = '' AND killed = 0").fetchall()
+                finally:
+                    con.close()
+            except sqlite3.Error:
+                rows = []
+        for cid, uris, lm in rows:
+            t = _agy_time(lm)
+            if not t or not isinstance(cid, str) or not UUID_RE.match(cid):
+                continue
+            try:
+                us = json.loads(uris or "[]")
+            except ValueError:
+                continue
+            for u in us if isinstance(us, list) else []:
+                if isinstance(u, str) and u.startswith("file://"):
+                    d = os.path.normpath(unquote(u[len("file://"):]))
+                    if d not in m or t > m[d][0]:
+                        m[d] = (t, cid)
+        ix["map"], ix["t"] = m, time.time()
+    return ix["map"].get(os.path.normpath(cwd)) if cwd else None
+
+
+def agy_last_active(cwd):
+    hit = agy_last(cwd)
+    return hit[0] if hit else None
+
+
+def last_active(agent, cwd):
+    """Local only: when the newest conversation of this agent in this folder was last written, or None."""
+    return {"claude": project_last_active, "codex": codex_last_active, "agy": agy_last_active}[agent](cwd)
+
+
+def agy_launcher(cwd, mode, local):
+    """The agy command for a start, and the conversation it resumes. Resuming names the conversation by its id, found in this
+    host's own files, because agy's --continue does not say which folder's conversation it opens. Another host's files are not
+    read here, so there a resume is refused instead of guessed."""
+    if mode != "continue":
+        return AGY_CMD, None
+    if not local:
+        raise HerdrError("agy_remote_resume", "Shepr finds the Antigravity conversation to resume in the files of the host it runs on, "
+                                              "and this project is on another host. Choose Fresh session, or resume there with /resume.")
+    hit = agy_last(os.path.realpath(cwd)) or agy_last(cwd)
+    if not hit:
+        raise HerdrError("nothing_to_resume", "there is no Antigravity conversation recorded in that folder to resume. Choose Fresh session.")
+    return f"{AGY_CMD} --conversation {hit[1]}", hit
 
 
 def codex_last_active(cwd):
@@ -2630,10 +2766,11 @@ def _asleep_host(h):
                       "cwd": cwd})
         if h["kind"] == "local":
             it = items[-1]
-            it["claude"], it["codex"] = project_last_active(cwd), codex_last_active(cwd)
-            it["last"] = max(it["claude"] or 0, it["codex"] or 0) or None
+            for ag in AGENTS:
+                it[ag] = last_active(ag, cwd)
+            it["last"] = max(it[ag] or 0 for ag in AGENTS) or None
         else:
-            items[-1].update(claude=None, codex=None, last=None)
+            items[-1].update({ag: None for ag in AGENTS}, last=None)
     return items
 
 
@@ -2683,7 +2820,7 @@ def plan_start(body):
         raise HerdrError("bad_mode", "mode must be continue or fresh")
     agent = body.get("agent", "claude")
     if agent not in AGENTS:
-        raise HerdrError("bad_agent", "agent must be claude or codex")
+        raise HerdrError("bad_agent", f"agent must be {AGENT_CHOICES}")
     info, pi = pane_idle_shell(host, pane)
     cwd = info.get("foreground_cwd") or info.get("cwd") or ""
     try:
@@ -2695,6 +2832,9 @@ def plan_start(body):
     if agent == "claude":
         cmd = START_CMD + (" --continue" if mode == "continue" else "")
         last = project_last_active(cwd) if host["kind"] == "local" else None
+    elif agent == "agy":
+        cmd, hit = agy_launcher(cwd, mode, host["kind"] == "local")
+        last = hit[0] if hit else None
     else:
         cmd = CODEX_CMD + (" resume --last" if mode == "continue" else "")
         last = codex_last_active(cwd) if host["kind"] == "local" else None
@@ -2873,14 +3013,17 @@ def folders_view(host):
         if any(c == p or c.startswith(p + os.sep) for c in busy for p in (path, os.path.join(shown, d))):
             open_n += 1   # herdr already has a terminal in it: it is a project already
             continue
-        cl, cx = project_last_active(path), codex_last_active(path)
-        items.append({"dir": d, "claude": cl, "codex": cx, "last": max(cl or 0, cx or 0) or None, "git": os.path.isdir(os.path.join(path, ".git"))})
+        it = {"dir": d, "git": os.path.isdir(os.path.join(path, ".git"))}
+        for ag in AGENTS:
+            it[ag] = last_active(ag, path)
+        it["last"] = max(it[ag] or 0 for ag in AGENTS) or None
+        items.append(it)
     items.sort(key=lambda i: (-(i["last"] or 0), i["dir"].lower()))
     return {"base": PROJECTS_DIR, "items": items[:FOLDERS_MAX], "total": len(items), "open": open_n, "at": time.time()}
 
 
 def plan_open_folder(body):
-    """Open a folder that already exists as a new herdr project and start Claude or Codex in it. It never creates the folder, and
+    """Open a folder that already exists as a new herdr project and start Claude, Codex or Antigravity in it. It never creates the folder, and
     nothing in it is touched: a folder that is not there is refused, with no mkdir anywhere in the command."""
     host = need_write_host(str(body.get("host", "")))
     if host["kind"] != "local":
@@ -2890,7 +3033,7 @@ def plan_open_folder(body):
         raise HerdrError("bad_dir", "the folder must be one plain name: letters, digits, dot, dash or underscore, starting with a letter or digit")
     agent = body.get("agent", "claude")
     if agent not in AGENTS:
-        raise HerdrError("bad_agent", "agent must be claude or codex")
+        raise HerdrError("bad_agent", f"agent must be {AGENT_CHOICES}")
     mode = body.get("mode")
     if mode not in ("continue", "fresh"):
         raise HerdrError("bad_mode", "mode must be continue or fresh")
@@ -2905,11 +3048,13 @@ def plan_open_folder(body):
     if not os.path.isdir(real):
         raise HerdrError("no_folder", f"{path} is not a folder here, so nothing was opened. This never creates one: use New project for that.")
     who = AGENTS[agent]
-    last = project_last_active(os.path.realpath(real)) if agent == "claude" else codex_last_active(os.path.realpath(real))
+    last = last_active(agent, os.path.realpath(real))
     if mode == "continue" and not last:
         raise HerdrError("nothing_to_resume", f"there is no {who} conversation recorded in that folder to resume. Choose Fresh session.")
     if agent == "claude":
         launcher = NEW_CMD + (" --continue" if mode == "continue" else "")
+    elif agent == "agy":
+        launcher, _hit = agy_launcher(real, mode, True)
     else:
         launcher = CODEX_CMD + (" resume --last" if mode == "continue" else "")
     cmd = f"cd {shell_path(path)} && {launcher}"
