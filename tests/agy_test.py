@@ -72,7 +72,7 @@ check("ask: it is not a trust dialog, so nothing is returned to press and nothin
 pm = srv.parse_menu(PERM)
 check("ask: the phone gets the 4 rows; the 3 yeses approve, No, cancel does not",
       pm and [o["approves"] for o in pm["options"]] == [True, True, True, False] and pm["options"][3]["label"] == "No, cancel")
-check("ask: option 4 is reached with arrows (agy does not pick on a digit: a typed 4 became a chat message in the real pane)",
+check("ask: option 4 is reached with arrows, then Enter",
       pm and srv._nav(pm["cur_idx"], pm["options"][3]["idx"]) + ["enter"] == ["down", "down", "down", "enter"])
 reset(); screen["t"] = PERM; a = agent(kind="claude", status="idle")
 check("ask: the same screen under Claude is not read as an agy menu", srv.apply_trust(host, a) is None and a["agent_status"] == "idle")

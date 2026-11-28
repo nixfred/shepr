@@ -6,8 +6,10 @@ Every outside contribution is listed with the contributor's GitHub profile and, 
   Already worked: herdr lists agy panes (agent "agy") and Shepr showed, read and prompted them; its permission menu parses (numbered, "> " cursor).
   Its questions now show as waiting: herdr reports an agy pane showing a permission prompt ("Run this command?" ... "4. No, cancel") as DONE,
       so it never reached the Queue as needing you. Shepr reads an idle or done agy's screen, and a live menu of agy's own (last option right
-      above its "↑/↓ Navigate" hint) makes it blocked with that question. Never answered by Shepr. Taps move with arrows: a digit does not
-      pick in agy (a typed 4 became a chat message in the probe).
+      above its "↑/↓ Navigate" hint) makes it blocked with that question. Never answered by Shepr. Taps move with arrows and Enter, as for
+      every agent. (The v56 commit message says a digit does not pick in agy: not proven. In the probe agy approved and saved an always-allow
+      grant about 6 s after the prompt whether or not a key was pressed, which looks like the Larry agy plugin's PreToolUse hook, whose
+      6 s fallback answers {"decision":"allow"}. That is outside Shepr; both grants the probe left, command(ls) and command(uname), were removed.)
   Its folder-trust prompt is pressed once, like Claude Code's (Fred's standing yes): "Do you trust the contents of this project?", "> Yes, I trust
       this folder" / "No, exit", with the hint ABOVE agy's status line, not on the last line. TRUST_RE, the bare-option cursor (">" as well as
       "❯") and the hint finder learned that layout; the options must now end right above the hint (blank lines only), for Claude's too.

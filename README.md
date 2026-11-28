@@ -346,7 +346,7 @@ Existing folder can start it. Three things are its own:
 - **Its questions show as waiting.** herdr 0.9.5 reports an agy pane that is showing a permission prompt ("Run this command?" with
   numbered choices) as done, not blocked. Shepr reads the screen of an idle or finished agy, and a live menu of agy's (its options
   right above its `↑/↓ Navigate` hint) makes it a blocked session with that question. Shepr never answers it by itself: you tap the
-  option, and it moves there with the arrow keys, because agy does not pick an option on a digit.
+  option, and it moves there with the arrow keys and Enter, as for every agent.
 - **Its folder-trust prompt** ("Do you trust the contents of this project?") is pressed for you, once, like Claude Code's
   (`SHEPR_AUTOTRUST=0` turns that off). agy draws that dialog on the terminal's alternate screen, which keeps nothing in scrollback, so
   when a pane's scrollback is empty Shepr reads the screen as drawn.
