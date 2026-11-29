@@ -1,6 +1,18 @@
 Shepr change log. Newest first.
 Every outside contribution is listed with the contributor's GitHub profile and, when one could be verified, their X profile.
 
+2026-11-29  docs+herdr  v56 follow-up: herdr and Shepr disagreed about an agy waiting on a prompt (herdr done/idle, Shepr blocked)
+  Fred: the herdr panel for a larry session and the iPhone app did not say the same thing. Cause: herdr's agy rule (manifest 2026.10.05.1) reads only the
+      bottom 2 lines for the permission dialog's key hint, and an agy with a 5-line statusLine puts the hint 6th from the bottom, so herdr
+      called a session waiting on "Run this command?" idle or done. Shepr (v56) reads further up and said blocked, which was right.
+  Fix is in herdr, not Shepr: a local detection override (documented herdr feature, ~/.config/herdr/agent-detection/agy.toml, copy in
+      docs/herdr-agy-detection-override.toml) widens permission_prompt and question_prompt to the bottom 8 lines and trust_prompt to 14. Checked with
+      `herdr agent explain` on the three real screens in tests/ (blocked, blocked, idle) and live: herdr itself reported blocked for the whole
+      time a real agy prompt was up. Installed on larry, gus, vic (identical upstream manifest). It freezes agy detection until removed.
+  Side effects: `herdr server reload-agent-manifests` cleared herdr's "done, not yet viewed" markers (3 sessions on larry showed idle after).
+  Correction to the v56 entry above: the "agy approved the prompt on its own after about 6 s" observation was NOT reproduced (the prompt stood 16 s
+      with nobody answering), so the plugin-hook explanation is unproven; the two grants the first probe left were removed.
+
 2026-11-28  server+app  v56: Antigravity (agy) inside herdr
   Fred: "make sure shepr supports antigravity inside herdr". Checked against real agy 1.5.19 panes in herdr 0.9.5 on larry.
   Already worked: herdr lists agy panes (agent "agy") and Shepr showed, read and prompted them; its permission menu parses (numbered, "> " cursor).

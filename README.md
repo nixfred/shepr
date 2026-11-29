@@ -347,6 +347,12 @@ Existing folder can start it. Three things are its own:
   numbered choices) as done, not blocked. Shepr reads the screen of an idle or finished agy, and a live menu of agy's (its options
   right above its `↑/↓ Navigate` hint) makes it a blocked session with that question. Shepr never answers it by itself: you tap the
   option, and it moves there with the arrow keys and Enter, as for every agent.
+- **herdr's own panel can say done while the prompt is up.** herdr 0.9.5 finds an agy prompt by looking at the bottom 2 lines of the
+  screen, and an agy with a multi-line `statusLine` draws 5 lines under the prompt's hint, so herdr never matches and shows the session as
+  idle or done while Shepr (reading 12 lines up) says blocked. To make both say blocked, install the override in
+  `docs/herdr-agy-detection-override.toml` at `~/.config/herdr/agent-detection/agy.toml` and run `herdr server reload-agent-manifests`
+  (check with `herdr agent explain --file <screen.txt> --agent agy`). It freezes agy detection at that manifest version, so re-check it
+  when herdr.dev ships a newer one.
 - **Its folder-trust prompt** ("Do you trust the contents of this project?") is pressed for you, once, like Claude Code's
   (`SHEPR_AUTOTRUST=0` turns that off). agy draws that dialog on the terminal's alternate screen, which keeps nothing in scrollback, so
   when a pane's scrollback is empty Shepr reads the screen as drawn.
