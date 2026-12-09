@@ -1,59 +1,45 @@
 # Local override for herdr's agy (Antigravity CLI) detection rules, based on herdr.dev's agy manifest 2026.10.05.1.
 # Put it at ~/.config/herdr/agent-detection/agy.toml, then run: herdr server reload-agent-manifests
-# Only change: permission_prompt and question_prompt read the bottom 8 non-empty lines instead of 2, and trust_prompt the bottom 14 instead of 8.
-# Why: agy draws a dialog's key-hint row ("↑/↓ Navigate · tab Amend ...") directly above its footer ONLY when it has no statusLine. With a
-# multi-line statusLine (this one is 5 lines) the hint is the 6th line from the bottom, herdr's rule never matches, and herdr reports an agy
-# that is waiting on "Run this command?" as idle or done.
-# A local override always wins and so FREEZES agy detection: when herdr.dev ships a newer agy manifest, re-apply the two regions or delete this file.
+# Changes vs upstream:
+#   1. Multi-line custom statusLine sits under the prompt box and dialog key-hint rows, so dialog rules look
+#      at bottom_non_empty_lines(10)/(16), esc_cancel_footer_working at (10), and spinner_working at (26)
+#      (handling up to 12 checklist steps above the prompt box without losing the spinner).
+#   2. statusline_reviewing / statusline_working match statusLine state pills ("│ ● reviewing", "│ ● working",
+#      "│ ● tool_use") directly while keeping dialog blocker rules at higher priority (270-300).
+#   3. spinner_working excludes panes whose statusLine explicitly shows "│ ● ready" so scrollback cannot
+#      false-match.
+# A local override always wins and so FREEZES agy detection: when herdr.dev ships a newer agy manifest,
+# diff against ~/.local/state/herdr/agent-detection/remote/agy.toml, re-apply, then reload.
 id = "agy"
 version = "2026.10.05.1"
 min_engine_version = 1
-updated_at = "2026-10-05T00:00:00Z"
+updated_at = "2026-12-09T00:00:00Z"
 aliases = ["antigravity", "antigravity-cli"]
-
-# Evidence: Antigravity CLI 1.2.17 live pane reads, plus reporter captures
-# from 1.1.28 through 1.2.16.
-#
-# Dialogs replace the prompt box and end with a key-hint row directly above
-# the "esc to cancel" footer:
-#   permission: "↑/↓ Navigate · tab Amend · ctrl+g edit/expand command"
-#               "↑/↓ Navigate · tab Amend · f full diff"
-#   question:   "↑/↓ Navigate · enter Select · esc Skip"
-#   trust:      "↑/↓ Navigate · enter Confirm"
-#   slash menu: "↑/↓ Navigate · enter Select · tab Complete" (idle)
-# Some captures hold only the two footer rows, so dialog rules must not
-# require the question text.
-#
-# Working turns draw a braille spinner followed by either an -ing word or a
-# thought summary above the prompt box, and the footer reads "esc to cancel"
-# directly under the prompt box's bottom border. The idle footer reads
-# "? for shortcuts".
-#
-# Background tasks and subagents show "· N task(s)" in the footer and a task
-# panel under the prompt box. Once the agent is back at its prompt they do
-# not count as working.
 
 [[rules]]
 id = "permission_prompt"
 state = "blocked"
 priority = 300
-region = "bottom_non_empty_lines(8)"
+region = "bottom_non_empty_lines(10)"
 visible_blocker = true
-contains = ["navigate", "tab amend"]
+line_regex = ['(?i)^\s*↑/↓\s+navigate\b.*\btab\s+amend\b']
 
 [[rules]]
 id = "question_prompt"
 state = "blocked"
 priority = 290
-region = "bottom_non_empty_lines(8)"
+region = "bottom_non_empty_lines(10)"
 visible_blocker = true
-contains = ["navigate", "esc skip"]
+line_regex = ['(?i)^\s*↑/↓\s+navigate\b.*(?:\besc\s+(?:skip|cancel)\b|\bspace\s+toggle\b|\benter\s+submit\b)']
+not = [
+  { contains = ["tab complete"] },
+]
 
 [[rules]]
 id = "trust_prompt"
 state = "blocked"
 priority = 280
-region = "bottom_non_empty_lines(14)"
+region = "bottom_non_empty_lines(16)"
 visible_blocker = true
 contains = ["do you trust the contents of this project?", "yes, i trust this folder", "enter confirm"]
 
@@ -71,10 +57,26 @@ any = [
 ]
 
 [[rules]]
+id = "statusline_reviewing"
+state = "blocked"
+priority = 260
+region = "bottom_non_empty_lines(8)"
+visible_blocker = true
+line_regex = ['│\s*●\s+reviewing(?:\s|$)']
+
+[[rules]]
+id = "statusline_working"
+state = "working"
+priority = 120
+region = "bottom_non_empty_lines(8)"
+visible_working = true
+line_regex = ['│\s*●\s+(?:working|tool_use)(?:\s|$)']
+
+[[rules]]
 id = "esc_cancel_footer_working"
 state = "working"
 priority = 110
-region = "bottom_non_empty_lines(2)"
+region = "bottom_non_empty_lines(10)"
 visible_working = true
 regex = ['(?m)^\s*─{3,}\s*esc to cancel\b']
 
@@ -82,6 +84,9 @@ regex = ['(?m)^\s*─{3,}\s*esc to cancel\b']
 id = "spinner_working"
 state = "working"
 priority = 100
-region = "bottom_non_empty_lines(12)"
+region = "bottom_non_empty_lines(26)"
 visible_working = true
 line_regex = ['^\s*[\u2801-\u28FF]+\s+\S']
+not = [
+  { line_regex = ['│\s*●\s+ready(?:\s|$)'] },
+]
