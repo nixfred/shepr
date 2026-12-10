@@ -26,4 +26,12 @@ final class LiveStatusTests: XCTestCase {
     func testRoundTrip() throws {
         for (_, s) in LiveStatus.samples { XCTAssertEqual(try JSONDecoder().decode(LiveStatus.self, from: try JSONEncoder().encode(s)), s) }
     }
+
+    func testSameContentIgnoresTimestamp() {
+        let a = LiveStatus(t: 1000, b: 1, w: 2)
+        let b = LiveStatus(t: 1005, b: 1, w: 2)
+        let c = LiveStatus(t: 1005, b: 2, w: 2)
+        XCTAssertTrue(a.sameContent(as: b))
+        XCTAssertFalse(a.sameContent(as: c))
+    }
 }

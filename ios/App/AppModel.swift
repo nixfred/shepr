@@ -37,11 +37,22 @@ final class AppModel {
     private var client: ShepClient?
     private var loop: Task<Void, Never>?
     private var tracked = Set<String>()
+    private var replacing = Set<String>()
+    private var watchTasks: [Task<Void, Never>] = []
     private var watching = false
     private var lastSent: LiveStatus?
+    private var lastSentAt: Date?
     private let defaults = UserDefaults.standard
 
     // MARK: start up
+
+    func bootBackground() {
+        guard !ProcessInfo.processInfo.arguments.contains("-shepDemo") else { return }
+        if link == nil { loadLink() }
+        guard link != nil else { return }
+        syncActivityState()
+        watchActivities()
+    }
 
     func boot() async {
         // Testing aid: `xcrun simctl launch <device> com.nixfred.shepr.live -shepDemo` shows a busy made-up status and starts a card, with no host.
@@ -61,11 +72,12 @@ final class AppModel {
             }
             return
         }
-        loadLink()
+        if link == nil { loadLink() }
         guard link != nil else { return }
-        await refresh()
-        watchActivities()
         syncActivityState()
+        watchActivities()
+        startLoop()
+        await refresh()
     }
 
     func phaseChanged(_ p: ScenePhase) {
@@ -119,7 +131,14 @@ final class AppModel {
     func unpair() async {
         await stop()
         loop?.cancel(); loop = nil
+        for t in watchTasks { t.cancel() }
+        watchTasks.removeAll()
+        tracked.removeAll()
+        replacing.removeAll()
+        watching = false
+        lastSent = nil; lastSentAt = nil
         Vault.deviceStore().remove("device")
+        Vault.sealStore().remove("seal")
         defaults.removeObject(forKey: "shepr.live.link")
         link = nil; client = nil; push = nil
         status = .note("Not paired yet")
@@ -136,11 +155,15 @@ final class AppModel {
         } catch { message = "\(error)" }
     }
 
-    private func staleDate() -> Date { Date().addingTimeInterval(150) }
+    private func staleDate() -> Date { Date().addingTimeInterval(pushEnabled ? 45 * 60 : 150) }
 
     private func updateActivities(_ s: LiveStatus) async {
-        guard s != lastSent else { return }
+        let now = Date()
+        let unchanged = lastSent?.sameContent(as: s) == true
+        let keepAlive = !pushEnabled && (lastSentAt.map { now.timeIntervalSince($0) >= 60 } ?? true)
+        guard !unchanged || keepAlive else { return }
         lastSent = s
+        lastSentAt = now
         let content = ActivityContent(state: ShepActivityAttributes.ContentState(status: s), staleDate: staleDate())
         for a in Activity<ShepActivityAttributes>.activities { await a.update(content) }
     }
@@ -151,13 +174,16 @@ final class AppModel {
         guard ActivityAuthorizationInfo().areActivitiesEnabled else {
             message = "Live Activities are off for Shepr Live. Turn them on in Settings."; return
         }
-        for a in Activity<ShepActivityAttributes>.activities { await a.end(nil, dismissalPolicy: .immediate) }
+        for a in Activity<ShepActivityAttributes>.activities {
+            replacing.insert(a.id)
+            await a.end(nil, dismissalPolicy: .immediate)
+        }
         do {
             let act = try Activity<ShepActivityAttributes>.request(
                 attributes: ShepActivityAttributes(host: link?.host ?? "shepr"),
                 content: ActivityContent(state: ShepActivityAttributes.ContentState(status: status), staleDate: staleDate()),
                 pushType: pushEnabled ? PushType.token : nil)
-            lastSent = status
+            lastSent = status; lastSentAt = Date()
             track(act); message = ""
         } catch { message = "Could not start: \(error.localizedDescription)" }
         syncActivityState()
@@ -170,12 +196,10 @@ final class AppModel {
     }
 
     func syncActivityState() {
-        guard let a = Activity<ShepActivityAttributes>.activities.first else { activityState = "off"; return }
-        switch a.activityState {
-        case .active: activityState = "on"
-        case .stale: activityState = "stale"
-        default: activityState = "off"
-        }
+        let acts = Activity<ShepActivityAttributes>.activities
+        if acts.contains(where: { $0.activityState == .active }) { activityState = "on" }
+        else if acts.contains(where: { $0.activityState == .stale }) { activityState = "stale" }
+        else { activityState = "off" }
     }
 
     // MARK: push tokens (only when the build can receive pushes)
@@ -184,19 +208,28 @@ final class AppModel {
         for a in Activity<ShepActivityAttributes>.activities { track(a) }
         guard pushEnabled, !watching else { return }
         watching = true
-        Task { [self] in for await t in Activity<ShepActivityAttributes>.pushToStartTokenUpdates { await register(kind: "start", token: t, id: nil) } }
-        Task { [self] in for await a in Activity<ShepActivityAttributes>.activityUpdates { track(a) } }
+        if let existing = Activity<ShepActivityAttributes>.pushToStartToken {
+            watchTasks.append(Task { [self] in await register(kind: "start", token: existing, id: nil) })
+        }
+        watchTasks.append(Task { [self] in for await t in Activity<ShepActivityAttributes>.pushToStartTokenUpdates { await register(kind: "start", token: t, id: nil) } })
+        watchTasks.append(Task { [self] in for await a in Activity<ShepActivityAttributes>.activityUpdates { track(a) } })
     }
 
     private func track(_ a: Activity<ShepActivityAttributes>) {
         guard tracked.insert(a.id).inserted else { return }
-        if pushEnabled { Task { [self] in for await t in a.pushTokenUpdates { await register(kind: "update", token: t, id: a.id) } } }
-        Task { [self] in
+        if pushEnabled {
+            watchTasks.append(Task { [self] in for await t in a.pushTokenUpdates { await register(kind: "update", token: t, id: a.id) } })
+        }
+        watchTasks.append(Task { [self] in
             for await s in a.activityStateUpdates {
                 syncActivityState()
-                if s == .ended || s == .dismissed { await unregister(a.id); _ = tracked.remove(a.id) }
+                if s == .ended || s == .dismissed {
+                    let replaced = replacing.remove(a.id) != nil
+                    if !replaced { await unregister(a.id) }
+                    _ = tracked.remove(a.id)
+                }
             }
-        }
+        })
     }
 
     private func register(kind: String, token: Data, id: String?) async {

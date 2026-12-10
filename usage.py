@@ -61,6 +61,9 @@ def text(v, n):
     return "" if v is None else str(v)[:n]
 
 
+MAX_EPOCH_MS = 4_102_444_800_000        # 2100-01-01T00:00:00Z: rejects Go zero-time and huge bogus values
+
+
 def iso_ms(v):
     """Milliseconds since the epoch from an ISO time, or epoch seconds or milliseconds. 0 when it cannot be read."""
     if v is None or isinstance(v, bool):
@@ -69,7 +72,8 @@ def iso_ms(v):
         n = number(v)
         if n <= 0:
             return 0
-        return int(n * 1000) if n < 1e12 else int(n)
+        ms = int(n * 1000) if n < 1e12 else int(n)
+        return ms if 0 < ms <= MAX_EPOCH_MS else 0
     s = str(v).strip()
     if not s:
         return 0
@@ -81,7 +85,8 @@ def iso_ms(v):
         return 0
     if d.tzinfo is None:
         d = d.replace(tzinfo=datetime.timezone.utc)
-    return int(d.timestamp() * 1000)
+    ms = int(d.timestamp() * 1000)
+    return ms if 0 < ms <= MAX_EPOCH_MS else 0
 
 
 def window_id(resets_ms):
@@ -91,18 +96,23 @@ def window_id(resets_ms):
 
 def month_ms(resets_ms):
     """The length of the calendar month that ends at this reset (a February window is February long)."""
-    if not resets_ms:
+    if not resets_ms or resets_ms <= 0 or resets_ms > MAX_EPOCH_MS:
         return 30 * 86400_000
-    end = datetime.datetime.fromtimestamp(resets_ms / 1000, datetime.timezone.utc)
+    try:
+        end = datetime.datetime.fromtimestamp(resets_ms / 1000, datetime.timezone.utc)
+    except (OSError, OverflowError, ValueError):
+        return 30 * 86400_000
     y, mo = (end.year, end.month - 1) if end.month > 1 else (end.year - 1, 12)
+    if y < 1:
+        return 30 * 86400_000
     day = end.day
-    while True:
+    while day >= 1:
         try:
             start = end.replace(year=y, month=mo, day=day)
-            break
+            return max(86400_000, int((end - start).total_seconds() * 1000))
         except ValueError:
             day -= 1
-    return max(86400_000, int((end - start).total_seconds() * 1000))
+    return 30 * 86400_000
 
 
 def window_ms_for(label, resets_ms, prev_id):
@@ -189,7 +199,7 @@ def parse_claude_usage(payload):
     """Limit rows from Anthropic's usage payload. One payload speaks one convention (percent or fraction): any value >= 1 means percent."""
     if not isinstance(payload, dict):
         return []
-    b = lambda k: payload.get(k) if isinstance(payload.get(k), dict) else None
+    b = lambda k: payload.get(k) if isinstance(payload.get(k), dict) and payload.get(k).get("utilization") is not None else None
     weekly = b("seven_day_oauth_apps") or b("seven_day")
     session = b("five_hour")
     entries = payload.get("limits") if isinstance(payload.get("limits"), list) else []
@@ -430,13 +440,15 @@ def _env_unquote(raw):
     """The value only. A shell comment after it is not part of the value, and a # inside quotes is."""
     s = raw.strip()
     if s[:1] in "\"'":
-        q, i = s[0], 1
+        q, i, buf = s[0], 1, []
         while i < len(s):
-            if s[i] == "\\" and q == '"':
+            if s[i] == "\\" and q == '"' and i + 1 < len(s):
+                buf.append(s[i + 1])
                 i += 2
                 continue
             if s[i] == q:
-                return s[1:i]
+                return "".join(buf)
+            buf.append(s[i])
             i += 1
         return s.strip().strip('"').strip("'")
     out = []
@@ -474,7 +486,8 @@ def parse_kimi_usages(raw):
     out, seen = [], set()
     if not isinstance(raw, dict):
         return out
-    for e in (raw.get("limits") or []):
+    limits_raw = raw.get("limits") if isinstance(raw.get("limits"), list) else []
+    for e in limits_raw:
         if not isinstance(e, dict):
             continue
         d = e.get("detail") if isinstance(e.get("detail"), dict) else {}
@@ -601,13 +614,20 @@ class Meter:
         if not isinstance(ids, list) or any(not isinstance(i, str) or i not in known for i in ids):
             raise ValueError("ids must be a list of: " + ", ".join(known))
         keep = [p for p in known if p in ids]
-        os.makedirs(self.dir, mode=0o700, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=self.dir, prefix=".usage-tracked.", suffix=".tmp")
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w") as f:
-            json.dump(keep, f)
-        os.replace(tmp, self._tracked_path())
         with self.lock:
+            os.makedirs(self.dir, mode=0o700, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=self.dir, prefix=".usage-tracked.", suffix=".tmp")
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "w") as f:
+                    json.dump(keep, f)
+                os.replace(tmp, self._tracked_path())
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
             fresh = [p for p in keep if p not in self.tracked]
             self.tracked = keep
             for p in fresh:   # a provider just switched on is read on the next pass, not after its old wait
@@ -644,9 +664,11 @@ class Meter:
         now = self.now_ms()
         lines = []
         for key, pts in self.samples.items():
-            keep = max(now - SAMPLE_MAX_AGE_MS, now - 2 * max(self.win.get(key, 0), 3600_000))
+            win = self.win.get(key) or window_ms_for(key.partition("|")[2], 0, 0)
+            keep = max(now - SAMPLE_MAX_AGE_MS, now - 2 * max(win, 3600_000)) if win > 0 else (now - SAMPLE_MAX_AGE_MS)
             pts[:] = [p for p in pts if p[0] >= keep]
             lines += [json.dumps({"ts": t, "key": key, "pct": round(p, 6), "resets": r}) for t, p, r in pts]
+        tmp = None
         try:
             os.makedirs(self.dir, mode=0o700, exist_ok=True)
             fd, tmp = tempfile.mkstemp(dir=self.dir, prefix=".usage-samples.", suffix=".tmp")
@@ -654,9 +676,14 @@ class Meter:
             with os.fdopen(fd, "w") as f:
                 f.write("\n".join(lines) + ("\n" if lines else ""))
             os.replace(tmp, self._path())
+            tmp = None
             self.dirty = False
         except OSError:
-            pass
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
 
     def _record(self, key, ts, pct, rid):
         pts = self.samples.setdefault(key, [])
@@ -732,8 +759,8 @@ class Meter:
         resets, used = lim["resets_ms"], lim["used"]
         rid = window_id(resets) if resets > 0 else 0
         allpts = self.samples.get(key, [])
-        pts = [p for p in allpts if rid and p[2] == rid]
-        prev = max([p[2] for p in allpts if rid and p[2] and p[2] < rid] or [0])
+        pts = [p for p in allpts if rid and abs(p[2] - rid) <= GIFT_ID_SLACK_MS]
+        prev = max([p[2] for p in allpts if rid and p[2] and p[2] < rid - GIFT_ID_SLACK_MS] or [0])
         window = lim["window_ms"] or window_ms_for(label, resets, prev)
         row = {"label": label, "used": round(used, 4), "resets_ms": int(resets), "window_ms": int(window), "projected": -1.0, "dry_at": 0, "gift_at": 0, "series": []}
         if not (resets > now and window > 0):
@@ -766,10 +793,11 @@ class Meter:
                 live = rd["measured_ms"] > 0 and now - rd["measured_ms"] <= LIVE_MS
                 rows, seen = [], set()
                 for lim in rd["limits"]:
-                    same = (round(lim["used"], 4), window_id(lim["resets_ms"]), lim["window_ms"])
-                    if same in seen:   # Kimi reports its "total" and "code" month as one meter twice
-                        continue
-                    seen.add(same)
+                    if pid == "kimi":   # Kimi reports its "total" and "code" month as one meter twice
+                        same = (round(lim["used"], 4), window_id(lim["resets_ms"]), lim["window_ms"])
+                        if same in seen:
+                            continue
+                        seen.add(same)
                     rows.append(self._row(pid, lim, now, live))
                 agents.append({"id": pid, "name": name, "rows": rows, "live": live, "measured_at": int(rd["measured_ms"]), "tier": text(rd["tier"], 24),
                                "status": text(rd["status"], 120), "help": text(rd["help"], 200)})

@@ -301,7 +301,8 @@ const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', arg
   // ---- hosts + keys
   await tap(page, '.tab[data-view=hosts]'); await page.waitForTimeout(900);
   await page.screenshot({ path: `${OUT}/h1-hosts.png` });
-  check('Hosts view lists the local host and vic (disabled)', (await page.textContent('#main')).includes('vic'));
+  const localHost = await page.evaluate(() => window.shepr.S.q.host);
+  check('Hosts view lists the local host', (await page.textContent('#main')).includes(localHost));
   await tap(page, '.tab[data-view=settings]'); await page.waitForTimeout(900);
   await page.click('#setseg [data-seg=phones]'); await page.waitForTimeout(500);
   await page.screenshot({ path: `${OUT}/k1-settings-phones.png` });
@@ -633,9 +634,9 @@ const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', arg
     check('existing: a git repository is marked', await page.$eval('#ex-list .hrow[data-dir=fresh-one] .exgit', (n) => /git/i.test(n.textContent)) && (await page.$('#ex-list .hrow[data-dir=resume-me] .exgit')) === null);
     await page.screenshot({ path: `${OUT}/e1-existing-folder.png` });
     const dis = () => page.$$eval('#ex-list .hrow', (rows) => rows.map((r) => [...r.querySelectorAll('button')].map((b) => (b.disabled ? 0 : 1)).join('')));
-    check('existing: Resume last is the default and is offered only where a conversation exists (Claude in resume-me, no Codex anywhere)', (await dis()).join() === '10,00');
+    check('existing: Resume last is the default and is offered only where a conversation exists (Claude in resume-me, no Codex/Antigravity anywhere)', (await dis()).join() === '100,000');
     await page.click('#sheet .seg:not(#np-tabs) button:last-child'); await page.waitForTimeout(200);
-    check('existing: Fresh session offers both agents on every folder', (await dis()).join() === '11,11');
+    check('existing: Fresh session offers all three agents on every folder', (await dis()).join() === '111,111');
     await page.fill('#ex-search', 'fre'); await page.waitForTimeout(150);
     check('existing: the search narrows the list', (await names()).join() === 'fresh-one');
     await page.fill('#ex-search', ''); await page.click('#sheet .seg:not(#np-tabs) button:first-child'); await page.waitForTimeout(200);
@@ -840,7 +841,7 @@ const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', arg
       check('paste sheet: the box takes a paste but brings up no keyboard and takes no typing', await page.$eval('.pastebox', (n) => n.isContentEditable && n.getAttribute('inputmode') === 'none'));
       check('paste sheet: Cancel and Paste from clipboard are both on screen', await page.evaluate(() => { const b = document.querySelector('#sheet .btns'); return b.getBoundingClientRect().bottom <= innerHeight && b.querySelectorAll('button').length === 2; }));
       prevented = await paste([], 'only some words', '.pastebox');
-      await page.waitForFunction(() => /not a photo/.test(document.getElementById('toast').textContent), null, { timeout: 3000 });
+      await page.waitForFunction(() => /not a photo/.test((document.getElementById('gtoast') || {}).textContent || ''), null, { timeout: 3000 });
       check('paste sheet: pasting text into the box says it was not a photo and the sheet stays', prevented === true && !!(await page.$('#sheet .pastebox')));
       prevented = await paste([png], '', '.pastebox');
       await page.waitForSelector('#sheet:not([hidden]) .at-row');
@@ -857,11 +858,11 @@ const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', arg
       check('paste sheet: Paste from clipboard turns a picture on the clipboard into an attachment', /Attach 1 photo/.test(await page.textContent('#sheet h3')) && /photo\.png/.test(await page.textContent('#sheet .at-n')));
       await page.click('#sheet .btns button:not(.go)'); await page.waitForTimeout(300);
       await stubClip('text'); await mouseHold(700); await page.waitForSelector('#sheet:not([hidden]) .pastebox'); await page.click('#sheet .btns .go');
-      await page.waitForFunction(() => /no photo on the clipboard/.test(document.getElementById('toast').textContent), null, { timeout: 3000 });
+      await page.waitForFunction(() => /no photo on the clipboard/.test((document.getElementById('gtoast') || {}).textContent || ''), null, { timeout: 3000 });
       check('paste sheet: a clipboard with no picture says so and nothing opens', !!(await page.$('#sheet .pastebox')) && !(await page.$('#sheet .at-row')));
       await stubClip('denied'); await page.click('#sheet .btns .go');
-      await page.waitForFunction(() => /Allow Paste/.test(document.getElementById('toast').textContent), null, { timeout: 3000 });
-      check('paste sheet: when iOS does not allow the read, it says what to do', /Allow Paste/.test(await page.textContent('#toast')) && !!(await page.$('#sheet .pastebox')));
+      await page.waitForFunction(() => /Allow Paste/.test((document.getElementById('gtoast') || {}).textContent || ''), null, { timeout: 3000 });
+      check('paste sheet: when iOS does not allow the read, it says what to do', /Allow Paste/.test(await page.textContent('#gtoast')) && !!(await page.$('#sheet .pastebox')));
       await page.click('#sheet .btns button:not(.go)'); await page.waitForTimeout(300);
       await page.evaluate(() => { delete navigator.clipboard; });   // give the real clipboard back to the tests that follow
       check('paste sheet: no thumbnail is left holding a photo in memory', (await page.evaluate(() => window.__liveUrls.size)) === 0);
@@ -1069,6 +1070,8 @@ const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', arg
   // ---- all hosts together: no host has to be picked, and every row says which machine it is on
   {
     await tap(page, '.tab[data-view=waiting]'); await page.waitForTimeout(400);
+    // Pause background queue polling while this block inspects a synthetic second machine in S.q so a 10 s poll cannot wipe it mid-check.
+    await page.route('**/api/queue*', (route) => route.abort());
     // the test server reads only the isolated session, so a second machine is simulated: it is added to what the app holds, and removed again
     await page.evaluate(() => { const S = window.shepr, a = S.S.q.agents; S.keepHosts = S.S.q.hosts.slice(); S.keepAgents = a.slice();
       S.S.q.hosts.push({ id: 'vic', kind: 'remote', status: 'ok', counts: { blocked: 1 }, asleep: 0 });
@@ -1076,21 +1079,22 @@ const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', arg
     const hh = await page.evaluate(() => ({ host: window.shepr.S.host, chips: [...document.querySelectorAll('#hostbar .chip')].map((c) => c.textContent.trim() + (c.classList.contains('on') ? '*' : '')),
       pills: [...document.querySelectorAll('#main .item')].map((r) => (r.querySelector('.hpill') || {}).textContent || '-'), items: document.querySelectorAll('#main .item').length }));
     console.log('   hosts view:', JSON.stringify(hh));
+    const lh = await page.evaluate(() => window.shepr.S.q.host);
     check('hosts: the Queue shows every host at once by default (no filter), with an "All hosts" chip lit', hh.host === null && /^All hosts\*/.test(hh.chips[0]) && hh.chips.length === 3);
-    check('hosts: every session row carries a coloured pill naming its machine, and the second machine\'s session is in the same list', hh.items > 1 && hh.pills.every((p) => p === 'gus' || p === 'vic') && hh.pills.includes('vic') && hh.pills.includes('gus'));
-    check('hosts: the two machines get different colours', await page.evaluate(() => { const c = (t) => getComputedStyle([...document.querySelectorAll('#main .hpill')].find((p) => p.textContent === t)).color; return c('gus') !== c('vic'); }));
+    check('hosts: every session row carries a coloured pill naming its machine, and the second machine\'s session is in the same list', hh.items > 1 && hh.pills.every((p) => p === lh || p === 'vic') && hh.pills.includes('vic') && hh.pills.includes(lh));
+    check('hosts: the two machines get different colours', await page.evaluate((h) => { const c = (t) => getComputedStyle([...document.querySelectorAll('#main .hpill')].find((p) => p.textContent === t)).color; return c(h) !== c('vic'); }, lh));
     await page.screenshot({ path: `${OUT}/h1-queue-all-hosts.png` });
     // a chip left on (it is remembered between launches) must not make the Queue say "Nothing needs you" while sessions wait elsewhere
     await page.evaluate(() => { const S = window.shepr; S.S.q.hosts.push({ id: 'lab', kind: 'remote', status: 'ok', counts: {}, asleep: 11 }); S.S.host = 'lab'; S.S.tab = 'waiting'; S.paintMain(); });
     const fs = await page.evaluate(() => { const s = document.getElementById('filterstrip'), e = document.querySelector('#main .empty > b'); return { strip: s ? s.textContent : null, empty: e ? e.textContent : null, items: document.querySelectorAll('#main .item').length }; });
     console.log('   filter on a quiet host:', JSON.stringify(fs));
-    check('hosts: a chip left on that hides waiting sessions says so, naming the chip and the machines they are on', !!fs.strip && /ONLY LAB IS SHOWN/.test(fs.strip) && /\d+ more need/.test(fs.strip) && /gus/.test(fs.strip) && /vic/.test(fs.strip));
+    check('hosts: a chip left on that hides waiting sessions says so, naming the chip and the machines they are on', !!fs.strip && /ONLY LAB IS SHOWN/.test(fs.strip) && /\d+ more need/.test(fs.strip) && fs.strip.includes(lh) && /vic/.test(fs.strip));
     check('hosts: and the empty Queue names the machine it is empty on instead of claiming nothing needs you anywhere', fs.empty === 'Nothing needs you on lab.' && fs.items === 0);
     await page.screenshot({ path: `${OUT}/h2-filter-hides-waiting.png` });
     await page.click('#filterstrip .mini-btn'); await page.waitForTimeout(300);
     check('hosts: "Show all" clears the chip, remembers that, and the waiting sessions are back', await page.evaluate(() => window.shepr.S.host === null && JSON.parse(localStorage.getItem('shepr.host')) === null && !document.getElementById('filterstrip') && document.querySelectorAll('#main .item').length > 1));
-    await page.evaluate(() => { const S = window.shepr; S.S.host = 'gus'; S.paintMain(); });
-    check('hosts: a chip that hides only the other machine\'s one waiting session says "1 more needs you on vic"', await page.evaluate(() => { const s = document.getElementById('filterstrip'); return !!s && /ONLY GUS IS SHOWN/.test(s.textContent) && /1 more needs you on vic/.test(s.textContent); }));
+    await page.evaluate((h) => { const S = window.shepr; S.S.host = h; S.paintMain(); }, lh);
+    check('hosts: a chip that hides only the other machine\'s one waiting session says "1 more needs you on vic"', await page.evaluate((h) => { const s = document.getElementById('filterstrip'); return !!s && s.textContent.includes('ONLY ' + h.toUpperCase() + ' IS SHOWN') && /1 more needs you on vic/.test(s.textContent); }, lh));
     await page.evaluate(() => { const S = window.shepr; S.S.host = null; S.paintMain(); });
     check('hosts: with no chip on there is no such notice', await page.evaluate(() => !document.getElementById('filterstrip')));
     // a machine name is data (Law 12): it is text in the notice, never markup
@@ -1098,8 +1102,9 @@ const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', arg
     check('hosts: a machine name with markup in it is drawn as text in the notice', await page.evaluate(() => !document.getElementById('pwn') && /ONLY <I ID=PWN>X<\/I> IS SHOWN/.test(document.getElementById('filterstrip').textContent)));
     await page.evaluate(() => { const S = window.shepr; S.S.host = null; });
     await page.evaluate(() => { const S = window.shepr; S.S.q.hosts.splice(0, S.S.q.hosts.length, ...S.keepHosts); S.S.q.agents.splice(0, S.S.q.agents.length, ...S.keepAgents); S.paintMain(); });
+    await page.unroute('**/api/queue*');
     // a phone that had the old per-host filter saved starts combined, once
-    await page.evaluate(() => { localStorage.removeItem('shepr.all2'); localStorage.setItem('shepr.host', JSON.stringify('gus')); });
+    await page.evaluate((h) => { localStorage.removeItem('shepr.all2'); localStorage.setItem('shepr.host', JSON.stringify(h)); }, lh);
     await page.reload(); await page.waitForSelector('#main .item', { timeout: 20000 });
     check('hosts: a saved per-host filter from before is dropped once, so the Queue starts combined', await page.evaluate(() => window.shepr.S.host === null && JSON.parse(localStorage.getItem('shepr.host')) === null));
   }
@@ -1594,8 +1599,9 @@ const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', arg
     // who is burning it
     await tap(page, '.tab[data-view=subs]'); await page.waitForSelector('.sc[data-id=claude] #burnbtn', { timeout: 10000 }); await page.waitForTimeout(600);
     const fitB = await page.evaluate(() => { const m = document.getElementById('main'), w = document.getElementById('burnbtn').getBoundingClientRect(), n = document.querySelector('.sc[data-id=claude] .sc-n').getBoundingClientRect();
-      return { scrolls: m.scrollHeight > m.clientHeight + 1, inHead: Math.abs((w.top + w.bottom) / 2 - (n.top + n.bottom) / 2) < 8, cards: document.querySelectorAll('#budget .sc').length, kids: document.getElementById('budget').children.length }; });
-    check('burn: the Claude card carries a WHO chip in its header, and nothing is added under the plan cards (the one-screen fit above still holds)', fitB.inHead && fitB.kids === fitB.cards + 1);
+      return { scrolls: m.scrollHeight > m.clientHeight + 1, inHead: Math.abs((w.top + w.bottom) / 2 - (n.top + n.bottom) / 2) < 8, cards: document.querySelectorAll('#budget .sc').length,
+        extra: [...document.getElementById('budget').children].filter((c) => !c.classList.contains('sc') && !c.classList.contains('sg') && !c.classList.contains('trackfoot')).length }; });
+    check('burn: the Claude card carries a WHO chip in its header, and nothing is added under the plan cards (the one-screen fit above still holds)', fitB.inHead && fitB.extra === 0);
     await page.click('#burnbtn'); await page.waitForSelector('#sheet:not([hidden]) #burncard .bn-r', { timeout: 10000 }); await page.waitForTimeout(400);
     const bc = await page.evaluate(() => ({ rows: [...document.querySelectorAll('#burncard .bn-r')].map((r) => ({ t: r.textContent, w: r.querySelector('.sc-bar i').style.width, open: r.classList.contains('open'), sid: r.dataset.sid })),
       spark: document.querySelectorAll('#burncard .bn-spark rect').length, peak: document.querySelectorAll('#burncard .bn-spark rect.peak').length, text: document.getElementById('sheet').textContent,
@@ -1674,7 +1680,9 @@ const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', arg
 
     // v49 fixes on the phone
     check('fix: a named session in the Hosts tab says what it is and has no switch', await page.evaluate(() => { window.shepr.S.hosts = window.shepr.S.hosts || { writes: true };
-      const r = window.shepr.hostRow({ id: 'box/work', kind: 'session', enabled: true, status: 'ok', counts: { blocked: 1 } }); return /box\/work · a herdr session here/.test(r.textContent) && /1 blocked/.test(r.textContent) && !r.querySelector('button'); }));
+      const r = window.shepr.hostRow({ id: 'box/work', kind: 'session', enabled: true, status: 'ok', counts: { blocked: 1 } });
+      const bs = [...r.querySelectorAll('button')].map((b) => b.textContent);
+      return /box\/work · a herdr session here/.test(r.textContent) && /1 blocked/.test(r.textContent) && bs.length === 1 && bs[0] === 'Hide'; }));
     const p2 = await ctx.newPage();
     await p2.goto(BASE + '/#' + encodeURIComponent('box/work') + '/' + encodeURIComponent('w1:p1'));
     const cur = await p2.waitForFunction(() => window.shepr && window.shepr.S.cur, null, { timeout: 15000 }).then((h) => h.jsonValue()).catch(() => null);

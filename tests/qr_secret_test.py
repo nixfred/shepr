@@ -222,11 +222,48 @@ alive = os.path.isfile(mine)
 rc = finish(p, "sigint")
 check("wait mode with --png FILE: a picture the user named stays (it is theirs)", alive and rc == 1 and os.path.isfile(mine), (rc, out))
 
+# 12c. SIGTERM in wait mode cleans PNG + pairing.json; failure before QR leaves no pairing.json; tight SIGINT loop never leaks
+w = world()
+p, out = wait_pair(w, "--png"); png = out.get("png") or ""
+alive = bool(png) and os.path.isfile(png)
+p.send_signal(signal.SIGTERM)
+rc = finish(p, "term")
+check("wait mode, SIGTERM: exit 1, the private picture and pairing.json are gone",
+      alive and rc == 1 and not os.path.exists(png) and not os.path.exists(os.path.join(w["state"], "pairing.json")), (rc, png))
+
+w = world(); d = os.path.join(w["root"], "adir"); os.makedirs(d)
+r = pair(w, "--png", d)
+check("SEC-04: --png at a directory fails BEFORE writing pairing.json", r.returncode != 0 and not os.path.exists(os.path.join(w["state"], "pairing.json")))
+
+w = world()
+r = subprocess.run([sys.executable, "-I", SERVER, "pair", "--no-wait", "--png", "--json"],
+                   env={"PATH": "/nonexistent", "HOME": w["home"], "SHEPR_STATE": w["state"], "SHEPR_LOCAL_ONLY": "1",
+                        "SHEPR_URL": "http://127.0.0.1:1"}, capture_output=True, text=True, timeout=60)
+check("SEC-04: missing qrencode fails BEFORE writing pairing.json", r.returncode != 0 and not os.path.exists(os.path.join(w["state"], "pairing.json")))
+
+sig_ok = True
+for _ in range(5):
+    w = world()
+    p, out = wait_pair(w, "--png"); png = out.get("png") or ""
+    rc = finish(p, "sigint")
+    if rc != 1 or not png or os.path.exists(png) or os.path.exists(os.path.join(w["state"], "pairing.json")):
+        sig_ok = False; break
+check("SEC-04: tight 5x wait_pair + immediate SIGINT never races or leaks PNG/pairing.json", sig_ok)
+
 # 13. the plugin itself: no /tmp fallback, no secret in an argument, no rm
 qml = open(os.path.join(HERE, "..", "Service.qml")).read()
 check("Service.qml: no /tmp fallback and no hand-built picture path", '"/tmp"' not in qml and "pairPngPath" not in qml and "runtimeDir" not in qml)
 check("Service.qml: asks for the private picture (--png with no file name)", '"pair", "--png", "--json"' in qml)
 check("Service.qml: the QR cleanup is the CLI's cancel, not an rm of a guessed path", '"rm"' not in qml and '"pair", "--cancel"' in qml)
+check("Service.qml QML-1: parses tailscale, unit_error and front, and clears running on non-zero status exit",
+      "d.tailscale" in qml and "d.unit_error" in qml and "d.front" in qml and "frontUnreachable" in qml and "root.running = false" in qml)
+check("Service.qml QML-2: applyPair ignores empty stdout so stderr error is never overwritten",
+      'if (text.trim() === "") return' in qml and "warning:" in qml)
+check("Service.qml QML-3: startPairing and endPairing serialize against running cancelCode",
+      "pendingStart" in qml and "pendingCancel" in qml and "if (cancelCode.running)" in qml)
+panel_qml = open(os.path.join(HERE, "..", "ShepPanel.qml")).read()
+check("ShepPanel.qml QML-1: surfaces svc.problemText in the plain-text banner",
+      "svc.problemText" in panel_qml and "textFormat: Text.PlainText" in panel_qml)
 
 print(f"\n{'ALL PASS' if not bad else str(bad) + ' FAILED'}")
 sys.exit(1 if bad else 0)

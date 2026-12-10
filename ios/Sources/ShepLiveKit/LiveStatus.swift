@@ -81,6 +81,11 @@ public struct LiveStatus: Codable, Hashable, Sendable {
     }
     enum CodingKeys: String, CodingKey { case v, t, b, d, w, i, z, h, r, m, x }
 
+    public func sameContent(as other: LiveStatus) -> Bool {
+        v == other.v && b == other.b && d == other.d && w == other.w && i == other.i && z == other.z
+            && h == other.h && r == other.r && m == other.m && x == other.x
+    }
+
     public static func note(_ text: String, now: Date = Date()) -> LiveStatus {
         LiveStatus(t: Int(now.timeIntervalSince1970), x: text)
     }

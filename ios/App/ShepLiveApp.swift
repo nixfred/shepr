@@ -3,8 +3,14 @@ import ShepLiveKit
 
 @main
 struct ShepLiveApp: App {
-    @State private var model = AppModel()
+    @State private var model: AppModel
     @Environment(\.scenePhase) private var phase
+
+    init() {
+        let m = AppModel()
+        m.bootBackground()   // start watching ActivityKit tokens even on headless push-to-start wakeups
+        _model = State(initialValue: m)
+    }
 
     var body: some Scene {
         WindowGroup {

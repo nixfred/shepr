@@ -108,4 +108,30 @@ check("form: a plain permission dialog is not a form", srv.parse_menu(SINGLE)["f
 check("form: a single multi-select question with no tab bar is not a form", srv.parse_menu(MULTI_ON_OPTION)["form"] is False)
 check("form: a single question with a typing row is not a form", srv.parse_menu(FREE)["form"] is False)
 
+# ---- S2-03: wrapped indented description saying "Submit" or "Next" must never inject a fake action row or shift indices
+WRAP_SINGLE = """Pick one
+
+❯ 1. Run build
+     Submit
+  2. Skip build
+     Next
+
+Enter to select · ↑/↓ to navigate · Esc to cancel"""
+ws = srv.parse_menu(WRAP_SINGLE)
+check("S2-03 single-select: indented 'Submit'/'Next' descriptions do not create action or shift indices",
+      ws and not ws["multi"] and ws.get("action") is None and [o["idx"] for o in ws["options"]] == [0, 1])
+
+WRAP_MULTI = """Pick steps
+
+❯ 1. [ ] Build
+     Next
+  2. [ ] Deploy
+     Submit
+     Submit
+
+Enter to select · ↑/↓ to navigate · Esc to cancel"""
+wm = srv.parse_menu(WRAP_MULTI)
+check("S2-03 multi-select: only the Submit row after the last checkbox counts as action, indices stay exact",
+      wm and wm["multi"] and [o["idx"] for o in wm["options"]] == [0, 1] and wm["action"] and wm["action"]["idx"] == 2 and wm["action"]["label"] == "Submit")
+
 sys.exit(0 if ok else 1)

@@ -2,7 +2,7 @@
    Goal: when the tailnet is unreachable, the user sees YOUR app with YOUR message,
    not Safari's error page. It is NOT a general offline database. */
 
-const VERSION = 'shepr-v56';
+const VERSION = 'shepr-v57';
 // The app shell: everything needed to paint a useful screen with no network.
 const SHELL = ['./', 'index.html', 'app.css', 'app.js', 'manifest.webmanifest', 'icons/icon-180.png', 'icons/icon-192.png'];
 
@@ -30,17 +30,18 @@ self.addEventListener('fetch', (e) => {
   // The queue: network first, so you get fresh data when home is reachable and the last known
   // answer (labelled with its time by app.js) when it is not.
   if (url.pathname === '/api/queue') {
+    const qKey = '/api/queue';   // normalize /api/queue and /api/queue?fresh=1 to one cache slot so offline fallback always hits
     e.respondWith(
       fetch(req)
         .then((res) => {
           // Only a good answer is worth keeping: a cached 401 would hide the pairing screen.
-          if (res.ok) { const copy = res.clone(); caches.open(VERSION).then((c) => c.put(req, copy)); }
+          if (res.ok) { const copy = res.clone(); caches.open(VERSION).then((c) => c.put(qKey, copy)); }
           return res;
         })
-        .catch(() => caches.match(req).then(async (hit) => {
+        .catch(() => caches.match(qKey).then(async (hit) => {
           // Offline: the last queue, but LABELLED as old. Its own age_s was true when it was cached, so
           // recompute it from when it was built, or the app would show frozen statuses as current.
-          if (!hit) return hit;
+          if (!hit) return Response.error();
           try {
             const q = await hit.clone().json();
             q.cached = true;
@@ -66,7 +67,7 @@ self.addEventListener('fetch', (e) => {
     }).then((res) => {
       if (res.ok) { const copy = res.clone(); caches.open(VERSION).then((c) => c.put(req, copy)); }
       return res;
-    }).catch(() => caches.match(req).then((hit) => hit || caches.match('index.html')))
+    }).catch(() => caches.match(req).then((hit) => hit || (req.mode === 'navigate' ? caches.match('index.html') : Response.error())))
   );
 });
 
@@ -80,7 +81,14 @@ const swB64u = (buf) => btoa(String.fromCharCode.apply(null, new Uint8Array(buf)
 const swKv = (key) => new Promise((res, rej) => {
   const r = indexedDB.open('shepr', 1);
   r.onupgradeneeded = () => r.result.createObjectStore('kv');
-  r.onsuccess = () => { const g = r.result.transaction('kv', 'readonly').objectStore('kv').get(key); g.onsuccess = () => res(g.result); g.onerror = () => rej(g.error); };
+  r.onsuccess = () => {
+    const db = r.result;
+    const tx = db.transaction('kv', 'readonly');
+    const g = tx.objectStore('kv').get(key);
+    tx.oncomplete = () => { db.close(); res(g.result); };
+    tx.onerror = () => { db.close(); rej(tx.error || g.error); };
+    tx.onabort = () => { db.close(); rej(tx.error || new Error('storage read aborted')); };
+  };
   r.onerror = () => rej(r.error);
 });
 const swDevice = () => swKv('device');

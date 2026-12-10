@@ -147,5 +147,18 @@ it = {i["dir"]: i for i in v["items"]}
 check("folders: each folder says when Antigravity last ran there, and it counts for the sort",
       it["alpha"]["agy"] == hit[0] and it["alpha"]["last"] == hit[0] and it["beta"]["agy"] is None and v["items"][0]["dir"] == "alpha")
 
+# S2-13: symlinked project folder resumes agy conversation recorded under the symlink path
+sym_dir = os.path.join(proj, "alpha-link")
+os.symlink(A, sym_dir)
+sym_uri = "file://" + sym_dir.replace(" ", "%20")
+SYM_ID = "55555555-5555-4555-8555-555555555555"
+db = sqlite3.connect(os.path.join(srv.AGY_HOME, "conversation_summaries.db"))
+db.execute("INSERT INTO conversation_summaries VALUES (?,?,?,?,?)", (SYM_ID, json.dumps([sym_uri]), "2026-11-29 12:00:00+00:00", "", 0))
+db.commit(); db.close()
+srv._agy_idx["t"] = 0
+p_sym = srv.plan_open_folder({"host": "gus", "dir": "alpha-link", "agent": "agy", "mode": "continue"})
+check("S2-13: symlinked folder plan_open_folder resumes agy conversation recorded under symlink path",
+      shlex.split(srv.PLANS[p_sym["nonce"]]["steps"][0]["cmd"])[-2:] == ["--conversation", SYM_ID])
+
 print("ALL PASS" if ok else "SOME FAILED")
 sys.exit(0 if ok else 1)

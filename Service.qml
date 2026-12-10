@@ -29,11 +29,32 @@ Item {
   property var units: []
   property bool herdr: false
   property string herdrError: ""
+  property string tailscale: ""
+  property var unitError: null
+  property var front: null
+  property var bootUnsafe: []
   property var counts: ({})
   property var waiting: []
   property string lastError: ""
   property double updatedAt: 0
   readonly property int blocked: counts && counts.blocked ? counts.blocked : 0
+  readonly property bool frontUnreachable: running && front && (front.dead === true || !Array.isArray(front.listening) || front.listening.length === 0)
+  readonly property string problemText: {
+    if (unitError && typeof unitError === "object") {
+      var u = (unitError.unit || "shepr") + " is failing to start"
+      if (unitError.last) u += ": " + String(unitError.last)
+      if (unitError.fix) u += "  Fix: " + String(unitError.fix)
+      return u
+    }
+    if (frontUnreachable) {
+      return (front && front.error) ? "Phones cannot reach Shepr: " + String(front.error) : "Phones cannot reach Shepr right now."
+    }
+    if (running && tailscale && tailscale !== "Running") {
+      return "Tailscale is " + tailscale + " on this machine."
+    }
+    if (lastError !== "") return lastError
+    return ""
+  }
 
   function count(state) { return counts && counts[state] ? counts[state] : 0 }
 
@@ -47,6 +68,10 @@ Item {
     build = typeof d.build === "string" ? d.build : ""
     herdr = d.herdr === true
     herdrError = typeof d.herdr_error === "string" ? d.herdr_error : ""
+    tailscale = typeof d.tailscale === "string" ? d.tailscale : ""
+    unitError = (d.unit_error && typeof d.unit_error === "object") ? d.unit_error : null
+    front = (d.front && typeof d.front === "object") ? d.front : null
+    bootUnsafe = Array.isArray(d.boot_unsafe) ? d.boot_unsafe : []
     counts = d.counts || ({})
     waiting = Array.isArray(d.waiting) ? d.waiting : []
     units = Array.isArray(d.units) ? d.units : []
@@ -65,8 +90,15 @@ Item {
   Process {
     id: statusProc
     command: ["python3", root.pluginDir + "server.py", "status", "--json"]
-    stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.apply(text) }
+    stdout: StdioCollector { waitForEnd: true; onStreamFinished: if (text.trim() !== "") root.apply(text) }
     stderr: StdioCollector { waitForEnd: true; onStreamFinished: if (text.trim() !== "") root.lastError = text.trim().split("\n").slice(-1)[0] }
+    onExited: function(code) {
+      if (code !== 0) {
+        root.running = false
+        if (root.lastError === "") root.lastError = "shepr status exited " + code
+        root.ready = true
+      }
+    }
   }
 
   // ---- pairing a phone
@@ -82,21 +114,27 @@ Item {
   property string pairedNote: ""
   property int devicesWhenPairing: 0
   property int pairSerial: 0
+  property bool pendingStart: false
+  property bool pendingCancel: false
 
   readonly property int pairSecondsLeft: pairing ? Math.max(0, Math.round(pairExpires - now)) : 0
 
   function startPairing() {
     if (pairBusy || pairing || !running) return
     pairError = ""; pairedNote = ""; pairStderr = ""; pairExit = 0; pairBusy = true; devicesWhenPairing = devices
+    if (cancelCode.running) { pendingStart = true; return }
     pairProc.running = true
   }
 
   function endPairing() {
+    pendingStart = false
     pairing = false; pairCode = ""; pairImage = ""; pairExpires = 0
+    if (cancelCode.running) { pendingCancel = true; return }
     cancelCode.running = true   // drops the code, so a cancelled code cannot be redeemed, and removes the QR picture that holds it
   }
 
   function applyPair(text) {
+    if (text.trim() === "") return
     var d
     try { d = JSON.parse(text) } catch (e) { pairError = "pairing printed something unexpected"; return }
     if (!d || typeof d.code !== "string" || typeof d.expires !== "number") { pairError = "pairing printed something unexpected"; return }
@@ -119,7 +157,8 @@ Item {
     stderr: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        root.pairStderr = text.trim().split("\n").slice(-1)[0].replace(/^shepr: /, "")
+        var lines = text.trim().split("\n").map(function(l) { return l.trim() }).filter(function(l) { return l !== "" && !/^shepr:\s*warning:/i.test(l) })
+        root.pairStderr = lines.map(function(l) { return l.replace(/^shepr:\s*/, "") }).join(" ")
         if (root.pairExit !== 0 && !root.pairing && root.pairStderr !== "") root.pairError = root.pairStderr   // stderr can arrive after the exit
       }
     }
@@ -130,7 +169,18 @@ Item {
     }
   }
 
-  Process { id: cancelCode; command: ["python3", root.pluginDir + "server.py", "pair", "--cancel"] }
+  Process {
+    id: cancelCode
+    command: ["python3", root.pluginDir + "server.py", "pair", "--cancel"]
+    onExited: function() {
+      if (root.pendingCancel) { root.pendingCancel = false; cancelCode.running = true; return }
+      if (root.pendingStart) {
+        root.pendingStart = false
+        if (root.running && !root.pairing) pairProc.running = true
+        else root.pairBusy = false
+      }
+    }
+  }
 
   Timer {
     interval: 1000; running: root.pairing; repeat: true

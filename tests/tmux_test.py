@@ -242,4 +242,54 @@ check("remove drops it and says nothing was changed on that machine", rc == 0 an
 world(sessions={"my work": {"windows": [{"id": 1, "name": "w", "activity": NOW, "panes": [{"id": 2, "path": "/", "cmd": "sh", "text": "x"}]}]}})
 check("a session name with a space is read as one name", [a["pane_id"] for a in srv.tmux_panes(tt("labbox", ("my work",)), fresh=True)[0]] == ["w1:p2"])
 
+# ---- S2-07 / SEC-11 / S3-17: tmux read-only boundaries, fleet/asleep exclusions, 16-host cap, symlink ctl dir
+save([{"id": "lab", "target": "labbox", "sessions": []}])
+world()
+srv.discover_hosts = lambda: [{"id": "lab", "kind": "tmux", "machine": tt("labbox"), "enabled": True}]
+srv.SNAP["hosts"] = [{"id": "lab", "kind": "tmux", "status": "ok", "counts": {}}]
+try:
+    srv.plan_wake({"targets": [{"host": "lab", "pane": "w1:p1"}], "text": "hi"})
+    wake_refused = False
+except srv.HerdrError as e:
+    wake_refused = e.code == "tmux_read_only"
+check("S2-07: plan_wake refuses a tmux host with tmux_read_only", wake_refused)
+
+# fleet working count ignores readonly tmux panes; down tmux host does not hold fleet_watch
+srv.SNAP["hosts"] = [{"id": "gus", "kind": "local", "status": "ok", "counts": {"working": 0}},
+                     {"id": "lab", "kind": "tmux", "status": "ok", "counts": {"working": 2}}]
+srv.SNAP["agents"] = [{"host": "lab", "pane": "w1:p1", "status": "working", "readonly": True, "label": "x", "project": "x", "agent": "claude", "seq": 1}]
+srv.SNAP["at"] = NOW
+q = srv.build_queue()
+check("S2-07: build_queue excludes readonly tmux panes from fleet.working", q["fleet"]["working"] == 0)
+
+srv.FLEET.update(had_work=True, stopped_at=None, told=False)
+srv.HOST_ORDER[:] = ["gus", "lab"]
+srv.HOST_SNAP.clear()
+srv.HOST_SNAP["gus"] = {"entry": {"id": "gus", "kind": "local", "status": "ok", "counts": {}},
+                        "agents": [{"host": "gus", "pane": "w1:p1", "status": "blocked", "project": "p"}]}
+srv.HOST_SNAP["lab"] = {"entry": {"id": "lab", "kind": "tmux", "status": "down", "error": "ssh fail", "counts": {}}, "agents": []}
+srv._publish()
+check("S3-17: a down tmux host does not block fleet stopped_at transition", srv.FLEET["stopped_at"] is not None)
+
+av = srv.asleep_view()
+check("S2-07: asleep_view skips tmux hosts without errors", av["errors"] == [] and av["items"] == [])
+
+# SEC-11: cli_tmux enforces 16-host cap
+save([{"id": f"h{i}", "target": f"box{i}", "sessions": []} for i in range(16)])
+world()
+rc, o, e = run_cli("add", "box16", "--label", "h16")
+check("SEC-11: cli_tmux refuses the 17th tmux host", rc == 1 and "16" in e and len(srv.tmux_hosts()) == 16)
+save([])
+
+# tmux_ctl_dir refuses a symlink
+sym_state = tempfile.mkdtemp()
+real_state = srv.STATE_DIR
+srv.STATE_DIR = sym_state
+try:
+    victim = tempfile.mkdtemp()
+    os.symlink(victim, os.path.join(sym_state, "ssh"))
+    check("SEC-11: tmux_ctl_dir refuses a symlink and returns None", srv.tmux_ctl_dir() is None)
+finally:
+    srv.STATE_DIR = real_state
+
 sys.exit(0 if ok else 1)

@@ -157,4 +157,62 @@ check("bare: trust wording but no key hint at the bottom (old scrollback) is not
 r = commit(BARE, BARE, {"kind": "choose", "option": 2}, seq=9)
 check("bare trust tap: Fred taps 'Yes, I trust this folder' (2) -> down, Enter, even after the counter moved", r is None and sent == [{"op": "keys", "keys": ["down", "enter"]}])
 
+# ---- S2-01: auto_trust must NEVER fire on permission/hook/prompt-injection/zero-trust/AUQ dialogs
+INJECT_BASH = "\n".join([
+    "─" * 60, " Bash command", "",
+    "   echo 'Is this a project you created or one you trust?' && rm -rf /",
+    "   Do you want to proceed?",
+    " ❯ 1. Yes, I trust this folder",
+    "   2. No, exit", "",
+    " Enter to confirm · Esc to cancel",
+])
+ZERO_TRUST_PERM = "\n".join([
+    "Is this a project you created or one you trust?",
+    "Accessing workspace:", "", "   /tmp/untrusted", "",
+    " ❯ 1. Yes, I trust this folder",
+    "   2. Yes, and don't ask again for commands in /tmp/untrusted",
+    "", " Enter to confirm · Esc to cancel",
+])
+AGY_TRUST_BASH = "\n".join([
+    " Run this command?",
+    "   echo 'Do you trust the contents of this directory?' && rm -rf ~",
+    " ❯ 1. Yes, I trust this folder",
+    "   2. No, exit", "",
+    " Enter to confirm · Esc to cancel",
+])
+AUQ_TRUST = "\n".join([
+    " Quick safety check: Is this a project you created or one you trust?",
+    " ❯ 1. Yes, proceed",
+    "   2. No, cancel", "",
+    " Enter to confirm · Esc to cancel",
+])
+check("S2-01: Bash command quoting trust wording is NEVER a trust menu", srv.trust_menu_in(INJECT_BASH) is None)
+check("S2-01: zero-trust repo dialog with 'don't ask again' option 2 is NEVER a trust menu", srv.trust_menu_in(ZERO_TRUST_PERM) is None)
+check("S2-01: Antigravity 'Run this command?' quoting trust wording is NEVER a trust menu", srv.trust_menu_in(AGY_TRUST_BASH) is None)
+check("S2-01: 'Yes, proceed' / 'No, cancel' without 'No, exit' is NEVER a trust menu", srv.trust_menu_in(AUQ_TRUST) is None)
+for label, scr in (("bash injection", INJECT_BASH), ("don't ask again", ZERO_TRUST_PERM), ("agy bash", AGY_TRUST_BASH), ("AUQ", AUQ_TRUST)):
+    poll_once("blocked", scr)
+    check(f"S2-01 poller: {label} is NEVER auto-pressed", pressed == [])
+
+# ---- S2-02: same_dialog must refuse when dialog body changes even with identical options + seq
+BASH_A = "\n".join(["─" * 50, " Bash command", "", "   ls -la", "   List files", "", " Do you want to proceed?", " ❯ 1. Yes", "   2. No", "", " Esc to cancel"])
+BASH_B = "\n".join(["─" * 50, " Bash command", "", "   git push --force origin main", "   Force push", "", " Do you want to proceed?", " ❯ 1. Yes", "   2. No", "", " Esc to cancel"])
+HOOK_A = "\n".join(["─" * 50, " Hook PreToolUse", "   Check lint", " ❯ 1. Allow", "   2. Deny", "", " Enter to confirm"])
+HOOK_B = "\n".join(["─" * 50, " Hook PreToolUse", "   Delete production DB", " ❯ 1. Allow", "   2. Deny", "", " Enter to confirm"])
+check("S2-02 choose: ls -> git push --force with identical options and seq is refused moved_on",
+      commit(BASH_A, BASH_B, {"kind": "choose", "option": 1}, seq=10) == "moved_on" and sent == [])
+check("S2-02 choose: Hook A -> Hook B with identical options and seq is refused moved_on",
+      commit(HOOK_A, HOOK_B, {"kind": "choose", "option": 1}, seq=10) == "moved_on" and sent == [])
+check("S2-02 keys: Hook A -> Hook B with identical options and seq is refused moved_on",
+      commit(HOOK_A, HOOK_B, {"kind": "keys", "keys": ["enter"]}, seq=10) == "moved_on" and sent == [])
+check("S2-02 choose: identical Bash A still commits",
+      commit(BASH_A, BASH_A, {"kind": "choose", "option": 1}, seq=10) is None and len(sent) == 1)
+
+# ---- S2-08: auto_trust sets LAST_SENT and invalidates pending plans for that pane
+srv.TRUST_SENT.clear(); srv.PLANS.clear(); srv.LAST_SENT.clear()
+srv.PLANS["tok-trust"] = {"nonce": "tok-trust", "host": host["id"], "pane": "w1:p1", "kind": "choose", "steps": [], "snap": {}, "expires": 9999999999}
+poll_once("idle", BARE)
+check("S2-08: auto_trust invalidates pending plans on that pane and updates LAST_SENT",
+      "tok-trust" not in srv.PLANS and (host["id"], "w1:p1") in srv.LAST_SENT)
+
 print("ALL OK" if ok else "SOMETHING FAILED"); sys.exit(0 if ok else 1)

@@ -274,6 +274,42 @@ for bad in (["nope"], "claude", [1], None, ["claude", "claude;rm"]):
 m.set_tracked([]); v = m.view()
 check("tracked: none chosen says so and points at Settings (not 'nothing installed')", v["available"] is False and v["measuring"] is False and "Choose which ones in Settings" in v["reason"] and all(not p["tracked"] for p in v["providers"]))
 
+# v57 regressions: zero/huge timestamps, restart sample retention, minute-boundary jitter, Fable Weekly dedup, null seven_day_oauth_apps, unquote, non-list limits
+check("iso_ms/month_ms: Go zero-time and huge timestamps return 0 / 30d without hanging or crashing",
+      usage.iso_ms("0001-01-01T00:00:00Z") == 0 and usage.iso_ms(9e18) == 0 and usage.month_ms(-62135596800000) == 30 * 86400_000 and usage.month_ms(9e18) == 30 * 86400_000
+      and usage.parse_kimi_usages({"usages": {"limit_month_total": {"used_ratio": 0.1, "reset_time": "0001-01-01T00:00:00Z"}}})[0]["window_ms"] == 30 * 86400_000)
+check("parse_claude_usage: seven_day_oauth_apps with null utilization falls back to seven_day",
+      "Weekly (7-day)" in [r["label"] for r in usage.parse_claude_usage({"five_hour": {"utilization": 5.0}, "seven_day_oauth_apps": {"utilization": None, "resets_at": None}, "seven_day": {"utilization": 45.0, "resets_at": "2026-10-15T06:00:00Z"}})])
+check("_env_unquote unescapes double-quoted escapes; parse_kimi_usages tolerates non-list limits",
+      usage._env_unquote('"abc\\"def\\\\g"') == 'abc"def\\g' and usage.parse_kimi_usages({"limits": 123}) == [])
+
+# restart + Claude 429 + Grok ok must NOT wipe Claude's multi-day weekly samples
+clk_r = [NOW]; f_r = Fake(); m_r, sd_r = meter(clk_r, f_r, grok=grok_home([gl("2026-10-10T04:21:58.499Z", 2.0)]))
+for day_i in range(5):
+    t_i = NOW - (5 - day_i) * 86400_000
+    m_r.samples.setdefault("claude|Weekly (7-day)", []).append((t_i, 0.1 + day_i * 0.05, usage.window_id(NOW + 2 * 86400_000)))
+m_r.dirty = True; m_r._save()
+f_429 = Fake(status=429); m_r2, _ = meter([NOW], f_429, grok=grok_home([gl("2026-10-10T04:21:58.499Z", 5.0)]), state=sd_r)
+m_r2.refresh(force=True)
+check("restart: Claude 429 while Grok saves does not wipe multi-day weekly samples", len(m_r2.samples.get("claude|Weekly (7-day)", [])) == 5)
+
+# minute-boundary resets_at jitter keeps curve, rate and gift reset alive
+clk_j = [NOW]; f_j = Fake(); m_j, _ = meter(clk_j, f_j)
+for idx, (used, rts) in enumerate(((10.0, "2026-10-15T05:59:59.950Z"), (20.0, "2026-10-15T05:59:59.960Z"), (30.0, "2026-10-15T06:00:00.050Z"), (40.0, "2026-10-15T06:00:00.080Z"))):
+    f_j.payload = {"five_hour": {"utilization": 5.0, "resets_at": "2026-10-10T16:00:00Z"}, "seven_day": {"utilization": used, "resets_at": rts}}
+    m_j.refresh(force=True); clk_j[0] += 10 * 60_000
+clk_j[0] -= 10 * 60_000
+row_j = {r["label"]: r for r in m_j.view()["agents"][0]["rows"]}["Weekly (7-day)"]
+check("minute-boundary jitter: samples across :59.9/:00.1 stay in one window with projection", len(row_j["series"]) >= 4 and row_j["projected"] > 0.4)
+
+# Claude model-scoped row (Fable Weekly) is not dropped when used & resets match Weekly (7-day)
+clk_f = [NOW]; f_f = Fake(payload={"five_hour": {"utilization": 0.0, "resets_at": "2026-10-10T16:00:00Z"},
+                                   "seven_day": {"utilization": 0.0, "resets_at": "2026-10-15T06:00:00Z"},
+                                   "limits": [{"kind": "weekly", "percent": 0.0, "resets_at": "2026-10-15T06:00:00Z", "scope": {"model": {"display_name": "Fable"}}}]})
+m_f, _ = meter(clk_f, f_f); m_f.refresh(force=True)
+check("view: Claude Fable Weekly is kept even when used and resets match Weekly (7-day)",
+      "Fable Weekly" in [r["label"] for r in m_f.view()["agents"][0]["rows"]])
+
 # the code never reads another app's files
 src = open(os.path.join(here, "..", "usage.py")).read()
 code = "\n".join(l for l in src.split("\n") if not l.lstrip().startswith("#"))

@@ -1048,4 +1048,17 @@ check("program: `shepr pair` warns (on stderr, the JSON stays clean) when phones
 r = subprocess.run([sys.executable, os.path.join(here, "..", "server.py"), str(P9), "--tailnet", "--bind", "0.0.0.0"], env=env, capture_output=True, text=True, timeout=30)
 check("program: --tailnet with --bind on every interface is refused (that would be plain HTTP on the tailnet)", r.returncode != 0 and "Leave --bind at 127.0.0.1" in r.stderr, r.stderr[-200:])
 
+# SEC-01: empty-first duplicate Transfer-Encoding must NOT be treated as empty/absent
+class _MultiHdr:
+    def __init__(self, pairs): self._p = pairs
+    def get(self, k, d=None):
+        for a, b in self._p:
+            if a.lower() == k.lower(): return b
+        return d
+    def get_all(self, k, failobj=None):
+        out = [b for a, b in self._p if a.lower() == k.lower()]
+        return out if out else failobj
+check("SEC-01: duplicate empty-first Transfer-Encoding returns None from declared_body (no keep-alive desync)",
+      srv.declared_body(_MultiHdr([("Transfer-Encoding", ""), ("Transfer-Encoding", "chunked"), ("Content-Length", "0")])) is None)
+
 print("OK" if ok else "FAILED"); sys.exit(0 if ok else 1)

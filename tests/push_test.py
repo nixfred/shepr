@@ -114,4 +114,27 @@ GOT.clear(); srv.PUSH_LAST.clear(); srv.dispatch_push(["blocked", "done"])
 check("revoke from the CLI: the revoked phone gets no more pushes from the running server", rv.returncode == 0 and not any(g["path"].endswith("/B") for g in GOT))
 srv.push_subscribe("C", {"subscription": {"endpoint": EP + "/C", "keys": {}}, "prefs": {"blocked": True, "done": False}})
 check("revoke from the CLI: a later save by the server does not write the revoked phone's subscription back", "B" not in json.load(open(srv.state_path("push.json"))))
+# ---- SEC-07 / S2-10: malformed ports, non-http schemes with PUSH_EXTRA, concurrent dispatch_push & push.json writes
+check("SEC-07: push_endpoint_ok refuses invalid port numbers without ValueError",
+      srv.push_endpoint_ok("https://web.push.apple.com:99999/x") is False and srv.push_endpoint_ok("https://web.push.apple.com:abc/x") is False)
+_orig_extra = set(srv.PUSH_EXTRA)
+srv.PUSH_EXTRA.add("127.0.0.1:12345")
+try:
+    check("SEC-07: push_endpoint_ok refuses file:// and ftp:// even when hostport is in PUSH_EXTRA",
+          srv.push_endpoint_ok("file://127.0.0.1:12345/etc/passwd") is False and srv.push_endpoint_ok("ftp://127.0.0.1:12345/x") is False)
+finally:
+    srv.PUSH_EXTRA.clear(); srv.PUSH_EXTRA.update(_orig_extra)
+
+srv.mutate_devices(lambda devs: devs.update({"RACE": {"name": "RACE", "x": "", "y": ""}}))
+srv.push_subscribe("RACE", {"subscription": {"endpoint": EP + "/RACE", "keys": {}}, "prefs": {"blocked": True, "done": False}})
+GOT.clear(); srv.PUSH_LAST.clear()
+bar = threading.Barrier(4)
+def fire():
+    bar.wait()
+    srv.dispatch_push(["blocked"])
+ts = [threading.Thread(target=fire) for _ in range(4)]
+[t.start() for t in ts]; [t.join() for t in ts]
+race_hits = [g for g in GOT if g["path"].endswith("/RACE")]
+check("S2-10: concurrent dispatch_push sends at most one push per device inside PUSH_MIN_GAP_S", len(race_hits) == 1)
+
 sys.exit(0 if ok else 1)

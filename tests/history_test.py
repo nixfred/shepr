@@ -79,4 +79,24 @@ finally:
 # a transcript path must never be built from a hostile session id
 for bad in ("../x", "a/b", "", None, "x" * 5 + "\x00"):
     check(f"session id {bad!r} is refused", srv.transcript_file({"agent_session": {"agent": "claude", "kind": "id", "value": bad}}) is None)
+# ---- S2-05: HIST_LINE < HIST_SCAN default and strict backwards progress even when a giant line equals HIST_SCAN
+check("S2-05: default HIST_LINE is strictly smaller than HIST_SCAN", srv.HIST_LINE < srv.HIST_SCAN)
+_cap, _scan = srv.HIST_LINE, srv.HIST_SCAN
+srv.HIST_LINE = 60_000; srv.HIST_SCAN = 60_000   # worst case: line cap equals scan cap
+try:
+    huge = os.path.join(d, "huge.jsonl")
+    with open(huge, "wb") as f:
+        for r in (line("user", 11), line("asst", 22, 130_000), line("user", 33)): f.write(json.dumps(r).encode() + b"\n")
+    seen, offs, before = [], [], None
+    while len(offs) < 40:
+        entries, nxt, size, note = srv.history_page(huge, before)
+        seen += [e["x"] for e in entries]; offs.append(nxt)
+        if nxt is None: break
+        if before is not None and nxt >= before: break
+        before = nxt
+    check("S2-05: even with HIST_LINE == HIST_SCAN, paging strictly advances backwards and reaches oldest",
+          any(x.startswith("question 11 ") for x in seen) and any(x.startswith("question 33 ") for x in seen) and offs[-1] is None)
+finally:
+    srv.HIST_LINE, srv.HIST_SCAN = _cap, _scan
+
 sys.exit(0 if ok else 1)

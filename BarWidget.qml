@@ -15,6 +15,7 @@ BarWidget {
   readonly property bool ready: svc ? svc.ready : false
   readonly property bool running: svc ? svc.running : false
   readonly property bool herdr: svc ? svc.herdr : false
+  readonly property bool unreachable: svc ? svc.frontUnreachable : false
   readonly property int blocked: svc ? svc.blocked : 0
 
   function setting(name, fallback) {
@@ -25,7 +26,7 @@ BarWidget {
   readonly property color foreground: bar ? bar.foreground : Color.foreground
 
   readonly property color dotColor: !ready || !running || !herdr ? Util.alpha(foreground, 0.3)
-    : blocked > 0 ? "#f5a623"
+    : unreachable || blocked > 0 ? "#f5a623"
     : Color.accent
 
   readonly property string label: !ready ? "--" : !running ? "off" : !herdr ? "--" : blocked > 0 ? String(blocked) : "0"
@@ -47,9 +48,10 @@ BarWidget {
       var s = root.svc
       if (!s || !s.ready) return "Shepr: reading status"
       if (!s.herdr) return "Shepr: herdr is not available here"
-      if (!s.running) return "Shepr is not running on this machine"
+      if (!s.running) return s.problemText !== "" ? "Shepr: " + s.problemText : "Shepr is not running on this machine"
       var w = s.blocked === 0 ? "Nothing is waiting on you" : s.blocked + (s.blocked === 1 ? " session is" : " sessions are") + " waiting on you"
-      return "Shepr  " + w + "\n" + s.devices + (s.devices === 1 ? " phone" : " phones") + " paired"
+      var extra = s.problemText !== "" ? "\n" + s.problemText : ""
+      return "Shepr  " + w + "\n" + s.devices + (s.devices === 1 ? " phone" : " phones") + " paired" + extra
     }
 
     Row {

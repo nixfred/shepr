@@ -149,4 +149,13 @@ with tempfile.TemporaryDirectory() as td:
     r = fix_boot()
     check("fix-boot: with no unit for this server.py it says so and fails", r.returncode == 1 and "no user unit" in r.stdout, (r.returncode, r.stdout))
 
+    # SEC-10: _service_runs strips ExecStart= and systemd prefixes (-@+!:) before resolving symlinks
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("shepr_srv_status", SERVER)
+    srv = importlib.util.module_from_spec(spec); spec.loader.exec_module(srv)
+    sym_srv = os.path.join(home, "srv-link.py")
+    os.symlink(SERVER, sym_srv)
+    for line in (f"ExecStart={sym_srv} 8742 --tailnet", f"ExecStart=-{sym_srv} 8742 --tailnet", f"ExecStart=+@{sym_srv} 8742 --tailnet"):
+        check(f"SEC-10: _service_runs matches {line.split('=')[1].split()[0]}", srv._service_runs(line, os.path.realpath(SERVER)))
+
 sys.exit(1 if bad else 0)

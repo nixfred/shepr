@@ -116,12 +116,13 @@ Panel {
         }
 
         // ---------------------------------------------------- problem banner
-        // herdr missing or Shepr stopped: say what, and give the one thing to do about it.
+        // herdr missing, Shepr stopped, failing unit, unreachable tailnet front, or status error: say what, plainly.
         Rectangle {
           id: banner
           readonly property bool noHerdr: panel.noHerdr
           readonly property bool stopped: panel.stopped
-          visible: noHerdr || stopped
+          readonly property bool hasProblem: svc && svc.ready && svc.problemText !== ""
+          visible: noHerdr || stopped || hasProblem
           Layout.fillWidth: true
           implicitHeight: bannerRow.implicitHeight + Style.space(20)
           radius: Style.space(4)
@@ -142,9 +143,13 @@ Panel {
               font.pixelSize: Style.font.body
               text: banner.noHerdr
                 ? "herdr is not available here (" + (svc.herdrError || "not installed") + "). Shepr shows herdr's agent sessions, so it needs herdr on this machine."
-                : svc && svc.units.length > 0
-                  ? "Shepr is not running on this machine."
-                  : "Shepr is not installed as a service here. The README has the install steps (Use it)."
+                : banner.stopped
+                  ? (svc && svc.problemText !== ""
+                      ? svc.problemText
+                      : (svc && svc.units.length > 0
+                          ? "Shepr is not running on this machine."
+                          : "Shepr is not installed as a service here. The README has the install steps (Use it)."))
+                  : (svc ? svc.problemText : "")
             }
             Button {
               visible: banner.stopped

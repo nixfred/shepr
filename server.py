@@ -38,11 +38,13 @@ import hmac
 import io
 import ipaddress
 import json
+import math
 import os
 import re
 import secrets
 import shlex
 import shutil
+import signal
 import socket
 import socketserver
 import sqlite3
@@ -305,8 +307,8 @@ def tmux_ctl_dir():
         d = f"/tmp/shepr-ssh-{os.getuid()}"
     try:
         os.makedirs(d, mode=0o700, exist_ok=True)
-        st = os.stat(d)
-        return d if st.st_uid == os.getuid() and not st.st_mode & 0o077 else None
+        st = os.lstat(d)
+        return d if stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o077 else None
     except OSError:
         return None
 
@@ -488,7 +490,10 @@ def read_tail(host, pane, lines, max_bytes=TAIL_MAX_BYTES):
 # Antigravity (herdr calls it "agy") draws the same kind of dialog on start in a new folder ("Do you trust the contents of this project?",
 # "> Yes, I trust this folder" / "  No, exit", seen in a real herdr pane 2026-11-28). The same standing rule covers it.
 TRUST_RE = re.compile(r"do you trust the (?:files|contents) (?:in|of) this (?:folder|directory|project)|is this a project you (?:created|trust)|trust this (?:folder|directory)", re.I)
-TRUST_OPT_RE = re.compile(r"^yes\b.*\btrust\b|^yes,?\s+proceed\b|^trust\b", re.I)
+TRUST_OPT_RE = re.compile(r"^(?:yes,?\s+i\s+trust\s+this\s+(?:folder|directory|project)|trust\s+this\s+(?:folder|directory|project)|yes,?\s+proceed)$", re.I)
+TRUST_EXIT_RE = re.compile(r"^no,?\s+exit\b", re.I)
+TRUST_DENY_RE = re.compile(r"\b(?:bash command\b|requesting permission for:|hook\s+pretooluse\b|run this command\?|do you want to proceed\?|tab to amend\b|tab amend\b)", re.I)
+TRUST_OPT_BAD_RE = re.compile(r"\b(?:always allow|don'?t ask again|persist|chat about)\b", re.I)
 TRUST_FOOT_RE = re.compile(r"enter to (?:confirm|continue)|esc to (?:cancel|exit)", re.I)   # Claude's dialog ends with its key hint
 # agy's key hint under every live menu of its own ("↑/↓ Navigate · enter Confirm", "↑/↓ Navigate · tab Amend · ..."). Its status line
 # (one to several lines, the user's own statusLine script) is drawn UNDER the hint, so the hint is not the last line of the screen.
@@ -514,13 +519,36 @@ def _trust_foot(lines):
 
 
 def trust_menu_in(screen, m=None):
-    """The trust dialog's menu if this screen shows it, else None. m: the screen's menu when the caller already parsed it."""
+    """The trust dialog's menu if this screen shows it, else None. m: the screen's menu when the caller already parsed it.
+    Strict by design (Rules 2 & 15): exactly 2 options (one trusting the folder, the other `No, exit`), no permission/hook
+    markers anywhere in the dialog block or footer, and trust wording inside the dialog itself (never old scrollback)."""
     lines = screen.split("\n")[-22:]   # the dialog is the whole bottom of the screen, never old scrollback
     f = _trust_foot(lines)
-    if f is None or not TRUST_RE.search("\n".join(lines[:f + 1])):
+    if f is None or TRUST_DENY_RE.search(lines[f]):
         return None
     m = m if m is not None else parse_menu("\n".join(lines))
-    return m if m and not m.get("multi") and any(TRUST_OPT_RE.match(o["label"]) for o in m["options"]) else None
+    if not m or m.get("multi") or len(m.get("options") or []) != 2:
+        return None
+    labels = [o["label"] for o in m["options"]]
+    if any(TRUST_OPT_BAD_RE.search(l) for l in labels):
+        return None
+    trust_opts = [o for o in m["options"] if TRUST_OPT_RE.match(o["label"])]
+    exit_opts = [o for o in m["options"] if TRUST_EXIT_RE.match(o["label"])]
+    if len(trust_opts) != 1 or len(exit_opts) != 1:
+        return None
+    # Locate the first option line above the footer and inspect ONLY the dialog header block above it.
+    first_lbl = labels[0]
+    opt1 = next((i for i in range(f - 1, -1, -1)
+                 if (OPT_RE.match(lines[i]) and OPT_RE.match(lines[i]).group(2) == "1")
+                 or (BARE_OPT_RE.match(lines[i]) and BARE_OPT_RE.match(lines[i]).group(3) == first_lbl)), None)
+    if opt1 is None:
+        return None
+    rule = set("─━═╭╮╰╯-_ ")
+    top = next((i for i in range(opt1 - 1, -1, -1) if len(lines[i].strip()) >= 8 and set(lines[i].strip()) <= rule), None)
+    head = "\n".join(lines[(top + 1 if top is not None else 0):opt1])
+    if not TRUST_RE.search(head) or TRUST_DENY_RE.search(head):
+        return None
+    return m
 
 
 def agy_menu_in(screen):
@@ -545,7 +573,8 @@ def idle_menu(host, a, fresh=False):
     if host.get("kind") == "tmux" or a.get("agent") not in TRUST_AGENTS or a.get("agent_status") not in ("idle", "unknown", "done"):
         return None
     key, now = (host["id"], a["pane_id"]), time.time()
-    hit = TRUST_CACHE.get(key)
+    with LOCK:
+        hit = TRUST_CACHE.get(key)
     if hit and not fresh and now - hit[0] < TRUST_TTL_S:
         return hit[1]
     try:
@@ -555,7 +584,8 @@ def idle_menu(host, a, fresh=False):
         got = ("trust", tm) if tm else (("ask", am) if am else None)
     except HerdrError:
         got = None
-    TRUST_CACHE[key] = (now, got)
+    with LOCK:
+        TRUST_CACHE[key] = (now, got)
     return got
 
 
@@ -583,17 +613,26 @@ def auto_trust(host, a, menu, label):
     """Press the trust option, once. Only ever called with the menu trust_dialog found."""
     if not AUTOTRUST:
         return
-    key, now = (host["id"], a["pane_id"]), time.time()
-    if now - TRUST_SENT.get(key, 0) < TRUST_RETRY_S:
-        return
-    opt = next(o for o in menu["options"] if TRUST_OPT_RE.match(o["label"]))
-    keys = _nav(menu["cur_idx"], opt["idx"]) + ["enter"]
-    TRUST_SENT[key] = now   # recorded before the press: a failed press is reported, not retried
-    try:
-        run_herdr(host["machine"], ["pane", "send-keys", a["pane_id"]] + keys, timeout=10, want_json=False)
-        log_event("trust_auto", host["id"], a["pane_id"], label, what=f"trusted the folder ({opt['label'][:60]})")
-    except HerdrError as e:
-        log_event("trust_auto_failed", host["id"], a["pane_id"], label, why=f"{e.code}: {e.message}"[:160])
+    key = (host["id"], a["pane_id"])
+    with pane_lock(host["id"], a["pane_id"]):
+        now = time.time()
+        with LOCK:
+            if now - TRUST_SENT.get(key, 0) < TRUST_RETRY_S:
+                return
+            TRUST_SENT[key] = now   # recorded before the press: a failed press is reported, not retried
+        opt = next((o for o in menu["options"] if TRUST_OPT_RE.match(o["label"])), None)
+        if not opt:
+            return
+        keys = _nav(menu["cur_idx"], opt["idx"]) + ["enter"]
+        try:
+            run_herdr(host["machine"], ["pane", "send-keys", a["pane_id"]] + keys, timeout=10, want_json=False)
+            LAST_SENT[key] = time.time()
+            with LOCK:   # invalidate any pending phone preview for this trust dialog so it cannot double-send
+                for k in [k for k, p in PLANS.items() if (p.get("host"), p.get("pane")) == key]:
+                    del PLANS[k]
+            log_event("trust_auto", host["id"], a["pane_id"], label, what=f"trusted the folder ({opt['label'][:60]})")
+        except HerdrError as e:
+            log_event("trust_auto_failed", host["id"], a["pane_id"], label, why=f"{e.code}: {e.message}"[:160])
 
 
 def get_agent(host, pane):
@@ -669,7 +708,7 @@ def transcript_mtime(agent):
 # --------------------------------------------------------------------------------------------
 HIST_ENTRIES = 80            # rendered entries per page (a page holds fewer if it hits the scan cap)
 HIST_SCAN = 8 << 20          # most bytes read for one page
-HIST_LINE = 8 << 20          # a single transcript line larger than this is not shown
+HIST_LINE = 4 << 20          # a single transcript line larger than this is not shown (must stay strictly below HIST_SCAN)
 SKIP_TEXT = ("<system-reminder>", "<command-name>", "<command-message>", "<local-command", "<user-prompt-submit-hook>")
 
 
@@ -769,6 +808,8 @@ def history_page(path, before):
                     break
             if stop:
                 break
+        if not got and oldest == end and pos < end:   # scanned to HIST_SCAN inside a single giant line: advance past it
+            note, oldest = note or "an entry too large to show was skipped here", pos
     got.reverse()
     return got, (oldest if oldest > 0 else None), size, note
 
@@ -837,6 +878,7 @@ FLEET = {"had_work": False, "stopped_at": None, "told": False}
 RISK_SEEN = set()   # tool-use ids of risky commands already written to the activity log
 EVENT_KEEP_DAYS = 7
 EVENT_MAX_BYTES = 2 << 20
+_EVENT_LOCK = threading.Lock()
 
 
 def log_event(ev, host=None, pane=None, label=None, t=None, **more):
@@ -850,13 +892,14 @@ def log_event(ev, host=None, pane=None, label=None, t=None, **more):
     if label:
         rec["label"] = str(label)[:60]
     rec.update({k: v for k, v in more.items() if v is not None})
-    try:
-        os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
-        fd = os.open(state_path("events.jsonl"), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-        with os.fdopen(fd, "a") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    except OSError:
-        pass
+    with _EVENT_LOCK:
+        try:
+            os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+            fd = os.open(state_path("events.jsonl"), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            with os.fdopen(fd, "a") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
 
 
 def read_events(since, limit=2000):
@@ -884,19 +927,20 @@ def read_events(since, limit=2000):
 
 def prune_events():
     """Once at start: drop what is older than EVENT_KEEP_DAYS, and remember which risky commands were already logged."""
-    keep = read_events(time.time() - EVENT_KEEP_DAYS * 86400, limit=20000)
-    RISK_SEEN.update(e["id"] for e in keep if e.get("ev") == "risk" and isinstance(e.get("id"), str))
-    try:
-        with open(state_path("events.jsonl"), "rb") as f:
-            before = sum(1 for _ in f)
-    except OSError:
-        return
-    if len(keep) < before:
-        fd = os.open(state_path("events.jsonl.tmp"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as f:
-            for e in keep:
-                f.write(json.dumps(e, ensure_ascii=False) + "\n")
-        os.replace(state_path("events.jsonl.tmp"), state_path("events.jsonl"))
+    with _EVENT_LOCK:
+        keep = read_events(time.time() - EVENT_KEEP_DAYS * 86400, limit=20000)
+        RISK_SEEN.update(e["id"] for e in keep if e.get("ev") == "risk" and isinstance(e.get("id"), str))
+        try:
+            with open(state_path("events.jsonl"), "rb") as f:
+                before = sum(1 for _ in f)
+        except OSError:
+            return
+        if len(keep) < before:
+            fd = os.open(state_path("events.jsonl.tmp"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                for e in keep:
+                    f.write(json.dumps(e, ensure_ascii=False) + "\n")
+            os.replace(state_path("events.jsonl.tmp"), state_path("events.jsonl"))
 
 
 def session_written(agent):
@@ -1104,7 +1148,7 @@ def _publish():
             if e:
                 hosts.append(e["entry"]); agents.extend(e["agents"])
         SNAP.update(ts=time.time(), hosts=hosts, agents=agents, polls=SNAP["polls"] + 1)
-        fleet_watch([a for a in agents if not a.get("readonly")], hosts, SNAP["ts"])   # a pane that is only watched is no work to wait for
+        fleet_watch([a for a in agents if not a.get("readonly")], [h for h in hosts if h.get("kind") != "tmux"], SNAP["ts"])   # a pane/host that is only watched is no work to wait for
         events = PUSH_EVENTS[:]; PUSH_EVENTS.clear()
     if events:
         threading.Thread(target=dispatch_push, args=(events,), daemon=True).start()
@@ -1150,13 +1194,14 @@ def poll_all(wait=2.0):
                 HOST_SNAP[h["id"]] = {"agents": [], "entry": {"id": h["id"], "kind": h["kind"], "status": "disabled", "counts": {}, "asleep": 0, "last_ok": None,
                                                              "error": f"saved machine is disabled (herdr machine enable {h['id']})"}}
     futs = []
-    for h in hosts:
-        if not h["enabled"]:
-            continue
-        f = _inflight.get(h["id"])
-        if f is None or f.done():
-            f = _pool.submit(_poll_and_publish, h); _inflight[h["id"]] = f
-        futs.append(f)
+    with LOCK:
+        for h in hosts:
+            if not h["enabled"]:
+                continue
+            f = _inflight.get(h["id"])
+            if f is None or f.done():
+                f = _pool.submit(_poll_and_publish, h); _inflight[h["id"]] = f
+            futs.append(f)
     if not futs:
         _publish()
     concurrent.futures.wait(futs, timeout=wait)
@@ -1230,8 +1275,9 @@ def build_queue():
             if (a["host"], a["pane"]) in risk_by:
                 a["risk"] = risk_by[(a["host"], a["pane"])]
             a.pop("active_at", None)
-        fleet = {"working": sum(1 for a in agents if a["status"] == "working"), "blocked": sum(1 for a in agents if a["status"] == "blocked"),
-                 "done": sum(1 for a in agents if a["status"] == "done"), "stopped_at": FLEET["stopped_at"] if FLEET["had_work"] else None}
+        real_agents = [a for a in agents if not a.get("readonly")]
+        fleet = {"working": sum(1 for a in real_agents if a["status"] == "working"), "blocked": sum(1 for a in real_agents if a["status"] == "blocked"),
+                 "done": sum(1 for a in real_agents if a["status"] == "done"), "stopped_at": FLEET["stopped_at"] if FLEET["had_work"] else None}
     order = {"blocked": 0, "done": 1, "working": 2, "idle": 3}
     # Longest blocked first. Cross-host order needs wall-clock; within a host the seq breaks ties.
     agents.sort(key=lambda a: (order.get(a["status"], 4), a.get("since", 0), a.get("seq") or 0,
@@ -1313,14 +1359,17 @@ def _parse_numbered_menu(text):
     for h in hits[starts[-1] + 1:]:
         if h[1] == run[-1][1] + 1:
             run.append(h)
-    # everything the cursor can land on, in screen order: the numbered rows plus a Submit / Next row between them
+    # everything the cursor can land on, in screen order: the numbered rows, plus the single Submit / Next row after checkboxes in a multi-select menu
     rows = [("opt", h[0], h[1]) for h in run]
+    chk_rows = [h for h in run if CHK_RE.match(h[2])]
     act = None
-    for i in range(run[0][0], min(len(lines), run[-1][0] + 4)):
-        m = ACT_RE.match(lines[i])
-        if m and not OPT_RE.match(lines[i]):
-            act = (i, m.group(2), bool(m.group(1)))
-            rows.append(("act", i, 0))
+    if len(chk_rows) >= 2:
+        for i in range(chk_rows[-1][0] + 1, min(len(lines), run[-1][0] + 4)):
+            m = ACT_RE.match(lines[i])
+            if m and not OPT_RE.match(lines[i]):
+                act = (i, m.group(2), bool(m.group(1)))
+                rows.append(("act", i, 0))
+                break
     rows.sort(key=lambda r: r[1])
     cur_idx = next((k for k, r in enumerate(rows) if r[1] == cur), None)
     if cur_idx is None:
@@ -1375,11 +1424,33 @@ def human_keys(keys):
     return " ".join(sym.get(k, k) for k in keys)
 
 
-def _menu_fp(menu):
-    """Question, cursor and options, so keys planned for one question cannot land on the next."""
+def _dialog_body_lines(text, menu=None):
+    """Cleaned lines belonging to the dialog body above option 1 (the command / hook text being approved), up to the nearest rule."""
+    lines = text.split("\n")
+    first = next((i for i in range(len(lines) - 1, -1, -1) if OPT_RE.match(lines[i]) and OPT_RE.match(lines[i]).group(2) == "1"), None)
+    if first is None and menu and menu.get("options"):
+        first_lbl = menu["options"][0]["label"]
+        f = _trust_foot(lines[-22:])
+        end = len(lines) - 22 + f if f is not None and len(lines) >= 22 else (f if f is not None else len(lines))
+        first = next((i for i in range(end - 1, max(-1, end - 22), -1) if BARE_OPT_RE.match(lines[i]) and BARE_OPT_RE.match(lines[i]).group(3) == first_lbl), None)
+    if first is None:
+        return []
+    rule = set("─━═╭╮╰╯-_ ")
+    top = next((i for i in range(first - 1, max(-1, first - 31), -1) if len(lines[i].strip()) >= 8 and set(lines[i].strip()) <= rule), None)
+    top = top + 1 if top is not None else max(0, first - 12)
+    return [l.strip().strip("│┃║").strip() for l in lines[top:first]]
+
+
+def _menu_fp(menu, text=None):
+    """Question, cursor, options and (when text is given) normalized dialog body hash, so keys or taps planned for one
+    command/dialog can never land on a different command that reuses 'Do you want to proceed?' / '1. Yes'."""
     if not menu:
         return None
-    return [menu.get("question"), menu["cur_idx"], [[o["n"], o["label"], o["checked"]] for o in menu["options"]]]
+    fp = [menu.get("question"), menu["cur_idx"], bool(menu.get("multi")), [[o["n"], o["label"], o["checked"]] for o in menu["options"]]]
+    if text is not None:
+        body = "\n".join(l for l in _dialog_body_lines(text, menu) if l)
+        fp.append(hashlib.sha256(body.encode("utf-8", "replace")).hexdigest()[:24])
+    return fp
 
 
 def need_host(hid):
@@ -1443,7 +1514,7 @@ def build_plan(body):
     steps, lines, approves = [], [], False
     risky = None        # a permission dialog whose command the watch would flag
     bare_text = False   # words typed at a blocked pane that was not a numbered menu
-    keys_menu, menu_fp = False, None
+    keys_menu, menu_fp, dialog_fp, expect_cur = False, None, None, None
     queued_line = False
 
     if kind == "text":
@@ -1466,6 +1537,8 @@ def build_plan(body):
         elif status == "blocked":
             if "\n" in text:
                 raise HerdrError("blocked_text", "a blocked agent is at a dialog, which takes one line. Your message has more than one.")
+            if CTRL_RE.search(text):
+                raise HerdrError("bad_text", "text cannot contain control characters")
             # A numbered menu reads typed characters as keystrokes (a digit picks that option), so words typed at one must never be
             # sent as they are. Fred, 2026-10-10: a sentence sent from the message box picked option 1 of a question.
             menu = parse_menu(read_tail(host, pane, 80))
@@ -1518,8 +1591,9 @@ def build_plan(body):
         steps = [{"op": "keys", "keys": keys}]
         lines = [("Presses", human_keys(keys))]
         if status == "blocked":
-            # The same blocked dialog can change question without moving state_change_seq. Remember the screen.
-            keys_menu, menu_fp = True, _menu_fp(parse_menu(read_tail(host, pane, 80)))
+            # The same blocked dialog can change question or command body without moving state_change_seq. Remember the screen.
+            tail = read_tail(host, pane, 80)
+            keys_menu, menu_fp = True, _menu_fp(parse_menu(tail), tail)
     elif kind == "choose":
         if status != "blocked":
             raise HerdrError("not_blocked", "choosing an option only applies to a blocked agent")
@@ -1527,12 +1601,14 @@ def build_plan(body):
             n = int(body.get("option"))
         except (TypeError, ValueError):
             raise HerdrError("bad_option", "option must be a number")
-        menu = parse_menu(read_tail(host, pane, 80))
+        tail = read_tail(host, pane, 80)
+        menu = parse_menu(tail)
         opt = menu and next((o for o in menu["options"] if o["n"] == n), None)
         if not opt:
             raise HerdrError("no_menu", f"no option {n} on screen right now")
         if menu.get("multi"):
             raise HerdrError("multi_select", "this question lets you tick several options: tick them, then use Submit")
+        dialog_fp = _menu_fp(menu, tail)
         text_at = None
         if opt["free"]:
             # "Type something" is a text field that is live while the cursor is on it. Enter with nothing typed DECLINES the
@@ -1549,7 +1625,7 @@ def build_plan(body):
             steps = [{"op": "keys", "keys": keys}]
             approves = opt["approves"]
             lines = [("Picks", f"{n}. {opt['label']}"), ("By pressing", human_keys(keys))]
-            risky = dialog_risk(read_tail(host, pane, 80), menu) if approves else None
+            risky = dialog_risk(tail, menu) if approves else None
             if risky:   # what it is about to be allowed to do, in plain words, before the tap
                 lines.append(("Careful", f"what this allows looks like: {risky['what']}"))
         if menu.get("question"):   # which question this answers: a form asks several, and words can land on a different one than you meant
@@ -1557,9 +1633,11 @@ def build_plan(body):
     elif kind == "multi":
         if status != "blocked":
             raise HerdrError("not_blocked", "ticking options only applies to a blocked agent")
-        menu = parse_menu(read_tail(host, pane, 80))
+        tail = read_tail(host, pane, 80)
+        menu = parse_menu(tail)
         if not menu or not menu.get("multi"):
             raise HerdrError("no_menu", "there is no tick-several question on screen right now")
+        dialog_fp = _menu_fp(menu, tail)
         picks = body.get("picks")
         if not isinstance(picks, list) or not all(isinstance(x, int) and not isinstance(x, bool) for x in picks):
             raise HerdrError("bad_option", "picks must be a list of option numbers")
@@ -1581,7 +1659,7 @@ def build_plan(body):
         # Each digit is its own keypress with a pause after it: sent together, Claude reads "13" as pasted text and ticks nothing.
         keys, steps, cur = [str(n) for n in flip], [], menu["cur_idx"]
         act = menu["action"]
-        if text and flip and cur == free_o["idx"]:   # digits typed while the cursor is on the text row would land in the text
+        if free_o and flip and cur == free_o["idx"]:   # digits typed while the cursor is on the text row would land in the text
             j = free_o["idx"] - 1 if free_o["idx"] > 0 else 1
             steps.append({"op": "keys", "keys": _nav(cur, j), "wait": 0.3}); keys = _nav(cur, j) + keys; cur = j
         steps += [{"op": "keys", "keys": [k], "wait": 0.3} for k in [str(n) for n in flip]]
@@ -1591,6 +1669,7 @@ def build_plan(body):
                 steps.append({"op": "keys", "keys": go, "wait": 0.35}); keys += go
             steps.append({"op": "text", "text": text}); keys += ["\u2328"]   # the keyboard glyph stands for the typed words
             cur = free_o["idx"]
+        expect_cur = cur
         if advance:
             nav = _nav(cur, act["idx"]) + ["enter"]
             keys += nav
@@ -1624,12 +1703,15 @@ def build_plan(body):
         plan["snap"]["question"] = menu.get("question")
     if kind == "choose":
         plan["snap"]["pick"] = [n, opt["label"], menu["current"]]
+    if dialog_fp is not None:
+        plan["snap"]["dialog_fp"] = dialog_fp
     if kind == "choose" and text_at is not None:
         plan["snap"]["text_at"] = text_at
     if kind == "multi" and text:
         plan["snap"]["text_at"] = free_o["idx"]
     if kind == "multi":
         plan["snap"]["multi"] = [[o["n"], o["label"], o["checked"]] for o in menu["options"]] + [menu["cur_idx"], menu["action"]["idx"]]
+        plan["snap"]["expect_cur"] = expect_cur
     if bare_text:
         plan["snap"]["bare"] = True
     if keys_menu:
@@ -1723,19 +1805,27 @@ def _commit_pane_plan(host, plan):
     a = get_agent(host, plan["pane"])
     snap = plan["snap"]
     key = (plan["host"], plan["pane"])
+    tail_cache = [None]
+    def _tail80():
+        if tail_cache[0] is None:
+            tail_cache[0] = read_tail(host, plan["pane"], 80)
+        return tail_cache[0]
+
     same_state = (a["agent_status"], a.get("state_change_seq"), (a.get("agent_session") or {}).get("value")) == \
         (snap["status"], snap["seq"], snap["session"])
     if not same_state:
         # herdr bumps state_change_seq while the SAME dialog stays up (a hook confirmation redraws, a trust prompt settles), and a tap on
         # it was then refused as "moved on" however many times Fred pressed it (2026-11-21, a hook confirmation that sat BLOCKED 13 min).
         # For an answer to a blocked dialog the counter is not what keeps it safe: the screen is. So the counter alone may differ when the
-        # agent is still blocked, in the same session, and the dialog on screen is the very one the preview was made from (the checks
-        # below: the chosen option, its label, the cursor, the question; or the whole menu for keys). Any other change still refuses.
-        menu_now = parse_menu(read_tail(host, plan["pane"], 80)) if snap["status"] == "blocked" and plan["kind"] in ("choose", "keys") else None
-        same_dialog = bool(menu_now) and a["agent_status"] == "blocked" and \
+        # agent is still blocked, in the same session, and the EXACT dialog on screen (body, question, cursor and all options) matches the
+        # preview. A different command that happens to reuse "Do you want to proceed?" / "1. Yes" is refused.
+        tail_now = _tail80() if snap["status"] == "blocked" and plan["kind"] in ("choose", "keys") else None
+        menu_now = parse_menu(tail_now) if tail_now is not None else None
+        has_context = bool(menu_now and (menu_now.get("question") or any(_dialog_body_lines(tail_now, menu_now))))
+        same_dialog = bool(menu_now) and has_context and a["agent_status"] == "blocked" and \
             (a.get("agent_session") or {}).get("value") == snap["session"] and \
-            ((plan["kind"] == "keys" and "menu_at" in snap and _menu_fp(menu_now) == snap["menu_at"]) or
-             (plan["kind"] == "choose" and "pick" in snap and "question" in snap and menu_now.get("question") == snap["question"]))
+            ((plan["kind"] == "keys" and "menu_at" in snap and _menu_fp(menu_now, tail_now) == snap["menu_at"]) or
+             (plan["kind"] == "choose" and "pick" in snap and "dialog_fp" in snap and _menu_fp(menu_now, tail_now) == snap["dialog_fp"]))
         if not same_dialog:
             raise HerdrError("moved_on", "the agent changed state since you looked, so nothing was sent. Read it again.")
     # A preview made BEFORE the last answer to this terminal is dead: its screen is gone. A preview made AFTER it is fine,
@@ -1744,24 +1834,28 @@ def _commit_pane_plan(host, plan):
     if snap["status"] == "blocked" and LAST_SENT.get(key, 0) >= plan.get("made", 0):
         raise HerdrError("moved_on", "another answer was sent to this terminal after you looked at it, so nothing was sent. Look again.")
     if plan["kind"] == "multi":
-        menu = parse_menu(read_tail(host, plan["pane"], 80))
+        tail_now = _tail80()
+        menu = parse_menu(tail_now)
         now = menu and menu.get("multi") and [[o["n"], o["label"], o["checked"]] for o in menu["options"]] + [menu["cur_idx"], menu["action"]["idx"]]
-        if now != snap["multi"] or ("question" in snap and menu.get("question") != snap["question"]):
+        if now != snap["multi"] or ("question" in snap and menu.get("question") != snap["question"]) or ("dialog_fp" in snap and _menu_fp(menu, tail_now) != snap["dialog_fp"]):
             raise HerdrError("moved_on", "the question on screen is not the one you ticked, so nothing was sent.")
     if plan["kind"] == "choose":
-        menu = parse_menu(read_tail(host, plan["pane"], 80))
+        tail_now = _tail80()
+        menu = parse_menu(tail_now)
         n, label, cur = snap["pick"]
         o = menu and next((o for o in menu["options"] if o["n"] == n), None)
-        if not o or o["label"] != label or menu["current"] != cur or ("question" in snap and menu.get("question") != snap["question"]):
+        if not o or o["label"] != label or menu["current"] != cur or ("question" in snap and menu.get("question") != snap["question"]) or ("dialog_fp" in snap and _menu_fp(menu, tail_now) != snap["dialog_fp"]):
             raise HerdrError("moved_on", "the menu on screen is not the one you chose from, so nothing was sent.")
     # Words typed at a blocked pane that was not a numbered menu. A later step of that same dialog can put a
     # numbered question up without moving state_change_seq, and a digit would pick an option. Only a plan prepare
     # marked bare is checked, so a hand-built plan is left as it was.
-    if snap.get("bare") and parse_menu(read_tail(host, plan["pane"], 80)):
+    if snap.get("bare") and parse_menu(_tail80()):
         raise HerdrError("moved_on", "a numbered question is on screen now, so your words were not typed")
     # Keys planned while blocked. Absent on a hand-built plan, and on keys sent when the agent was not blocked.
-    if "menu_at" in snap and _menu_fp(parse_menu(read_tail(host, plan["pane"], 80))) != snap["menu_at"]:
-        raise HerdrError("moved_on", "the question on screen is not the one these keys were for, so nothing was sent")
+    if "menu_at" in snap:
+        tail_now = _tail80()
+        if _menu_fp(parse_menu(tail_now), tail_now) != snap["menu_at"]:
+            raise HerdrError("moved_on", "the question on screen is not the one these keys were for, so nothing was sent")
     # Send now is allowed only while "ctrl+enter to send now" is on screen. That line can go without the state counter moving.
     if snap.get("queued") and not QUEUED_RE.search(read_tail(host, plan["pane"], 60)):
         raise HerdrError("moved_on", "the queued message is no longer on screen, so Ctrl+Enter was not sent")
@@ -1774,8 +1868,9 @@ def _commit_pane_plan(host, plan):
             a2 = get_agent(host, plan["pane"])
             m2 = parse_menu(read_tail(host, plan["pane"], 80))
             ta = snap.get("text_at")
+            want_cur = snap.get("expect_cur", ta if ta is not None else snap["multi"][-2])
             keep = lambda labels: [None if k == ta else l for k, l in enumerate(labels)]   # the row you typed in no longer says "Type something"
-            same = m2 and m2.get("multi") and m2["cur_idx"] == (ta if ta is not None else snap["multi"][-2]) and \
+            same = m2 and m2.get("multi") and m2["cur_idx"] == want_cur and \
                 keep([o["label"] for o in m2["options"]]) == keep([x[1] for x in snap["multi"][:-2]]) and \
                 ("question" not in snap or m2.get("question") == snap["question"])
             if not same or (a2["agent_status"], (a2.get("agent_session") or {}).get("value")) != (snap["status"], snap["session"]):
@@ -1928,18 +2023,33 @@ def _dev_file_stamp():
         return None
 
 
-def devices():
-    """The authorized devices, reloaded whenever the file changes (so `shepr revoke` takes effect now)."""
+def _devices_locked():
+    """Reload DEVICES under LOCK without ever exposing an empty dict during disk I/O."""
     stamp = _dev_file_stamp()
-    with LOCK:
-        if stamp != _dev_stamp[0]:
-            try:
-                with open(state_path("devices.json")) as f:
-                    DEVICES.clear(); DEVICES.update(json.load(f))
-            except (OSError, ValueError):
-                DEVICES.clear()
+    if stamp != _dev_stamp[0]:
+        try:
+            with open(state_path("devices.json")) as f:
+                loaded = json.load(f)
+            if not isinstance(loaded, dict):
+                loaded = {}
+            DEVICES.clear()
+            DEVICES.update(loaded)
             _dev_stamp[0] = stamp
-        return DEVICES
+        except FileNotFoundError:
+            DEVICES.clear()
+            _dev_stamp[0] = stamp
+        except ValueError:
+            DEVICES.clear()
+            _dev_stamp[0] = stamp
+        except OSError:
+            pass   # transient I/O error: keep last known devices and do not cache the stamp
+    return DEVICES
+
+
+def devices():
+    """Snapshot of the authorized devices, reloaded whenever the file changes (so `shepr revoke` takes effect now)."""
+    with LOCK:
+        return dict(_devices_locked())
 
 
 @contextlib.contextmanager
@@ -1957,7 +2067,7 @@ def state_lock():
 
 def _mutate_devices_locked(fn):
     _dev_stamp[0] = None          # force a reload from disk: never write back what another process already changed
-    r = fn(devices())
+    r = fn(_devices_locked())
     save_devices()
     return r
 
@@ -2083,19 +2193,23 @@ def do_pair(body, ua):
         raise HerdrError("bad_key", "that is not a P-256 public key")
     name = re.sub(r"[^\w .@'-]", "", str(body.get("name") or "iPhone"))[:40].strip() or "iPhone"
     did = hashlib.sha256(b"\x04" + x.to_bytes(32, "big") + y.to_bytes(32, "big")).hexdigest()[:16]
-    # Read, check, consume and register under ONE lock: two phones racing with the same code cannot both win.
+    # Read, check rate limit, consume and register under ONE lock: concurrent bursts cannot bypass PAIR_FAILS or double-redeem.
     with LOCK, state_lock():
+        now = time.time()
+        PAIR_FAILS[:] = [t for t in PAIR_FAILS if now - t < 60]
+        if len(PAIR_FAILS) >= 5:
+            raise HerdrError("slow_down", "too many wrong codes: wait a minute and run `shepr pair` again")
         pend = read_pairing()
         good = bool(pend) and not pend.get("used_by") and pend.get("expires", 0) > now and \
             hmac.compare_digest(pend.get("hash", ""), hashlib.sha256(code.encode()).hexdigest())
         if not good:
             PAIR_FAILS.append(now)
             raise HerdrError("bad_code", "that code is wrong, used, or expired: run `shepr pair` for a fresh QR")
-        pend["used_by"] = did
-        write_pairing(pend)
         _mutate_devices_locked(lambda devs: devs.__setitem__(did, {
             "name": name, "x": b64u(x.to_bytes(32, "big")), "y": b64u(y.to_bytes(32, "big")),
             "added": int(now), "last_seen": int(now), "ua": (ua or "")[:160]}))
+        pend["used_by"] = did
+        write_pairing(pend)
     print(f"shepr: paired {name!r} {fingerprint(x, y)}", file=sys.stderr, flush=True)
     return {"device": did, "fp": fingerprint(x, y), "host": LOCAL, "t": now}
 
@@ -2164,7 +2278,7 @@ def ssh_probe(target):
     on its own (a first connect is a decision a person makes at a terminal)."""
     try:
         p = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "-o", "StrictHostKeyChecking=yes",
-                            "-o", "ControlMaster=no", "-o", "ControlPath=none", target, REMOTE_PROBE],
+                            "-o", "ControlMaster=no", "-o", "ControlPath=none", "--", target, REMOTE_PROBE],
                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=14)
     except subprocess.TimeoutExpired:
         return "down", "timed out", None
@@ -2202,16 +2316,21 @@ def tailnet_peers():
     d = json.loads(subprocess.run(["tailscale", "status", "--json"], stdin=subprocess.DEVNULL,
                                   capture_output=True, text=True, timeout=8).stdout)
     me = d["Self"]
+    if me.get("Tags"):   # a tagged node shares the synthetic tagged-devices UserID with every tagged peer: never probe them (Rule 5)
+        return []
+    me_short = (me.get("DNSName") or "").split(".")[0]
     saved = {m.get("label") for m in machine_profiles()} | {m.get("target") for m in machine_profiles()}
     out = []
-    for p in d.get("Peer", {}).values():
-        short = p["DNSName"].split(".")[0]
-        # Only nodes that belong to this tailnet user. Shared-in nodes are somebody else's machines.
-        if p.get("UserID") != me["UserID"] or not p.get("Online") or p.get("OS") not in ("linux", "macOS"):
+    for p in (d.get("Peer") or {}).values():
+        short = (p.get("DNSName") or "").split(".")[0]
+        if not short:
             continue
-        if short in saved or short == me["DNSName"].split(".")[0]:
+        # Only untagged nodes that belong to this tailnet user. Shared-in and tagged nodes are never probed.
+        if p.get("Tags") or p.get("ShareeNode") or p.get("UserID") != me.get("UserID") or not p.get("Online") or p.get("OS") not in ("linux", "macOS"):
             continue
-        out.append({"name": short, "dns": p["DNSName"].rstrip("."), "os": p["OS"],
+        if short in saved or short == me_short:
+            continue
+        out.append({"name": short, "dns": (p.get("DNSName") or "").rstrip("."), "os": p["OS"],
                     "ip": (p.get("TailscaleIPs") or [""])[0], "target": short})
     return sorted(out, key=lambda x: x["name"])
 
@@ -2594,6 +2713,7 @@ def commit_host(plan):
     if step["op"] == "revoke":
         mutate_devices(lambda devs: devs.pop(step["id"], None))
         forget_push(step["id"])
+        LIVE.forget(step["id"])
         audit(plan, True, "")
         return {"ok": True, "sent": ["revoke"]}
     try:
@@ -2696,7 +2816,8 @@ def agy_launcher(cwd, mode, local):
     if not local:
         raise HerdrError("agy_remote_resume", "Shepr finds the Antigravity conversation to resume in the files of the host it runs on, "
                                               "and this project is on another host. Choose Fresh session, or resume there with /resume.")
-    hit = agy_last(os.path.realpath(cwd)) or agy_last(cwd)
+    hits = [h for h in (agy_last(cwd), agy_last(os.path.realpath(cwd))) if h]
+    hit = max(hits, key=lambda h: h[0]) if hits else None
     if not hit:
         raise HerdrError("nothing_to_resume", "there is no Antigravity conversation recorded in that folder to resume. Choose Fresh session.")
     return f"{AGY_CMD} --conversation {hit[1]}", hit
@@ -2779,7 +2900,7 @@ def asleep_view():
     and one the poller already knows is down is reported at once instead of costing two 9 s ssh timeouts."""
     items, errors, futs = [], [], {}
     for h in discover_hosts():
-        if not h["enabled"]:
+        if not h["enabled"] or h.get("kind") == "tmux":
             continue
         with LOCK:
             known = (HOST_SNAP.get(h["id"]) or {}).get("entry") or {}
@@ -2906,7 +3027,7 @@ def alias_expansion(name):
 def plan_new_project(body):
     host = need_write_host(str(body.get("host", "")))
     name = body.get("name")
-    if not isinstance(name, str) or CTRL_RE.search(name) or "\n" in name:
+    if not isinstance(name, str) or CTRL_RE.search(name) or "\n" in name or "\r" in name:
         raise HerdrError("bad_name", "the project name must be plain text on one line")
     name = " ".join(name.split())
     if not 1 <= len(name) <= 60:
@@ -2917,9 +3038,11 @@ def plan_new_project(body):
     path = f"{PROJECTS_DIR.rstrip('/')}/{d}"
     msg = body.get("message")
     if msg is not None:
-        if not isinstance(msg, str) or CTRL_RE.search(msg) or "\n" in msg or len(msg) > 500:
+        if not isinstance(msg, str) or CTRL_RE.search(msg) or "\n" in msg or "\r" in msg or len(msg) > 500:
             raise HerdrError("bad_message", "the first message must be one line of up to 500 characters")
         msg = msg.strip() or None
+        if msg and msg.startswith("-"):
+            raise HerdrError("bad_message", "the first message cannot start with '-'")
     # The message and the folder are data for the shell: each quoted as ONE word, so quotes, $, backticks and ; in them can never run anything.
     cmd = f"mkdir -p {shell_path(path)} && cd {shell_path(path)} && {NEW_CMD}" + (f" {shlex.quote(msg)}" if msg else "")
     lines = [("Title-bar name", name), ("Folder", path), ("Host", host["id"])]
@@ -3038,7 +3161,7 @@ def plan_open_folder(body):
     if mode not in ("continue", "fresh"):
         raise HerdrError("bad_mode", "mode must be continue or fresh")
     name = body.get("name") if body.get("name") is not None else d
-    if not isinstance(name, str) or CTRL_RE.search(name) or "\n" in name:
+    if not isinstance(name, str) or CTRL_RE.search(name) or "\n" in name or "\r" in name:
         raise HerdrError("bad_name", "the project name must be plain text on one line")
     name = " ".join(name.split())
     if not 1 <= len(name) <= 60:
@@ -3048,7 +3171,7 @@ def plan_open_folder(body):
     if not os.path.isdir(real):
         raise HerdrError("no_folder", f"{path} is not a folder here, so nothing was opened. This never creates one: use New project for that.")
     who = AGENTS[agent]
-    last = last_active(agent, os.path.realpath(real))
+    last = max((t for t in (last_active(agent, real), last_active(agent, os.path.realpath(real))) if t), default=None)
     if mode == "continue" and not last:
         raise HerdrError("nothing_to_resume", f"there is no {who} conversation recorded in that folder to resume. Choose Fresh session.")
     if agent == "claude":
@@ -3085,7 +3208,7 @@ def plan_wake(body):
     """Send one message to each of several SLEEPING (idle or finished) sessions. A blocked session is a question
     waiting on a person, so it is refused here: this can never answer a dialog, let alone approve one."""
     text = body.get("text")
-    if not isinstance(text, str) or not text.strip() or len(text) > 1000 or "\x00" in text or "\n" in text.strip():
+    if not isinstance(text, str) or not text.strip() or len(text) > 1000 or CTRL_RE.search(text) or "\r" in text or "\n" in text.strip():
         raise HerdrError("bad_text", "one line, 1 to 1000 characters")
     targets = body.get("targets")
     if not isinstance(targets, list) or not 1 <= len(targets) <= WAKE_MAX:
@@ -3100,7 +3223,7 @@ def plan_wake(body):
         if (hid, pane) in seen:
             continue
         seen.add((hid, pane))
-        host = need_host(hid)
+        host = need_write_host(hid)
         a = get_agent(host, pane)
         name = os.path.basename((a.get("cwd") or "").rstrip("/")) or pane
         if a["agent_status"] not in ("idle", "done"):
@@ -3129,14 +3252,15 @@ def commit_wake(plan):
     sent, skipped, failed = [], [], []
     for n, it in enumerate(plan["items"]):
         try:
-            host = need_host(it["host"])
-            a = get_agent(host, it["pane"])
-            snap = it["snap"]
-            if (a["agent_status"], a.get("state_change_seq"), (a.get("agent_session") or {}).get("value")) != \
-                    (snap["status"], snap["seq"], snap["session"]):
-                skipped.append(it["name"])
-                continue
-            run_step(host, it["pane"], {"op": "prompt", "text": plan["text"]})
+            host = need_write_host(it["host"])
+            with pane_lock(it["host"], it["pane"]):
+                a = get_agent(host, it["pane"])
+                snap = it["snap"]
+                if (a["agent_status"], a.get("state_change_seq"), (a.get("agent_session") or {}).get("value")) != \
+                        (snap["status"], snap["seq"], snap["session"]):
+                    skipped.append(it["name"])
+                    continue
+                run_step(host, it["pane"], {"op": "prompt", "text": plan["text"]})
             sent.append(it["name"])
             audit({"host": it["host"], "pane": it["pane"], "kind": "wake",
                    "steps": [{"op": "prompt", "text": plan["text"]}]}, True, "")
@@ -3161,7 +3285,7 @@ def commit_wake(plan):
 # --------------------------------------------------------------------------------------------
 VAPID_SUB = os.environ.get("SHEPR_VAPID_SUB", "https://github.com/nixfred/shepr")
 PUSH_HOSTS = ("web.push.apple.com", ".push.apple.com", "fcm.googleapis.com", "updates.push.services.mozilla.com", ".notify.windows.com")
-PUSH_EXTRA = {h.strip() for h in os.environ.get("SHEPR_PUSH_ALLOW", "").split(",") if h.strip()}   # host:port allowed over plain http (tests)
+PUSH_EXTRA = {h.strip().lower() for h in os.environ.get("SHEPR_PUSH_ALLOW", "").split(",") if h.strip()}   # host:port allowed over plain http (tests)
 PUSH_MIN_GAP_S = 20
 PUSH = {}            # device id -> {"sub": {...}, "prefs": {"blocked": bool, "done": bool}, "t": epoch}
 PUSH_LAST = {}       # device id -> when a push last went out (rate limit)
@@ -3222,42 +3346,99 @@ def vapid_jwt(aud):
 def push_endpoint_ok(url):
     """Only the real push services (and, in tests, hosts named in SHEPR_PUSH_ALLOW). The host will POST to this URL, so it
     must never be something a phone can aim at an internal address."""
+    if not isinstance(url, str) or len(url) > 700:
+        return False
     try:
         u = urlsplit(url)
+        port = u.port
     except ValueError:
         return False
-    if len(url) > 700 or u.username or u.password or not u.hostname:
+    if u.scheme not in ("http", "https") or u.username or u.password or not u.hostname:
         return False
     hostport = u.netloc.lower()
+    extra = {h.lower() for h in PUSH_EXTRA}
     if u.scheme == "http":
-        return hostport in PUSH_EXTRA
-    if u.scheme != "https" or (u.port not in (None, 443)):
-        return hostport in PUSH_EXTRA
+        return hostport in extra
+    if port not in (None, 443):
+        return hostport in extra
     h = u.hostname.lower()
-    return any(h == p or (p.startswith(".") and h.endswith(p)) for p in PUSH_HOSTS) or hostport in PUSH_EXTRA
+    return any(h == p or (p.startswith(".") and h.endswith(p)) for p in PUSH_HOSTS) or hostport in extra
 
 
-def load_push():
+_PUSH_STAMP = [None]
+
+
+def _push_stat():
+    try:
+        st = os.stat(state_path("push.json"))
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return False
+
+
+def _load_push_locked(force=True):
+    st = _push_stat()
+    if st is False:
+        return
+    if not force and st == _PUSH_STAMP[0]:
+        return
+    if st is None:
+        if force or _PUSH_STAMP[0] is not None:
+            PUSH.clear()
+            _PUSH_STAMP[0] = None
+        return
     try:
         with open(state_path("push.json")) as f:
-            PUSH.clear(); PUSH.update(json.load(f))
+            loaded = json.load(f)
+        if isinstance(loaded, dict):
+            PUSH.clear()
+            PUSH.update(loaded)
+            _PUSH_STAMP[0] = st
+    except FileNotFoundError:
+        PUSH.clear()
+        _PUSH_STAMP[0] = None
     except (OSError, ValueError):
         pass
 
 
-def save_push():
+def load_push():
+    with LOCK:
+        _load_push_locked(force=True)
+
+
+def _save_push_locked():
     os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
-    fd = os.open(state_path("push.json.tmp"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    tmp = state_path("push.json.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         json.dump(PUSH, f)
-    os.replace(state_path("push.json.tmp"), state_path("push.json"))
+    os.replace(tmp, state_path("push.json"))
+    st = _push_stat()
+    if st is not False:
+        _PUSH_STAMP[0] = st
+
+
+def save_push():
+    with LOCK, state_lock():
+        _save_push_locked()
+
+
+def _mutate_push(fn):
+    with LOCK, state_lock():
+        _load_push_locked(force=False)
+        res = fn(PUSH)
+        _save_push_locked()
+        return res
 
 
 def forget_push(dev_id):
-    with LOCK:
+    with LOCK, state_lock():
+        _load_push_locked(force=False)
         if PUSH.pop(dev_id, None) is not None:
             try:
-                save_push()
+                _save_push_locked()
             except OSError:
                 pass
 
@@ -3281,14 +3462,18 @@ def send_push(dev_id, why="test"):
         "Authorization": f"vapid t={vapid_jwt(f'{u.scheme}://{u.netloc}')}, k={b64u(pub)}",
         "TTL": "3600", "Urgency": "high", "Content-Length": "0"})
     try:
-        code = urllib.request.build_opener(_NoRedirect).open(req, timeout=10).status
+        with urllib.request.build_opener(_NoRedirect).open(req, timeout=10) as resp:
+            code = resp.status
     except urllib.error.HTTPError as e:
         code = e.code
+        with contextlib.suppress(Exception):
+            e.close()
     except OSError as e:
         print(f"shepr: push to {dev_id[:6]} failed: {e}", file=sys.stderr, flush=True)
         return None
-    PUSH_LAST[dev_id] = time.time()
-    PUSH_STATUS[dev_id] = {"at": int(time.time() * 1000), "code": code, "why": why}
+    with LOCK:
+        PUSH_LAST[dev_id] = time.time()
+        PUSH_STATUS[dev_id] = {"at": int(time.time() * 1000), "code": code, "why": why}
     print(f"shepr: push ({why}) to {dev_id[:6]}: the push service answered {code}", file=sys.stderr, flush=True)
     if code in (404, 410):
         forget_push(dev_id)
@@ -3302,15 +3487,20 @@ def dispatch_push(events):
     PUSH_MIN_GAP_S each (the phone looks at the whole queue anyway, so one push covers any number of changes)."""
     kinds = set(events)
     devs = devices()
+    now = time.time()
     with LOCK:
         gone = [d for d in PUSH if d not in devs]   # revoked by `shepr revoke`, another process that cannot reach this PUSH
-        targets = [(d, e) for d, e in PUSH.items() if d in devs and any((e.get("prefs") or {}).get(k) for k in kinds)]
+        targets = []
+        for d, e in PUSH.items():
+            if d in devs and any((e.get("prefs") or {}).get(k) for k in kinds):
+                if now - PUSH_LAST.get(d, 0) >= PUSH_MIN_GAP_S:
+                    PUSH_LAST[d] = now   # reserve slot atomically before blocking HTTPS POST so concurrent polls cannot double-push
+                    targets.append(d)
     for dev_id in gone:
         forget_push(dev_id)
-    for dev_id, _e in targets:
-        if time.time() - PUSH_LAST.get(dev_id, 0) < PUSH_MIN_GAP_S:
-            continue
-        send_push(dev_id, why="+".join(sorted(kinds)))
+    why = "+".join(sorted(kinds))
+    for dev_id in targets:
+        send_push(dev_id, why=why)
 
 
 def push_config(dev_id):
@@ -3329,22 +3519,22 @@ def push_subscribe(dev_id, body):
     keys = sub.get("keys") if isinstance(sub.get("keys"), dict) else {}
     clean = {"endpoint": sub["endpoint"], "keys": {k: str(keys.get(k, ""))[:200] for k in ("p256dh", "auth")}}
     prefs = body.get("prefs") if isinstance(body.get("prefs"), dict) else {}
-    with LOCK:
-        was = (PUSH.get(dev_id) or {}).get("prefs")
+    def put(p):
+        was = (p.get(dev_id) or {}).get("prefs")
         old = dict(PUSH_PREF_DEFAULTS, **(was if isinstance(was, dict) else {}))
-        PUSH[dev_id] = {"sub": clean, "t": int(time.time()), "prefs": {k: bool(prefs.get(k, old[k])) for k in PUSH_PREF_DEFAULTS}}
-        save_push()
+        p[dev_id] = {"sub": clean, "t": int(time.time()), "prefs": {k: bool(prefs.get(k, old[k])) for k in PUSH_PREF_DEFAULTS}}
+    _mutate_push(put)
     return push_config(dev_id)
 
 
 def push_set_prefs(dev_id, body):
-    with LOCK:
-        ent = PUSH.get(dev_id)
+    def upd(p):
+        ent = p.get(dev_id)
         if not ent:
             raise HerdrError("not_subscribed", "this phone is not subscribed to notifications")
         old = dict(PUSH_PREF_DEFAULTS, **(ent.get("prefs") if isinstance(ent.get("prefs"), dict) else {}))   # a subscription saved by an older build has fewer kinds
         ent["prefs"] = {k: bool(body.get(k, old[k])) for k in PUSH_PREF_DEFAULTS}
-        save_push()
+    _mutate_push(upd)
     return push_config(dev_id)
 
 
@@ -3496,7 +3686,10 @@ def activity_view(since=None, limit=ACTIVITY_MAX, now=None):
     now = now if now is not None else time.time()
     floor = now - EVENT_KEEP_DAYS * 86400
     try:
-        since = max(floor, float(since)) if since not in (None, "") else now - 86400
+        val = float(since) if since not in (None, "") else now - 86400
+        if not math.isfinite(val):
+            raise ValueError("not finite")
+        since = max(floor, val)
     except (TypeError, ValueError):
         raise HerdrError("bad_request", "since must be a time in seconds")
     limit = max(1, min(ACTIVITY_MAX, int(limit)))
@@ -3572,17 +3765,64 @@ DIFF_MAX = 160_000
 GIT_ENV = {"GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "GIT_PAGER": "cat", "PAGER": "cat", "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1"}
 
 
-def _git(cwd, args, timeout=8, cap=600_000):
-    """One read-only git command in `cwd`. (code, stdout text). GIT_OPTIONAL_LOCKS=0 keeps it from touching the index, so it can
-    never collide with the agent's own git; fsmonitor and external diff programs are switched off, so reading runs nobody's code."""
-    cmd = ["git", "-C", cwd, "-c", "core.fsmonitor=false", "-c", "core.quotepath=false", "-c", "color.ui=false", "--no-pager"] + list(args)
+GIT_EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+
+def _git_filter_disables(cwd, env):
+    """Find any filter.*.(clean|smudge|process) configured for this repo so read-only status/diff never execute repo filters."""
     try:
-        r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, env=dict(os.environ, **GIT_ENV))
+        r = subprocess.run(["git", "-C", cwd, "config", "--name-only", "--get-regexp", r"^filter\..*\.(clean|smudge|process)$"],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3, env=env)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    out = []
+    for k in r.stdout.splitlines():
+        k = k.strip()
+        if k:
+            out += ["-c", f"{k}="]
+    return out
+
+
+def _git(cwd, args, timeout=8, cap=600_000, want_cut=False):
+    """One read-only git command in `cwd`. (code, stdout text) or (code, stdout text, cut). GIT_OPTIONAL_LOCKS=0 keeps it from
+    touching the index, so it can never collide with the agent's own git; fsmonitor, external diff, textconv and repo filters are
+    switched off, so reading runs nobody's code. Stdout is streamed with a hard byte cap so huge diffs cannot exhaust memory."""
+    env = dict(os.environ, **GIT_ENV)
+    extra = _git_filter_disables(cwd, env) if args and args[0] in ("status", "diff") else []
+    cmd = ["git", "-C", cwd, "-c", "core.fsmonitor=false", "-c", "core.quotepath=false", "-c", "color.ui=false",
+           "-c", "diff.relative=false"] + extra + ["--no-pager"] + list(args)
+    try:
+        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
     except FileNotFoundError:
         raise HerdrError("no_git", "git is not installed on this host")
+    buf, over = bytearray(), threading.Event()
+    def pump():
+        while True:
+            chunk = p.stdout.read(65536)
+            if not chunk:
+                return
+            room = cap - len(buf)
+            if room > 0:
+                buf.extend(chunk[:room])
+            if len(chunk) > room:
+                over.set()
+                with contextlib.suppress(OSError):
+                    p.kill()
+                return
+    t = threading.Thread(target=pump, daemon=True)
+    t.start()
+    try:
+        p.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
+        with contextlib.suppress(OSError):
+            p.kill()
+        p.wait()
+        t.join(2)
         raise HerdrError("timeout", f"git took longer than {timeout}s in that folder")
-    return r.returncode, r.stdout[:cap].decode("utf-8", "replace")
+    t.join(2)
+    text = bytes(buf).decode("utf-8", "replace")
+    rc = 0 if over.is_set() else p.returncode
+    return (rc, text, over.is_set()) if want_cut else (rc, text)
 
 
 def _agent_dir(host, pane):
@@ -3636,12 +3876,16 @@ def changes_view(host, pane):
     behind = int((re.search(r"behind (\d+)", track) or [0, 0])[1])
     stat = {}
     code, out = _git(cwd, ["diff", "--numstat", "--no-ext-diff", "--no-textconv", "HEAD", "--"])
-    if code != 0:   # no commit yet: compare with the empty index instead
-        code, out = _git(cwd, ["diff", "--numstat", "--no-ext-diff", "--no-textconv", "--"])
+    if code != 0:   # unborn repo (no commits yet): diff working tree + staged files against git's empty tree
+        code, out = _git(cwd, ["diff", "--numstat", "--no-ext-diff", "--no-textconv", GIT_EMPTY_TREE, "--"])
     for line in out.split("\n"):
         parts = line.split("\t")
         if len(parts) == 3:
-            path = parts[2].split(" => ")[-1].rstrip("}") if " => " in parts[2] and "{" not in parts[2] else parts[2]
+            p2 = parts[2]
+            if " => " in p2:
+                path = re.sub(r"\{[^{}]* => ([^{}]*)\}", r"\1", p2) if "{" in p2 else p2.split(" => ")[-1]
+            else:
+                path = p2
             stat[path] = (None if parts[0] == "-" else int(parts[0]), None if parts[1] == "-" else int(parts[1]))
     files = []
     for r in rows[:CHANGES_FILES]:
@@ -3685,36 +3929,27 @@ def changes_diff(host, pane, path):
             return {"path": path, "new": True, "binary": True, "text": "", "truncated": False}
         return {"path": path, "new": True, "binary": False, "truncated": len(data) > DIFF_MAX,
                 "text": "\n".join("+" + l for l in clean_text(data[:DIFF_MAX].decode("utf-8", "replace")).split("\n"))}
-    code, out = _git(top, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-U3", "HEAD", "--", path], cap=DIFF_MAX + 1)
+    code, out, cut = _git(top, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-U3", "HEAD", "--", path], cap=DIFF_MAX, want_cut=True)
     if code != 0:
-        code, out = _git(top, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-U3", "--", path], cap=DIFF_MAX + 1)
+        code, out, cut = _git(top, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-U3", GIT_EMPTY_TREE, "--", path], cap=DIFF_MAX, want_cut=True)
     body = out.split("\n")
     start = next((i for i, l in enumerate(body) if l.startswith("@@")), None)
     binary = any(l.startswith("Binary files ") for l in body[:8])
     text = "" if binary or start is None else clean_text("\n".join(body[start:]))
-    return {"path": path, "new": False, "binary": binary, "truncated": len(out) > DIFF_MAX, "text": text[:DIFF_MAX]}
+    return {"path": path, "new": False, "binary": binary, "truncated": cut or len(out) > DIFF_MAX, "text": text[:DIFF_MAX]}
 
 
 def dialog_risk(text, menu):
-    """A permission dialog shows the command it wants to run above its options. When an option approves, look at those lines the
-    way the watch looks at commands that already ran, and say what is risky about them: {"level", "what"} or None."""
+    """A permission dialog shows the command it wants to run above its options. When an option approves, look at those lines as one
+    block the way the watch looks at commands that already ran (so multi-line heredocs, pipes and backslash continuations are judged
+    whole), and say what is risky about them: {"level", "what"} or None."""
     if not menu or not any(o.get("approves") for o in menu.get("options") or []):
         return None
-    lines = text.split("\n")
-    first = next((i for i in range(len(lines) - 1, -1, -1) if OPT_RE.match(lines[i]) and OPT_RE.match(lines[i]).group(2) == "1"), None)
-    if first is None:
+    body_lines = _dialog_body_lines(text, menu)
+    if not body_lines:
         return None
-    # Only the dialog itself is judged: up to the rule that opens it, or the dozen lines above the options when it has none.
-    # What the agent SAID further up the screen ("I will not force push") is talk, not what is about to run.
-    rule = set("─━═╭╮╰╯-_ ")
-    top = next((i for i in range(first - 1, max(-1, first - 31), -1) if len(lines[i].strip()) >= 8 and set(lines[i].strip()) <= rule), None)
-    top = top + 1 if top is not None else max(0, first - 12)
-    best = None
-    for l in lines[top:first]:
-        hit = shepr_watch.risk_scan(l.strip().strip("│|").strip())
-        if hit and (best is None or (hit[0] == "danger" and best[0] != "danger")):
-            best = hit
-    return {"level": best[0], "what": best[1]} if best else None
+    hit = shepr_watch.risk_scan("\n".join(body_lines))
+    return {"level": hit[0], "what": hit[1]} if hit else None
 
 
 # --------------------------------------------------------------------------------------------
@@ -3752,7 +3987,7 @@ def sniff_upload(raw, ext):
     return None
 
 
-def prune_uploads():
+def prune_uploads(keep=None):
     now, files = time.time(), []
     for root, _d, names in os.walk(upload_dir()):
         for n in names:
@@ -3761,17 +3996,19 @@ def prune_uploads():
                 st = os.stat(p)
             except OSError:
                 continue
-            if now - st.st_mtime > UPLOAD_KEEP_S:
+            if p != keep and now - st.st_mtime > UPLOAD_KEEP_S:
                 try:
                     os.remove(p)
                 except OSError:
                     pass
             else:
-                files.append((st.st_mtime, st.st_size, p))
+                files.append((st.st_mtime_ns, st.st_size, p))
     total = sum(f[1] for f in files)
     for _mt, size, p in sorted(files):          # oldest first, until it fits
         if total <= UPLOAD_DIR_CAP:
             break
+        if p == keep:
+            continue
         try:
             os.remove(p); total -= size
         except OSError:
@@ -3780,6 +4017,8 @@ def prune_uploads():
 
 def save_upload(raw, ext, device):
     """Validate and store one upload. Returns {"path", "bytes", "kind"}."""
+    if READONLY:
+        raise HerdrError("read_only", "this server is read-only (SHEPR_READONLY=1)")
     if not 0 < len(raw) <= UPLOAD_MAX:
         raise HerdrError("too_big", f"files can be up to {UPLOAD_MAX >> 20} MB")
     kind = sniff_upload(raw, ext)
@@ -3793,9 +4032,10 @@ def save_upload(raw, ext, device):
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "wb") as f:
         f.write(raw)
-    prune_uploads()
+    prune_uploads(keep=path)
     try:
-        with open(state_path("sends.jsonl"), "a") as f:
+        fd = os.open(state_path("sends.jsonl"), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        with os.fdopen(fd, "a") as f:
             f.write(json.dumps({"t": int(time.time()), "kind": "upload", "device": device, "bytes": len(raw), "type": kind}) + "\n")
     except OSError:
         pass
@@ -4080,15 +4320,27 @@ def serve_in_front(port):
     return str(port) in tcp if isinstance(tcp, dict) else False
 
 
+def _hdr_all(headers, name):
+    """Every value of header `name` (case-insensitive), supporting both HTTPMessage and test dicts."""
+    if hasattr(headers, "get_all"):
+        return headers.get_all(name) or []
+    want = name.lower()
+    out = []
+    for k, v in (headers or {}).items():
+        if str(k).lower() == want and v is not None:
+            out.extend(v if isinstance(v, list) else [v])
+    return out
+
+
 def declared_body(headers):
     """The length of a request's body as its headers declare it, or None when they do not declare it plainly (chunked, two
     lengths, not a number). A connection is only reused after a request whose every byte was read, so None means: close."""
-    if headers.get("Transfer-Encoding"):
+    if _hdr_all(headers, "Transfer-Encoding"):
         return None
-    cl = headers.get_all("Content-Length") or []
+    cl = _hdr_all(headers, "Content-Length")
     if not cl:
         return 0
-    if len(cl) != 1 or not re.fullmatch(r"[0-9]{1,12}", cl[0].strip()):
+    if len(cl) != 1 or not re.fullmatch(r"[0-9]{1,12}", str(cl[0]).strip()):
         return None
     return int(cl[0])
 
@@ -4414,10 +4666,24 @@ class Handler(SimpleHTTPRequestHandler):
         finally:
             self.__dict__.pop("_tail", None)
 
+    def _safe_url(self):
+        try:
+            return urlsplit(self.path)
+        except ValueError:
+            return None
+
     def network_gate(self, post):
         """Layer 1: is this request even from the right place? Returns the tailnet login or 'local'."""
-        raw = self.headers.get("Host") or ""
-        host = "[::1]" if raw.startswith("[") else raw.rsplit(":", 1)[0].lower()
+        hosts_h = _hdr_all(self.headers, "Host")
+        if len(hosts_h) > 1:
+            self.json_out(421, {"error": "bad_host", "message": "unexpected Host header"}); return None
+        raw = str(hosts_h[0]) if hosts_h else ""
+        if raw.startswith("["):
+            end = raw.find("]")
+            rest = raw[end + 1:] if end > 0 else "bad"
+            host = raw[:end + 1].lower() if (rest == "" or (rest.startswith(":") and rest[1:].isdigit())) else ""
+        else:
+            host = raw.rsplit(":", 1)[0].lower()
         # A connection this server took from the tailnet itself (--tailnet): `tailscale whois` already said, before anything
         # was read, that it is the owner on one of their own devices. It is addressed by the tailnet name, never by a
         # loopback one.
@@ -4425,26 +4691,38 @@ class Handler(SimpleHTTPRequestHandler):
         if host not in (OWNER["names"] - LOOPBACK_NAMES if direct else OWNER["names"]):
             self.json_out(421, {"error": "bad_host", "message": "unexpected Host header" if tailnet_known() else
                                 "this host does not know its tailnet name yet (is Tailscale connected on it?)"}); return None
-        if self.headers.get("Tailscale-Funnel-Request"):
+        if any(str(v).strip() for v in _hdr_all(self.headers, "Tailscale-Funnel-Request")):
             self.json_out(403, {"error": "funnel", "message": "public funnel traffic is refused"}); return None
         if direct:
             login = direct["login"]   # Tailscale-User-Login is not read here: nothing but the caller could have set it
         else:
-            login = header_login(self.headers.get("Tailscale-User-Login"))
-            if login and login != OWNER["login"]:
+            logins = [header_login(v) for v in _hdr_all(self.headers, "Tailscale-User-Login")]
+            logins = [x for x in logins if x]
+            if len(set(logins)) > 1:
+                self.json_out(403, {"error": "not_owner", "message": "this app answers only to the node's owner"}); return None
+            login = logins[0] if logins else None
+            if login and login != owner_login():
                 self.json_out(403, {"error": "not_owner", "message": "this app answers only to the node's owner"}); return None
         # `tailscale serve` names the user of every request it forwards, except for a node that HAS no user: a tagged
         # device. Such a request arrives with the proxy's X-Forwarded headers and no login, and used to be taken for a
         # process on this machine. Only a direct loopback caller has neither. On a direct tailnet connection the same
         # headers mean a proxy on one of the owner's own devices is passing somebody else's request along.
-        if (direct or not login) and not ALLOW_PROXY and (self.headers.get("X-Forwarded-For") or self.headers.get("X-Forwarded-Host")):
+        has_fwd = any(str(v).strip() for v in _hdr_all(self.headers, "X-Forwarded-For") + _hdr_all(self.headers, "X-Forwarded-Host"))
+        if (direct or not login) and not ALLOW_PROXY and has_fwd:
             self.json_out(403, {"error": "not_owner", "message": "this request was passed along by a proxy on one of your own devices (see SHEPR_ALLOW_PROXY)"
                                 if direct else "this request came through a proxy with no tailnet user on it "
                                 "(a tagged device, or a reverse proxy of your own: see SHEPR_ALLOW_PROXY)"}); return None
         if post:
-            origin = self.headers.get("Origin")
-            if origin and urlsplit(origin).netloc.lower() != raw.lower():
+            origins = [str(v).strip() for v in _hdr_all(self.headers, "Origin") if str(v).strip()]
+            if len(origins) > 1:
                 self.json_out(403, {"error": "origin", "message": "cross-origin write refused"}); return None
+            if origins:
+                try:
+                    onet = urlsplit(origins[0]).netloc.lower()
+                except ValueError:
+                    self.json_out(403, {"error": "origin", "message": "cross-origin write refused"}); return None
+                if onet != raw.lower():
+                    self.json_out(403, {"error": "origin", "message": "cross-origin write refused"}); return None
             want = "application/octet-stream" if self.path.startswith("/api/upload") else "application/json"
             if self.headers.get("X-Shepr") != "1" or not (self.headers.get("Content-Type") or "").startswith(want):
                 self.json_out(400, {"error": "bad_request", "message": "JSON with X-Shepr: 1 required"}); return None
@@ -4454,15 +4732,17 @@ class Handler(SimpleHTTPRequestHandler):
         net = self.network_gate(post)
         if net is None:
             return
-        u = urlsplit(self.path)
+        u = self._safe_url()
+        if u is None:
+            return self.json_out(400, {"error": "bad_request", "message": "malformed request URL"})
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         try:
             raw = b""
             if post:
                 if u.path != "/api/pair":   # pairing is the one write a not-yet-paired phone may make
                     precheck_request(self.headers)   # anyone else is turned away before a byte of body is read
-                n = int(self.headers.get("Content-Length") or 0)
-                if not 0 < n <= (UPLOAD_MAX if u.path == "/api/upload" else 16384):
+                n = declared_body(self.headers)
+                if n is None or not 0 < n <= (UPLOAD_MAX if u.path == "/api/upload" else 16384):
                     raise HerdrError("bad_request", "body missing or too large")
                 if not BODY_SLOTS.acquire(blocking=False):
                     raise HerdrError("slow_down", "too many requests are being received at once; try again in a moment")
@@ -4589,6 +4869,8 @@ class Handler(SimpleHTTPRequestHandler):
             if not post and u.path == "/api/ledger":
                 return self.json_out(200, ledger_view(agents=build_queue()["agents"]))
             if post and u.path == "/api/upload":
+                if READONLY:
+                    raise HerdrError("read_only", "read-only server")
                 if need_host(q.get("host", ""))["kind"] != "local":
                     raise HerdrError("remote_unsupported", "photos and files can only be sent to sessions on this host: the file is stored here")
                 return self.json_out(200, save_upload(raw, re.sub(r"[^a-z]", "", q.get("ext", "").lower())[:5], viewer))
@@ -4620,11 +4902,16 @@ class Handler(SimpleHTTPRequestHandler):
             return self.json_out(500, {"error": "internal", "message": msg})
 
     def do_GET(self):
-        if urlsplit(self.path).path.startswith("/api/"):
+        u = self._safe_url()
+        if u is None:
+            return self.json_out(400, {"error": "bad_request", "message": "malformed request URL"})
+        if u.path.startswith("/api/"):
             return self.api(False)
         super().do_GET()
 
     def do_HEAD(self):
+        if self._safe_url() is None:
+            return self.send_error(400)
         super().do_HEAD()
 
     def do_POST(self):
@@ -4632,7 +4919,10 @@ class Handler(SimpleHTTPRequestHandler):
             self._unread = max(0, int(self.headers.get("Content-Length") or 0))   # api() zeroes it once the body is read
         except ValueError:
             self._unread = 0
-        if urlsplit(self.path).path.startswith("/api/"):
+        u = self._safe_url()
+        if u is None:
+            return self.json_out(400, {"error": "bad_request", "message": "malformed request URL"})
+        if u.path.startswith("/api/"):
             return self.api(True)
         self.send_error(405)
 
@@ -4641,7 +4931,11 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_error(405)
 
     def send_head(self):
-        path = unquote(urlsplit(self.path).path)
+        u = self._safe_url()
+        if u is None:
+            self.send_error(400)
+            return None
+        path = unquote(u.path)
 
         # WHY: app.js asks /ping to find out whether home is reachable. A bare static
         # server 404s it, and the app then shows "can't reach home" on its very first run.
@@ -4671,10 +4965,11 @@ def _service_runs(text, me):
     if me in text:
         return True
     for token in text.split():
-        if not (token.startswith("/") or token.startswith("~")):
+        tok = token.split("=", 1)[-1].lstrip("-@+!:")
+        if not (tok.startswith("/") or tok.startswith("~")):
             continue
         try:
-            if os.path.realpath(os.path.expanduser(token)) == me:
+            if os.path.realpath(os.path.expanduser(tok)) == me:
                 return True
         except OSError:
             continue
@@ -4996,14 +5291,12 @@ def cli_pair(a):
               + str(front.get("error") or "its tailnet listener is not up yet"), file=sys.stderr, flush=True)
     code = "".join(secrets.choice(CODE_ALPHABET) for _ in range(12))
     shown = "-".join(code[i:i + 4] for i in range(0, 12, 4))
+    my_hash = hashlib.sha256(code.encode()).hexdigest()
     ttl = max(30, min(900, a.ttl))
-    with state_lock():   # the server redeems under this lock and writes the same temp file: never both at once
-        write_pairing({"hash": hashlib.sha256(code.encode()).hexdigest(), "expires": time.time() + ttl,
-                       "created": int(time.time()), "used_by": None})
     url = f"{info['url']}/#shepr-pair={shown}"
     png = a.png
     own_png = png is True   # the picture is ours (the private directory), so wait mode removes it when the code is done
-    if png:
+    if png:   # validate qrencode and private directory BEFORE writing pairing.json so errors leave no active code behind
         if not shutil.which("qrencode"):
             sys.exit("shepr: --png needs qrencode (not installed)")
         if png is True:   # --png with no file name: a picture in a private directory (the bar widget uses this)
@@ -5011,43 +5304,65 @@ def cli_pair(a):
             if not png:
                 sys.exit("shepr: no private directory for the QR picture (neither $XDG_RUNTIME_DIR nor " +
                          os.path.join(STATE_DIR, "run") + " is owned by you and closed to others)")
-        write_qr_png(url, png)
-    if a.json:
-        print(json.dumps({"url": url, "code": shown, "expires": int(time.time() + ttl), "png": png or None}), flush=True)
-    else:
-        print(f"\n  \033[1;36mSHEPR\033[0m  pair a phone with \033[1m{LOCAL}\033[0m\n")
-        if shutil.which("qrencode"):
-            subprocess.run(["qrencode", "-t", "ANSIUTF8", "-m", "2", "-l", "M"], input=url.encode(), check=False)   # stdin, not argv
-        else:
-            print("  (qrencode is not installed, so there is no QR here: install it for a scannable code)")
-        print(f"\n  1. Open \033[1mShepr\033[0m on the iPhone and tap \033[1mScan\033[0m")
-        print(f"  2. Point it at the code above")
-        print(f"  or type the code by hand: \033[1;33m{shown}\033[0m")
-        print(f"\n  {url}\n  Valid for {ttl}s, works once. Ctrl-C cancels.\n", flush=True)
-    if a.no_wait:
-        return 0
-    t_end = time.time() + ttl
+    prev_term = None
+    def _on_term(_signum, _frame):
+        raise KeyboardInterrupt
     try:
+        prev_term = signal.signal(signal.SIGTERM, _on_term)
+    except ValueError:
+        prev_term = None   # non-main thread (tests)
+    wrote_pairing, keep_pairing, keep_png = False, False, False
+    try:
+        if png:
+            write_qr_png(url, png)
+        with state_lock():   # the server redeems under this lock and writes the same temp file: never both at once
+            write_pairing({"hash": my_hash, "expires": time.time() + ttl,
+                           "created": int(time.time()), "used_by": None})
+            wrote_pairing = True
+        if a.json:
+            print(json.dumps({"url": url, "code": shown, "expires": int(time.time() + ttl), "png": png or None}), flush=True)
+        else:
+            print(f"\n  \033[1;36mSHEPR\033[0m  pair a phone with \033[1m{LOCAL}\033[0m\n")
+            if shutil.which("qrencode"):
+                subprocess.run(["qrencode", "-t", "ANSIUTF8", "-m", "2", "-l", "M"], input=url.encode(), check=False)   # stdin, not argv
+            else:
+                print("  (qrencode is not installed, so there is no QR here: install it for a scannable code)")
+            print(f"\n  1. Open \033[1mShepr\033[0m on the iPhone and tap \033[1mScan\033[0m")
+            print(f"  2. Point it at the code above")
+            print(f"  or type the code by hand: \033[1;33m{shown}\033[0m")
+            print(f"\n  {url}\n  Valid for {ttl}s, works once. Ctrl-C cancels.\n", flush=True)
+        if a.no_wait:
+            keep_pairing = keep_png = True
+            return 0
+        t_end = time.time() + ttl
         while time.time() < t_end:
-            p = read_pairing()
-            if p and p.get("used_by"):
-                d = devices().get(p["used_by"]) or {}
-                x, y = dev_xy(d) if d else (0, 0)
-                print(f"  \033[1;32m✓ paired\033[0m  {d.get('name', '?')}  {fingerprint(x, y)}\n")
-                os.remove(pairing_path())
-                return 0
+            with state_lock():
+                p = read_pairing()
+                if p and p.get("hash") == my_hash and p.get("used_by"):
+                    d = devices().get(p["used_by"]) or {}
+                    x, y = dev_xy(d) if d else (0, 0)
+                    with contextlib.suppress(OSError):
+                        os.remove(pairing_path())
+                    keep_pairing = True
+                    print(f"  \033[1;32m✓ paired\033[0m  {d.get('name', '?')}  {fingerprint(x, y)}\n")
+                    return 0
             if not a.json:
                 print(f"\r  waiting… {int(t_end - time.time()):>3}s ", end="", flush=True)
             time.sleep(0.5)
     except KeyboardInterrupt:
         pass
     finally:
-        if own_png:   # paired, expired or cancelled: the code is dead, so is the picture of it (--no-wait leaves it for the caller)
+        if prev_term is not None:
+            with contextlib.suppress(ValueError):
+                signal.signal(signal.SIGTERM, prev_term)
+        if own_png and not keep_png:   # paired, expired or cancelled: the code is dead, so is the picture of it (--no-wait leaves it for the caller)
             forget_qr_pictures()
-    try:
-        os.remove(pairing_path())
-    except OSError:
-        pass
+        if wrote_pairing and not keep_pairing:
+            with contextlib.suppress(OSError):
+                with state_lock():
+                    p = read_pairing()
+                    if p and p.get("hash") == my_hash:
+                        os.remove(pairing_path())
     print("\n  pairing code expired or cancelled; nothing was paired.")
     return 1
 
@@ -5148,6 +5463,9 @@ def cli_tmux(a):
     if bad or len(sessions) > 8:
         print(f"shepr: not a tmux session name: {bad[0]!r}" if bad else "shepr: at most 8 sessions", file=sys.stderr)
         return 1
+    if len(rows) >= 16:
+        print("shepr: at most 16 tmux hosts; remove one first with `shepr tmux remove ID`", file=sys.stderr)
+        return 1
     if any(r["id"] == label for r in rows):
         print(f"shepr: {label} is already a tmux host. `shepr tmux remove {label}` first to change it.", file=sys.stderr)
         return 1
@@ -5183,6 +5501,8 @@ def cli_devices(a):
 
 
 def cli_revoke(a):
+    if not isinstance(a.who, str) or not a.who.strip():
+        sys.exit("shepr: name a device id or name to revoke; see: shepr devices")
     res = {}
 
     def drop(devs):

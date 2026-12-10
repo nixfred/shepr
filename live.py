@@ -100,12 +100,16 @@ def _mac(otk, aad, ct):
 
 
 def aead_seal(key, nonce, plaintext, aad=AAD):
+    if len(key) != 32 or len(nonce) != 12:
+        raise ValueError("bad key or nonce length")
     otk = chacha20_block(key, 0, nonce)[:32]
     ct = chacha20_xor(key, 1, nonce, plaintext)
     return ct + _mac(otk, aad, ct)
 
 
 def aead_open(key, nonce, data, aad=AAD):
+    if len(key) != 32 or len(nonce) != 12:
+        raise ValueError("bad key or nonce length")
     if len(data) < 16:
         raise ValueError("too short")
     ct, tag = data[:-16], data[-16:]
@@ -192,7 +196,7 @@ def build_payload(event, status, key, now, host, stale_in=STALE_S):
         aps = {"timestamp": int(now), "event": event, "content-state": {"sealed": seal_status(s, key)}}
         if event == "start":
             aps["attributes-type"] = ATTRIBUTES_TYPE
-            aps["attributes"] = {"host": str(host)[:24]}
+            aps["attributes"] = {"host": "shepr"}   # Rule 10: never put a real host or session name in plain APNs fields
             aps["alert"] = {"title": "Shepr", "body": "Live status is on your Lock Screen."}   # Apple requires an alert to start; it names nothing
         if event == "end":
             aps["dismissal-date"] = int(now)
@@ -375,14 +379,18 @@ class Live:
             if not d:
                 return
             if aid:
-                d.setdefault("acts", {}).pop(aid, None)
+                removed = d.setdefault("acts", {}).pop(aid, None)
+                if removed is not None and not d["acts"]:
+                    d["auto"] = False   # the user ended the last live card; a stale unregister for an already-replaced card must not disable auto
             else:
                 d["acts"] = {}
-            d["auto"] = False       # the user ended or dismissed the card: do not bring it back until they start one again
+                d["auto"] = False       # the user ended or dismissed the card: do not bring it back until they start one again
         self._mutate(drop)
         return self.push_info(dev)
 
     def forget(self, who):
+        if not isinstance(who, str) or not who.strip():
+            return []
         gone = []
 
         def drop(devs):
@@ -419,7 +427,7 @@ class Live:
         except (OSError, subprocess.SubprocessError) as e:
             return 0, "curl: " + type(e).__name__, None
         parts = r.stdout.decode("utf-8", "replace").rsplit("\n", 2)
-        if len(parts) != 3 or not parts[1].strip().isdigit():
+        if len(parts) != 3 or not parts[1].strip().isdigit() or int(parts[1]) == 0:
             return 0, (r.stderr.decode("utf-8", "replace").strip() or "no answer")[:120], None
         reason = None
         if parts[0].strip():
@@ -473,7 +481,7 @@ class Live:
                     a.update(sent=int(now), sig=sig, b=status["b"], hold=0)
             elif dead:
                 d["acts"].pop(aid, None)
-                if ev == "update":
+                if ev in ("update", "end"):
                     d["auto"] = False       # Apple says the card is gone: dismissed or expired. Do not fight the person.
             elif code == 429:
                 a["hold"] = now + BACKOFF_S
@@ -516,26 +524,37 @@ class Live:
             for dev, d in devs.items():
                 try:
                     key = base64.b64decode(d["key"])
-                except (KeyError, ValueError):
+                except (KeyError, ValueError, TypeError):
+                    continue
+                if len(key) != 32:
                     continue
                 acts, st, auto = d.get("acts") or {}, d.get("start"), d.get("auto", True)
                 for aid, a in acts.items():
                     if now < a.get("hold", 0):
                         continue
                     if now - a.get("at", now) >= ROLL_S and st and auto:     # Apple's 8 hour limit is near: hand over to a fresh card
-                        plan.append(("end", dev, aid, a["token"], a["env"], key, 10))
-                        plan.append(("start", dev, None, st["token"], st["env"], key, 10))
+                        plan.append(("roll", dev, aid, a["token"], a["env"], key, 10, st["token"], st["env"]))
                         continue
                     last = a.get("sent", 0)
                     if (a.get("sig") != sig and now - last >= MIN_GAP_S) or now - last >= HEARTBEAT_S:
                         pb = a.get("b", 0)
                         # 10 is immediate and counts toward Apple's hourly budget; 5 does not. Spend 10 only on "someone needs you" changes.
-                        plan.append(("update", dev, aid, a["token"], a["env"], key, 10 if (status["b"] > pb or (status["b"] == 0 and pb > 0)) else 5))
+                        plan.append(("update", dev, aid, a["token"], a["env"], key, 10 if (status["b"] > pb or (status["b"] == 0 and pb > 0)) else 5, None, None))
                 if (st and not acts and auto and d.get("last_b") is not None and status["b"] > d["last_b"]
                         and now - d.get("started", 0) >= START_COOLDOWN_S):
-                    plan.append(("start", dev, None, st["token"], st["env"], key, 10))   # a session just blocked and no card is up
-        sent = []
-        for ev, dev, aid, token, env, key, prio in plan:
+                    plan.append(("start", dev, None, st["token"], st["env"], key, 10, None, None))   # a session just blocked and no card is up
+        sent, rolled = [], set()
+        for ev, dev, aid, token, env, key, prio, start_tok, start_env in plan:
+            if ev == "roll":
+                code, reason = self._push("end", dev, token, env, key, status, prio, now)
+                self._after("end", dev, aid, code, reason, sig, status, now)
+                sent.append({"event": "end", "device": dev, "id": aid, "code": code, "reason": reason, "priority": prio})
+                if code == 200 and dev not in rolled:
+                    rolled.add(dev)
+                    sc, sr = self._push("start", dev, start_tok, start_env, key, status, 10, now)
+                    self._after("start", dev, None, sc, sr, sig, status, now)
+                    sent.append({"event": "start", "device": dev, "id": None, "code": sc, "reason": sr, "priority": 10})
+                continue
             code, reason = self._push(ev, dev, token, env, key, status, prio, now)
             self._after(ev, dev, aid, code, reason, sig, status, now)
             sent.append({"event": ev, "device": dev, "id": aid, "code": code, "reason": reason, "priority": prio})
@@ -557,7 +576,9 @@ class Live:
                 continue
             try:
                 key = base64.b64decode(d["key"])
-            except (KeyError, ValueError):
+            except (KeyError, ValueError, TypeError):
+                continue
+            if len(key) != 32:
                 continue
             for aid, a in list((d.get("acts") or {}).items()):
                 code, reason = self._push("update", dv, a["token"], a["env"], key, status, 10, now)

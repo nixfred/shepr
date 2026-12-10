@@ -870,6 +870,97 @@ check("slow callers: the deadline frees every one of those slots", all(read_all(
 [h.close() for h in held]
 c = conn(); c.sendall(post_head("/api/send/prepare", 100) + b"{}" + b" " * 98); out, _ = read_all(c, 3); c.close()
 check("slow callers: afterwards a body is read again (the answer is a bad signature, not a refusal to listen)", b"bad_signature" in out)
+# ---- Batch 2 regression checks: multi cursor-on-free-row without text, plan_new_project/plan_wake guards, devices() lock, do_pair rate limit, READONLY upload, sends.jsonl 0600, bad URL, cli_revoke("")
+MULTI_ON_FREE = "Pick any\n\n  1. [ ] Alpha\n  2. [ ] Bravo\n❯ 3. [ ] Type something\n     Submit\n─────────\n  4. Chat about this\n"
+srv.read_tail = lambda host, pane, lines: MULTI_ON_FREE
+srv.get_agent = lambda host, pane: {"pane_id": pane, "agent_status": "blocked", "state_change_seq": 1, "cwd": "/x", "agent": "claude"}
+srv.READONLY = False
+pm = srv.build_plan({"host": "gus", "pane": "w1:p1", "kind": "multi", "picks": [1], "advance": True})
+steps_m = srv.PLANS[pm["nonce"]]["steps"]
+check("S2-04: multi with cursor on 'Type something' and no text steps OFF typing row before sending digit",
+      steps_m[0]["op"] == "keys" and steps_m[0]["keys"] == ["up"] and steps_m[1]["keys"] == ["1"])
+
+for bad_new in ({"host": "gus", "name": "a\rb", "dir": "d"}, {"host": "gus", "name": "N", "dir": "d", "message": "a\rb"}, {"host": "gus", "name": "N", "dir": "d", "message": "--print"}):
+    try: srv.plan_new_project(bad_new); r_ok = False
+    except srv.HerdrError as e: r_ok = e.code in ("bad_name", "bad_message")
+    check(f"S2-06: plan_new_project rejects {bad_new}", r_ok)
+
+srv.get_agent = lambda host, pane: {"pane_id": pane, "agent_status": "idle", "state_change_seq": 1, "cwd": "/x", "agent": "claude"}
+for bad_wake in ("hi\rrm -rf /", "hi\x03", "hi\x1b[A"):
+    try: srv.plan_wake({"targets": [{"host": "gus", "pane": "w1:p1"}], "text": bad_wake}); w_ok = False
+    except srv.HerdrError as e: w_ok = e.code == "bad_text"
+    check(f"S2-06: plan_wake rejects control/CR payload {bad_wake!r}", w_ok)
+
+# SEC-02: devices() concurrent reload never raises RuntimeError or yields empty/partial view
+srv.mutate_devices(lambda d: d.update({f"d{i}": {"name": f"p{i}", "x": "A"*43, "y": "B"*43} for i in range(10)}))
+dev_errs = []
+def _read_devs():
+    for _ in range(50):
+        try:
+            snap = srv.devices()
+            if len(snap) < 10: dev_errs.append(f"short:{len(snap)}")
+        except Exception as e:
+            dev_errs.append(repr(e))
+def _touch_devs():
+    for _ in range(30):
+        srv.mutate_devices(lambda d: None)
+ts = [threading.Thread(target=_read_devs) for _ in range(4)] + [threading.Thread(target=_touch_devs) for _ in range(2)]
+[t.start() for t in ts]; [t.join() for t in ts]
+check("SEC-02: concurrent devices() reload + mutate never drops keys or raises RuntimeError", dev_errs == [])
+
+# SEC-04: concurrent do_pair burst enforces the 5-failure limit atomically
+srv.PAIR_FAILS.clear()
+srv.write_pairing({"hash": srv.hashlib.sha256(b"GOODCODE").hexdigest(), "expires": time.time() + 60})
+gx, gy = srv._G
+good_jwk = {"kty": "EC", "crv": "P-256", "x": srv.b64u(gx.to_bytes(32, "big")), "y": srv.b64u(gy.to_bytes(32, "big"))}
+codes = []
+bar_p = threading.Barrier(12)
+def _try_pair():
+    bar_p.wait()
+    try:
+        srv.do_pair({"code": "0" * 32, "name": "p", "jwk": good_jwk}, "test")
+    except srv.HerdrError as e:
+        codes.append(e.code)
+ts = [threading.Thread(target=_try_pair) for _ in range(12)]
+[t.start() for t in ts]; [t.join() for t in ts]
+check("SEC-04: concurrent do_pair wrong-code burst returns 5 bad_code and 7 slow_down",
+      codes.count("bad_code") == 5 and codes.count("slow_down") == 7)
+
+# SEC-06: READONLY refuses POST /api/upload with 403 (signed HTTP request) and sends.jsonl is created 0600
+_dk = 7
+_px, _py = srv._mul(_dk, srv._G)
+srv.mutate_devices(lambda d: d.__setitem__("rodev", {"name": "ro", "x": srv.b64u(_px.to_bytes(32, "big")), "y": srv.b64u(_py.to_bytes(32, "big"))}))
+_ts = str(int(time.time() * 1000))
+_nc = "rononce123"
+_raw = b"\x89PNG\r\n\x1a\n" + b"x" * 20
+_bh = srv.hashlib.sha256(_raw).hexdigest()
+_sig = srv.b64u(srv.ecdsa_sign(_dk, f"{_ts}\n{_nc}\nPOST\n/api/upload?ext=png\n{_bh}".encode()))
+srv.READONLY = True
+c = conn()
+c.sendall((f"POST /api/upload?ext=png HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Shepr: 1\r\nContent-Type: application/octet-stream\r\n"
+           f"X-Shepr-Device: rodev\r\nX-Shepr-Ts: {_ts}\r\nX-Shepr-Nonce: {_nc}\r\nX-Shepr-Sig: {_sig}\r\n"
+           f"Content-Length: {len(_raw)}\r\n\r\n").encode() + _raw)
+out, _ = read_all(c, 3); c.close()
+srv.READONLY = False
+check("SEC-06: SHEPR_READONLY=1 refuses signed POST /api/upload with 403", out.startswith(b"HTTP/1.0 403") and b"read_only" in out)
+sf = srv.state_path("sends.jsonl")
+check("SEC-06: sends.jsonl is owner-only (0600)", os.path.exists(sf) and (os.stat(sf).st_mode & 0o777) == 0o600)
+
+# SEC-09: malformed URL with bad IPv6 bracket returns 400 cleanly instead of dropping connection
+c = conn(); c.sendall(b"GET http://[bad/api/hello HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+out, _ = read_all(c, 3); c.close()
+check("SEC-09: malformed request URL returns 400 bad_request cleanly", out.startswith(b"HTTP/1.0 400"))
+
+# SEC-11: cli_revoke("") refused cleanly
+import argparse as _ap, contextlib as _cl, io as _io
+_err = _io.StringIO()
+with _cl.redirect_stderr(_err):
+    try:
+        _rc = srv.cli_revoke(_ap.Namespace(who="   "))
+    except SystemExit as _e:
+        _rc = _e.code
+check("SEC-11: cli_revoke refuses empty/whitespace argument", isinstance(_rc, str) and "name a device" in _rc)
+
 httpd.shutdown()
 
 sys.exit(0 if ok else 1)

@@ -56,4 +56,43 @@ check("/api/upload requires application/octet-stream and accepts it", gate(up, T
 check("/api/upload refuses a JSON content type", gate(h, True, "/api/upload")[1] == (400, "bad_request"))
 check("octet-stream is refused on every other write path", gate(up, True, "/api/send/prepare")[1] == (400, "bad_request"))
 check("GET is not subject to the X-Shepr / content-type rule", gate({"Host": "127.0.0.1"}, False)[0] == "local")
+# ---- SEC-01 / SEC-05 / SEC-09: duplicate empty-first headers, bracketed IPv6 Host, tagged-devices owner, malformed Origin
+class MultiHdrs:
+    def __init__(self, pairs):
+        self._pairs = list(pairs)
+    def get(self, k, d=None):
+        for key, v in self._pairs:
+            if key.lower() == k.lower(): return v
+        return d
+    def get_all(self, k, failobj=None):
+        out = [v for key, v in self._pairs if key.lower() == k.lower()]
+        return out if out else failobj
+def gate_multi(pairs, post=False, path="/api/queue"):
+    f = Fake({}, path)
+    f.headers = MultiHdrs(pairs)
+    r = srv.Handler.network_gate(f, post)
+    return r, f.out
+
+check("SEC-01: duplicate empty-first Tailscale-Funnel-Request is still refused 403",
+      gate_multi([("Host", "127.0.0.1"), ("Tailscale-Funnel-Request", ""), ("Tailscale-Funnel-Request", "?1")]) == (None, (403, "funnel")))
+check("SEC-01: duplicate empty-first X-Forwarded-For with no login header is refused 403",
+      gate_multi([("Host", "127.0.0.1"), ("X-Forwarded-For", ""), ("X-Forwarded-For", "10.0.0.1")]) == (None, (403, "not_owner")))
+check("SEC-01: duplicate empty-first Origin with cross-origin second value is refused 403",
+      gate_multi([("Host", "127.0.0.1:8743"), ("X-Shepr", "1"), ("Content-Type", "application/json"),
+                  ("Origin", ""), ("Origin", "https://evil.example.com")], True) == (None, (403, "origin")))
+check("SEC-01: duplicate Tailscale-User-Login headers cannot hide a non-owner behind an empty first value",
+      gate_multi([("Host", "127.0.0.1"), ("Tailscale-User-Login", ""), ("Tailscale-User-Login", "mallory@example.com")]) == (None, (403, "not_owner")))
+check("SEC-05: bracketed bogus Host [evil]:8742 and [2001:db8::dead]:8742 are refused 421",
+      gate({"Host": "[evil]:8742"}) == (None, (421, "bad_host")) and gate({"Host": "[2001:db8::dead]:8742"}) == (None, (421, "bad_host")))
+srv.OWNER["names"].add("[fd7a:115c:a1e0::1]")
+check("SEC-05: allowlisted bracketed IPv6 literal Host passes with port",
+      gate({"Host": "[fd7a:115c:a1e0::1]:8742"})[0] == "local")
+check("SEC-09: malformed Origin URL returns 403 without raising ValueError",
+      gate(dict(h, Origin="http://[bad"), True) == (None, (403, "origin")))
+_old_owner = srv.OWNER["login"]
+srv.OWNER["login"] = "tagged-devices"
+check("SEC-05: OWNER['login']=='tagged-devices' refuses Tailscale-User-Login: tagged-devices",
+      gate({"Host": "127.0.0.1", "Tailscale-User-Login": "tagged-devices"}) == (None, (403, "not_owner")))
+srv.OWNER["login"] = _old_owner
+
 print("OK" if ok else "FAILED"); sys.exit(0 if ok else 1)

@@ -63,8 +63,19 @@ real_profiles = srv.machine_profiles
 srv.machine_profiles = lambda: [{"label": "saved", "target": "saved"}, {"label": "other", "target": "bytarget"}]
 fake_ts(ts)
 names = [p["name"] for p in srv.tailnet_peers()]
-srv.subprocess.run = real_run; srv.machine_profiles = real_profiles
 check("only your own, online, Linux or macOS nodes that are not saved (by label or by target); never a shared-in node, a phone or this host", names == ["mac", "mine"])
+fake_ts({"Self": {"UserID": 1, "Tags": ["tag:server"]}, "Peer": {"k1": {"UserID": 1, "Online": True, "DNSName": "b.ts.net.", "OS": "linux", "TailscaleIPs": ["100.1.1.2"]}}})
+check("S2-11: tailnet_peers returns [] when Self is tagged", srv.tailnet_peers() == [])
+fake_ts({"Self": {"UserID": 1}, "Peer": None})
+check("S2-11: tailnet_peers handles Peer: null cleanly", srv.tailnet_peers() == [])
+fake_ts({"Self": {"UserID": 1}, "Peer": {
+    "tagged": {"UserID": 1, "Online": True, "Tags": ["tag:srv"], "DNSName": "t.ts.net.", "OS": "linux", "TailscaleIPs": ["100.1.1.2"]},
+    "shared": {"UserID": 1, "Online": True, "ShareeNode": True, "DNSName": "s.ts.net.", "OS": "linux", "TailscaleIPs": ["100.1.1.3"]},
+    "nodns": {"UserID": 1, "Online": True, "DNSName": "", "OS": "linux", "TailscaleIPs": ["100.1.1.4"]},
+    "ok": {"UserID": 1, "Online": True, "DNSName": "good.ts.net.", "OS": "linux", "TailscaleIPs": ["100.1.1.5"]},
+}})
+check("S2-11: tailnet_peers skips tagged, ShareeNode and empty DNSName peers", [p["name"] for p in srv.tailnet_peers()] == ["good"])
+srv.subprocess.run = real_run; srv.machine_profiles = real_profiles
 
 # ---- scan_tailnet: a background scan stays quiet, the Hosts tab's scan is always fresh
 peers_now = [{"name": n, "dns": n + ".ts.net", "os": "linux", "ip": "100.0.0.1", "target": n} for n in ("nohe", "locked", "newkey", "off", "good", "idle")]

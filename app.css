@@ -42,7 +42,7 @@ body{-webkit-user-select:none;user-select:none;
    pan-y leaves only vertical panning, which is all this app uses. (The old "manipulation" here allowed pinch.) */
 html,body,*{touch-action:pan-y}
 /* Every box that scrolls, scrolls vertically only. Setting overflow-y alone turns overflow-x into "auto". */
-.scroll,.tail,.golist,.devbox,.peek,.kv,.sheet,textarea{overflow-x:hidden}
+.scroll,.tail,.golist,.devbox,.peek,.kv,.sheet,.at-list,.dview,textarea{overflow-x:hidden}
 html,body{max-width:100%;overflow-x:hidden}
 button{font:inherit;color:inherit}
 /* WHY: classes below set display:flex, which silently beats the [hidden] attribute and leaves
@@ -177,13 +177,16 @@ button{font:inherit;color:inherit}
 .state.blocked{background:#3a2a05;color:var(--warn)} .state.working{background:#06303a;color:var(--accent)}
 .state.done{background:#12320a;color:var(--ok)}
 
-.navrow{flex:0 0 auto;display:flex;align-items:center;gap:4px;padding:2px 10px;background:var(--panel);
+.navrow{flex:0 0 auto;display:flex;align-items:center;gap:2px;padding:2px 4px;background:var(--panel);
   border-bottom:1px solid var(--line)}
-.navrow .grow{flex:1;text-align:right;padding-right:4px;font-size:14px}
+.navrow .grow{flex:1;text-align:right;padding-right:2px;font-size:12px}
 .nb{background:none;border:0;color:var(--accent);font-size:17px;width:44px;height:40px;border-radius:8px}
+.navrow .nb{width:32px;height:36px;font-size:15px;flex:0 0 auto}
+.navrow .nb.fs{width:30px;font-size:14px}
+.navrow .nb.chg{width:30px;line-height:36px;padding-top:1px}
 .nb:active,.nb.pressing{background:var(--card)}
 .nb:disabled{color:#2b3a4c}
-.pos{font-size:15px;font-weight:700;color:var(--txt);min-width:46px;text-align:center}
+.pos{font-size:13px;font-weight:700;color:var(--txt);min-width:28px;text-align:center}
 
 /* The tail wraps (pre-wrap) so prose is readable at phone width; lines of box-drawing are
    collapsed by app.js. It scrolls in place and the page around it stays still. */
@@ -231,8 +234,8 @@ button{font:inherit;color:inherit}
 .dock{flex:0 0 auto;background:var(--panel);border-top:1px solid var(--line);
   padding:6px 10px calc(6px + var(--bottom))}
 .drow{display:flex;gap:6px;margin-bottom:6px}
-.drow button{flex:1 1 0;min-width:0;min-height:44px;border-radius:10px;border:1px solid var(--line);
-  background:var(--card);color:var(--txt);font-weight:700;font-size:17px;white-space:nowrap}
+.drow button{flex:1 1 0;min-width:0;min-height:44px;padding:0 6px;border-radius:10px;border:1px solid var(--line);
+  background:var(--card);color:var(--txt);font-weight:700;font-size:17px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .drow button:active{background:#14202f}
 .drow.opts button{color:var(--accent)}
 .drow.opts button.cur{border-color:var(--accent)}
@@ -691,14 +694,15 @@ button{font:inherit;color:inherit}
 @media (prefers-reduced-motion:reduce){.rstat,.rstat b,.sc::after,.sc-v,.bd-ping,.subs.enter .sc,.subs.enter .bd-line,.subs.enter .bd-area,.subs.enter .sc-bar i,.subs.enter .sc-bar b{animation:none !important}}
 
 /* model and effort */
-.nb.mdl{width:auto;padding:0 9px;font:700 11px ui-monospace,Menlo,monospace;letter-spacing:.5px;color:var(--accent);white-space:nowrap}
+.nb.mdl{width:auto;padding:0 5px;font:700 10.5px ui-monospace,Menlo,monospace;letter-spacing:.2px;color:var(--accent);white-space:nowrap}
+.navrow .nb.mdl{width:auto;padding:0 5px;font-size:10.5px}
 .mdl-t{font:800 11px ui-monospace,Menlo,monospace;letter-spacing:2px;text-transform:uppercase;color:var(--dim);margin:12px 0 6px}
 .mdl-row{display:grid;gap:7px}
 .mdl-b{min-width:0;min-height:46px;padding:0 4px;background:var(--card);border:1px solid var(--line);color:var(--txt);font:700 13px ui-monospace,Menlo,monospace;
   clip-path:polygon(7px 0,100% 0,100% calc(100% - 7px),calc(100% - 7px) 100%,0 100%,0 7px)}
 .mdl-b.on{border-color:var(--accent);color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
 .mdl-b:active{background:#122033}
-#dtime{white-space:nowrap;overflow:hidden;text-overflow:clip;min-width:0;font-size:13px}
+#dtime{white-space:nowrap;overflow:hidden;text-overflow:clip;min-width:34px;font-size:12px}
 
 /* attach: several photos, each with its own comment */
 .at-list{flex:1 1 auto;min-height:86px;overflow-y:auto;display:flex;flex-direction:column;gap:8px;margin:8px 0}
@@ -752,12 +756,12 @@ button{font:inherit;color:inherit}
 .sc .bd-svg{overflow:visible}
 .sc-l.wrap{white-space:normal}
 
-/* Subs fits one screen: the advice line and four cards (Law 17) */
-.subs{gap:7px}
-.sg{padding:7px 12px 8px 13px}
+/* Subs fits one screen: the advice line, four cards and the tracking footer (Law 17) */
+.subs{gap:5px;padding:2px 2px 4px}
+.sg{padding:5px 11px 6px 12px}
 .sg-w{font-size:12px}
-.sc{padding:6px 11px 6px 12px}
-.sc .bd-svg{height:38px}
+.sc{padding:5px 10px 5px 11px}
+.sc .bd-svg{height:34px}
 .sc-m{margin-top:0}
 .sc-l{margin:1px 0 2px}
 .sc-r{margin-top:3px}
@@ -883,11 +887,12 @@ html[data-motion=off] *,html[data-motion=off] *::before,html[data-motion=off] *:
 .crow.com .ch{flex:0 0 auto;font:700 12px ui-monospace,Menlo,monospace;color:var(--accent)}
 .crow.com .cp{font:14px/1.35 -apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .crow.com.un{border-left:3px solid var(--warn)}
-.dview{flex:1 1 auto;min-height:120px;max-height:54vh;overflow:auto;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;background:#05080c;border:1px solid var(--line);border-radius:10px;padding:6px 0;
+.dview{flex:1 1 auto;min-height:120px;max-height:54vh;overflow-y:auto;overflow-x:hidden;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;background:#05080c;border:1px solid var(--line);border-radius:10px;padding:6px 0;
   font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace}
 .dl{padding:0 8px;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--txt)}
 .dl.add{background:rgba(124,255,0,.09);color:#c8ffa0} .dl.del{background:rgba(255,77,109,.10);color:#ffc2cd} .dl.hunk{color:var(--accent);margin-top:6px}
 .warnbox.risk{border-color:var(--hot);box-shadow:0 0 14px rgba(255,77,109,.28);font-weight:700}
 
-.trackfoot{margin-top:6px}.trackrow{display:flex;flex-wrap:wrap;gap:8px;margin:6px 0 2px}.trackrow .mini-btn.dim{opacity:.55}
+.trackfoot{margin-top:2px}.trackrow{display:flex;flex-wrap:wrap;gap:6px;margin:4px 0 0}.trackrow .mini-btn{min-height:32px;padding:0 10px;font-size:13.5px}.trackrow .mini-btn.dim{opacity:.55}
 .subs{width:100%;box-sizing:border-box}   /* margin:auto shrinks a flex child to its content: a wide line or a row of buttons pushed the page past the screen */
+@media (max-width:360px){.setseg{gap:4px}.setseg .mini-btn{font-size:12.5px;padding:0 2px}.drow button{font-size:15px}}

@@ -8,7 +8,7 @@
      3. No timer, retry or "auto" anything ever sends. A failed send is reported, never repeated.
      4. The private key never leaves the phone: it is generated non-extractable and only signs. */
 'use strict';
-const BUILD = 'v56';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
+const BUILD = 'v57';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
 
 // ---------------------------------------------------------------------------
 // 1. Service worker. Without this, a dead tailnet shows Safari's error page and
@@ -78,6 +78,7 @@ function applyMotion() { document.documentElement.dataset.motion = prefs.get('mo
 applyMotion();
 const clock = (sec) => new Date(sec * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 const keyOf = (a) => a.host + '|' + a.pane;
+const localHost = () => (S.q && S.q.host) || (S.hello && S.hello.name) || '';
 // What a session is CALLED everywhere: the name Fred gave its herdr workspace (the sidebar name, "Shepr"), or its
 // project directory when the workspace has no name. Never herdr's session title, which is a summary of the last
 // conversation and changes under you. Two sessions with one name on one host get their pane id added.
@@ -154,9 +155,9 @@ async function kv(mode, k, v) {
     const st = tx.objectStore('kv');
     const q = mode === 'get' ? st.get(k) : mode === 'set' ? st.put(v, k) : st.delete(k);
     // A write is only done when the transaction COMPLETES: a request can succeed and its transaction still abort.
-    tx.oncomplete = () => res(q.result);
-    tx.onerror = () => rej(tx.error || q.error);
-    tx.onabort = () => rej(tx.error || new Error('storage write was aborted'));
+    tx.oncomplete = () => { db.close(); res(q.result); };
+    tx.onerror = () => { db.close(); rej(tx.error || q.error); };
+    tx.onabort = () => { db.close(); rej(tx.error || new Error('storage write was aborted')); };
   });
 }
 const loadDevice = () => kv('get', 'device');
@@ -1135,7 +1136,7 @@ function catchUpCard() {
   // The three that matter most, then a count of the rest: the card is a glance, the sheet behind See it has all of it.
   let shown = 0, rest = 0;
   const chip = (num, one, many, tone) => { if (!num) return; if (shown >= 3) { rest += 1; return; } shown += 1; const x = el('span', 'cchip', num + ' ' + (num === 1 ? one : many)); x.style.setProperty('--tone', 'var(--' + tone + ')'); chips.append(x); };
-  chip(s.risk_danger, 'risky command', 'risky commands', 'hot'); chip(s.done, 'finished', 'finished', 'ok'); chip(s.blocked, 'new question', 'new questions', 'warn');
+  chip(s.risk_danger, 'risky command', 'risky commands', 'hot'); chip(Math.max(0, (s.risk || 0) - (s.risk_danger || 0)), 'flagged command', 'flagged commands', 'warn'); chip(s.done, 'finished', 'finished', 'ok'); chip(s.blocked, 'new question', 'new questions', 'warn');
   chip(s.answered, 'answered', 'answered', 'dim'); chip(s.quiet, 'went quiet', 'went quiet', 'warn'); chip(s.stopped, 'full stop', 'full stops', 'hot'); chip(s.host_down, 'host dropped', 'hosts dropped', 'hot');
   if (rest) { const x = el('span', 'cchip', '+' + rest + ' more'); x.style.setProperty('--tone', 'var(--dim)'); chips.append(x); }
   t.append(chips);
@@ -1152,13 +1153,19 @@ function afterQueue() {   // once per good queue read: start the away check on t
 document.addEventListener('visibilitychange', () => { if (!document.hidden && S.lookStarted) checkAway(); else if (document.hidden) noteLook(); });
 
 // ---- who is burning it: each session's share of this host's token use, by Claude Code's own counts (the Subs tab)
-const BURN = { data: null, at: 0, busy: false, span: ['1h', '5h', '24h'].indexOf(store.get('shepr.burnspan', '5h')) >= 0 ? store.get('shepr.burnspan', '5h') : '5h', err: '' };
+const BURN = { data: null, at: 0, busy: false, seq: 0, span: ['1h', '5h', '24h'].indexOf(store.get('shepr.burnspan', '5h')) >= 0 ? store.get('shepr.burnspan', '5h') : '5h', err: '' };
 const SPAN_WORDS = { '1h': 'the last hour', '5h': 'the last 5 hours', '24h': 'the last 24 hours' };
 function fetchBurn(force) {
-  if (BURN.busy || !S.dev || (!force && Date.now() - BURN.at < 30000)) return;
+  if (!S.dev || (!force && (BURN.busy || Date.now() - BURN.at < 30000))) return;
+  const seq = ++BURN.seq;
   BURN.busy = true;
-  api('api/burn?span=' + BURN.span).then((d) => { BURN.data = d; BURN.err = ''; }).catch((e) => { BURN.err = e.status === 404 ? 'old' : (e.message || 'failed'); })
-    .finally(() => { BURN.busy = false; BURN.at = Date.now(); paintBurn(); if (BURN.data && BURN.data.available && !BURN.data.ready) setTimeout(() => fetchBurn(true), 2500); });
+  api('api/burn?span=' + BURN.span).then((d) => { if (seq !== BURN.seq) return; BURN.data = d; BURN.err = ''; })
+    .catch((e) => { if (seq !== BURN.seq) return; BURN.err = e.status === 404 ? 'old' : (e.message || 'failed'); })
+    .finally(() => {
+      if (seq !== BURN.seq) return;
+      BURN.busy = false; BURN.at = Date.now(); paintBurn();
+      if (BURN.data && BURN.data.available && !BURN.data.ready && $('burncard')) setTimeout(() => { if ($('burncard')) fetchBurn(true); }, 2500);
+    });
 }
 function burnSpark(series) {
   const NS = 'http://www.w3.org/2000/svg', svg = document.createElementNS(NS, 'svg'), W = 260, H = 26, n = series.length, bw = W / n;
@@ -1275,10 +1282,10 @@ function openChanges() {
 const pushOK = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
 const keyBytes = (b64) => { const s = atob(b64.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - b64.length % 4) % 4)); return Uint8Array.from(s, (c) => c.charCodeAt(0)); };
 function loadPush() {
-  if (S.pushLoading) return Promise.resolve();
-  S.pushLoading = true;
-  return api('api/push/config').then((c) => { S.push = c; if (S.tab === 'settings') paintMain(); }).catch(() => { /* the banner says what is wrong */ })
-    .finally(() => { S.pushLoading = false; });
+  if (S.pushLoading) return S.pushLoading;
+  S.pushLoading = api('api/push/config').then((c) => { S.push = c; if (S.tab === 'settings') paintMain(); }).catch(() => { /* the banner says what is wrong */ })
+    .finally(() => { S.pushLoading = null; });
+  return S.pushLoading;
 }
 async function pushOn() {
   try {
@@ -1588,15 +1595,18 @@ function forgetThisPhone() {
 // ---------------------------------------------------------------------------
 // 9. Sheet (one at a time): confirm / peek / go to
 // ---------------------------------------------------------------------------
-let sheetTimer = null;
-function openSheet(node) {
+let sheetTimer = null, sheetOnClose = null;
+function openSheet(node, onClose) {
+  sheetOnClose = onClose || null;
   const sh = $('sheet');
   sh.textContent = ''; sh.append(node);
   $('shade').hidden = false; sh.hidden = false; S.sheetOpen = true;
 }
 function closeSheet() {
   clearTimeout(sheetTimer);
+  const cb = sheetOnClose; sheetOnClose = null;
   $('shade').hidden = true; $('sheet').hidden = true; $('sheet').textContent = ''; S.sheetOpen = false;
+  if (cb) cb();
 }
 $('shade').addEventListener('click', closeSheet);
 
@@ -1683,15 +1693,16 @@ function newProjectForm(box, focusIt) {
   const mk = (ph, max) => { const i = el('input', 'search'); i.type = 'text'; i.placeholder = ph; i.maxLength = max; i.autocomplete = 'off'; i.autocapitalize = 'off'; i.spellcheck = false; return i; };
   const name = mk('shows on the herdr title bar', 60), dir = mk('folder-name', 80), first = mk('optional: what should Claude start on?', 500);
   name.id = 'np-name'; dir.id = 'np-dir'; first.id = 'np-msg';
-  const hostsOk = ((S.q && S.q.hosts) || []).filter((h) => h.status === 'ok');
+  const hostsOk = ((S.q && S.q.hosts) || []).filter((h) => h.status === 'ok' && h.kind !== 'tmux');
   let sel = null;
   if (hostsOk.length > 1) {
     sel = el('select', 'search'); sel.id = 'np-host';
-    hostsOk.forEach((h) => { const o = el('option', null, h.id); o.value = h.id; if (S.hello && h.id === S.hello.name) o.selected = true; sel.append(o); });
+    const lh = localHost();
+    hostsOk.forEach((h) => { const o = el('option', null, h.id); o.value = h.id; if (lh && h.id === lh) o.selected = true; sel.append(o); });
   }
   const where = el('div', 'dim'); where.style.cssText = 'font-size:14.5px;margin:2px 2px 10px;overflow-wrap:anywhere';
   let touched = false;
-  const go = btn('Review', 'go', () => prepare({ kind: 'new_project', host: sel ? sel.value : (S.hello && S.hello.name) || (hostsOk[0] && hostsOk[0].id), name: name.value.trim(), dir: dir.value.trim(), message: first.value.trim() || undefined }));
+  const go = btn('Review', 'go', () => prepare({ kind: 'new_project', host: sel ? sel.value : localHost() || (hostsOk[0] && hostsOk[0].id), name: name.value.trim(), dir: dir.value.trim(), message: first.value.trim() || undefined }));
   const upd = () => {
     where.textContent = dir.value ? '~/Projects/' + dir.value : '';
     go.disabled = !(name.value.trim() && DIR_OK.test(dir.value.trim()) && !dir.value.trim().endsWith('.'));
@@ -1710,7 +1721,7 @@ function newProjectForm(box, focusIt) {
 // ---- Existing folder: a folder you already have, opened as a herdr project. The host lists the folders in ~/Projects that herdr has no
 // terminal in (newest conversation first); you pick Claude, Codex or Antigravity, resume or fresh, and see the exact command. Nothing is created.
 function existingFolderPicker(box) {
-  const local = () => (S.hello && S.hello.name) || '';
+  const local = localHost;
   let mode = store.get('shepr.openmode', 'continue') === 'fresh' ? 'fresh' : 'continue';
   const seg = el('div', 'seg');
   const bR = btn('Resume last', 'mini-btn', () => setMode('continue')), bN = btn('Fresh session', 'mini-btn', () => setMode('fresh'));
@@ -1780,7 +1791,7 @@ function openAsleep() {
   box.append(row);
   let all = [];
   const multiHost = () => new Set(all.map((i) => i.host)).size > 1;
-  const local = () => (S.hello && S.hello.name);
+  const local = localHost;
   const setMode = (m) => { mode = m; store.set('shepr.wakemode', m); draw(); };
   const draw = () => {
     bR.classList.toggle('on', mode === 'continue'); bN.classList.toggle('on', mode === 'fresh');
@@ -1917,24 +1928,27 @@ function commit(plan, goBtn) {
 function prepare(body) {
   if (body.kind === 'text') S.lastText = body.text;
   const isHost = HOST_KINDS.indexOf(body.kind) >= 0 || body.kind === 'wake' || body.kind === 'start' || body.kind === 'new_project' || body.kind === 'open_folder';
-  if (!isHost && !S.cur) return;
-  const b = isHost ? body : Object.assign({ host: S.cur.host, pane: S.cur.pane }, body);
+  if (!isHost && !(body.host && body.pane) && !S.cur) return;
+  const b = isHost ? body : Object.assign(S.cur ? { host: S.cur.host, pane: S.cur.pane } : {}, body);
+  const target = isHost ? null : { host: b.host, pane: b.pane };
   post('api/send/prepare', b).then((p) => { p.kind = p.kind || body.kind; showPlan(p); })
     .catch((e) => {
       // Words a numbered question would read as keystrokes can never be typed into it. Do not just refuse: keep them, and offer the way forward.
-      if (body.kind === 'text' && !body.skip && SKIPPABLE.indexOf(e.code) >= 0) { openSkipSheet(body.text); return; }
+      if (body.kind === 'text' && !body.skip && SKIPPABLE.indexOf(e.code) >= 0) {
+        if (!target || (S.cur && S.cur.host === target.host && S.cur.pane === target.pane)) { openSkipSheet(body.text, target); return; }
+      }
       notify(e.message, true);
     });
 }
 const SKIPPABLE = ['menu_text', 'blocked_text'];
-function openSkipSheet(text) {
+function openSkipSheet(text, target) {
   const box = el('div', 'skipsheet'), mid = el('div', 'skipmid');   // the words scroll on a short screen; the buttons stay on screen
   mid.append(el('h3', null, 'A question is waiting'),
              el('div', 'sub', 'Your words cannot be typed into it: a numbered question reads typed characters as keystrokes. Your message stays in the box either way.'));
   const quote = el('div', 'skipmsg selectable'); quote.textContent = text;   // your own words, as text
   mid.append(quote, el('div', 'sub', 'Or skip the question. Shepr presses Esc, which closes the whole question without answering anything. If it is one of several questions in a form, every answer you already gave to it is thrown away. Then it sends your message as a normal prompt. You review it first.'));
   const row = el('div', 'btns');
-  row.append(btn('Answer it first', '', closeSheet), btn('Skip and send\u2026', 'go appr', () => { closeSheet(); prepare({ kind: 'text', text, skip: true }); }));
+  row.append(btn('Answer it first', '', closeSheet), btn('Skip and send\u2026', 'go appr', () => { closeSheet(); prepare(Object.assign({ kind: 'text', text, skip: true }, target || {})); }));
   box.append(mid, row);
   openSheet(box);
 }
@@ -1967,13 +1981,15 @@ function openDetail(host, pane, ctx) {
   $('tail').textContent = 'reading…'; S.tailAt = 0; S.stick = true; paintTailAge();
   $('toast').hidden = true;
   const g = $('gtoast'); if (g) g.hidden = true;   // a toast left over from the list must not cover this session's buttons
-  S.slashOpen = false; $('msg').value = drafts.get(k); autosize(); paintStage(); paintDetailChrome();
+  S.slashOpen = false; $('msg').value = drafts.get(k); autosize(); paintStage(); paintDock(); paintDetailChrome();
   loadCmds(host);
+  tailSeq += 1; tailBusy = false; tailWanted = false;
   loadTail(true);
 }
 
 function closeDetail() {
   if (S.cur) drafts.put(S.cur.host + '|' + S.cur.pane, $('msg').value);
+  tailSeq += 1; tailBusy = false; tailWanted = false;
   $('detail').hidden = true; S.cur = null;
   try { history.replaceState(null, '', location.pathname + location.search); } catch (e) { /* ignore */ }
   fetchQueue(true);
@@ -1991,8 +2007,8 @@ function currentModel() {
     const all = (re) => { let m, last = null; const g = new RegExp(re.source, 'gi'); while ((m = g.exec(t))) last = m; return last; };
     return all(/\b(Fable|Opus|Sonnet|Haiku)\b[^\n·]{0,8}·\s*(low|medium|high|xhigh|max)\b/) || all(/\b(Fable|Opus|Sonnet|Haiku)\b [\d.]+ with (low|medium|high|xhigh|max) effort/);
   };
-  // The status line is in the live text at the bottom. Only when it is not there is the whole scroll (megabytes, in a long session) searched.
-  const live = $('live'), m = (live && find(live.textContent || '')) || find($('tail').textContent || '');
+  // Raw tail text first (statusZone splits status fields into chips without the middle dot), then the DOM as fallback.
+  const live = $('live'), m = find(S.tailText || '') || (live && find(live.textContent || '')) || find($('tail').textContent || '');
   return m ? { model: m[1].toLowerCase(), effort: m[2].toLowerCase() } : null;
 }
 function paintChangesBtn(a) {
@@ -2218,7 +2234,7 @@ function renderTail(text) {
 function sessionMissing(e) {
   return e && (e.code === 'agent_not_found' || e.code === 'pane_not_found');
 }
-let tailBusy = false;
+let tailBusy = false, tailSeq = 0, tailWanted = false;
 // How old what you are reading is: "live" while the refresh is keeping up, amber once it has stopped (a stale screen must not look current).
 function paintTailAge() {
   const n = $('dtime'); if (!n || !S.cur) return;
@@ -2229,12 +2245,13 @@ function paintTailAge() {
 }
 setInterval(() => { if (S.cur && !document.hidden) paintTailAge(); }, 1000);
 function loadTail(force) {
-  if (!S.cur || tailBusy) return;
-  const at = S.cur;
+  if (!S.cur) return;
+  if (tailBusy) { if (force) tailWanted = true; return; }
+  const at = S.cur, seq = ++tailSeq;
   tailBusy = true;
   api('api/pane?host=' + encodeURIComponent(at.host) + '&pane=' + encodeURIComponent(at.pane) + '&lines=40')
     .then((r) => {
-      if (!S.cur || S.cur.host !== at.host || S.cur.pane !== at.pane) return;
+      if (seq !== tailSeq || !S.cur || S.cur.host !== at.host || S.cur.pane !== at.pane) return;
       S.agent = r.agent; S.menu = r.menu; S.queued = !!r.queued;
       const changed = r.text !== S.tailText;
       if (changed || force) {
@@ -2248,13 +2265,17 @@ function loadTail(force) {
       paintDock(); paintDetailChrome();
     })
     .catch((e) => {
-      if (S.cur && S.cur.pane === at.pane && S.cur.host === at.host) {
+      if (seq === tailSeq && S.cur && S.cur.pane === at.pane && S.cur.host === at.host) {
         if (sessionMissing(e)) { closeDetail(); notify('That session is gone.', false); return; }
         $('tail').textContent = e.code === 'bad_host' ? 'That host is not reachable.' : 'Could not read this session: ' + e.message;
         S.agent = null; paintDock();
       }
     })
-    .finally(() => { tailBusy = false; });
+    .finally(() => {
+      if (seq !== tailSeq) return;
+      tailBusy = false;
+      if (tailWanted && S.cur) { tailWanted = false; loadTail(true); }
+    });
 }
 // (an open session's refresh is started together with the queue's: startPolls, at the end of the file)
 
@@ -2397,10 +2418,11 @@ function paintDock() {
   const st = S.agent ? S.agent.status : null;
   const opt = $('optrow'), key = $('keyrow');
   opt.textContent = ''; key.textContent = '';
-  const ro = !!(S.agent && S.agent.readonly);   // a tmux pane: Shepr shows its text and sends nothing, so nothing that sends is drawn
+  const curRow = S.cur ? byKey(S.cur.host + '|' + S.cur.pane) : null;
+  const ro = !!((S.agent && S.agent.readonly) || (curRow && curRow.readonly));   // a tmux pane: Shepr shows its text and sends nothing, so nothing that sends is drawn
   $('compose').hidden = ro;
   const m = S.menu;
-  opt.hidden = !(st === 'blocked' && m && m.options.length);
+  opt.hidden = ro || !(st === 'blocked' && m && m.options.length);
   if (!opt.hidden) {
     if (m.multi) paintMulti(opt, m);
     else m.options.forEach((o) => {
@@ -2418,7 +2440,7 @@ function paintDock() {
   }
   // A message waiting behind running work: Claude Code's own "ctrl+enter to send now", as a button (the hint line itself is hidden).
   const q = $('qrow'); q.textContent = '';
-  q.hidden = !(S.queued && S.agent && S.agent.agent === 'claude' && S.q && S.q.writes);
+  q.hidden = ro || !(S.queued && S.agent && S.agent.agent === 'claude' && S.q && S.q.writes);
   if (!q.hidden) q.append(el('span', 'qtxt', 'A message is queued behind the current work.'), btn('Send now', 'qgo', () => prepare({ kind: 'sendnow' })));
   // Short on purpose: the box is narrow now (the / button), and a placeholder that wraps makes the box grow.
   const ph = st === 'blocked' ? (m && m.options.length ? (m.options.some((o) => o.free) ? 'Your own answer (goes in the \u270e row)' : (m.form ? 'Tap an option. Words here cancel the form' : 'Tap an option, or write to skip it')) : 'Answer, sent with \u23ce')
@@ -2482,7 +2504,7 @@ async function prepareUpload(file) {
     const bmp = await createImageBitmap(file);   // Safari decodes HEIC here, so a camera photo becomes an ordinary JPEG
     const scale = Math.min(1, 2000 / Math.max(bmp.width, bmp.height));
     const c = document.createElement('canvas'); c.width = Math.max(1, Math.round(bmp.width * scale)); c.height = Math.max(1, Math.round(bmp.height * scale));
-    c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+    try { c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height); } finally { if (bmp.close) bmp.close(); }
     const blob = await new Promise((res) => c.toBlob(res, 'image/jpeg', 0.85));
     return { bytes: new Uint8Array(await blob.arrayBuffer()), ext: 'jpg' };
   }
@@ -2492,7 +2514,7 @@ async function prepareUpload(file) {
 // reaches the agent until you press Send and confirm. Claude Code turns a path on its own line into an image and keeps the
 // lines after it, so each photo's comment stays next to it (checked on Claude Code 2.1.293).
 const ATT_MAX = 10;
-const ATT = { items: [], to: null, busy: false, urls: [] };
+const ATT = { items: [], to: null, busy: false, urls: [], gen: 0 };
 $('filepick').multiple = true;
 // A tap on the camera button opens the picker. Touching and holding it (a little under half a second) opens "Paste a photo", for a picture
 // you copied (in Photos, a screenshot, an image in Safari). An iPhone does not always offer Paste in a plain text box when only a picture
@@ -2560,7 +2582,7 @@ async function pasteFromClipboard() {
 }
 // A thumbnail holds the whole photo in memory until its object URL is revoked, so every way the photos go (cancelled, replaced,
 // attached) revokes them; a few cancelled camera photos would otherwise stay in memory until the page reloads.
-function attDrop() { ATT.items = []; ATT.urls.forEach((u) => { try { URL.revokeObjectURL(u); } catch (e) { /* ignore */ } }); ATT.urls = []; }
+function attDrop() { ATT.gen += 1; ATT.busy = false; ATT.items = []; ATT.urls.forEach((u) => { try { URL.revokeObjectURL(u); } catch (e) { /* ignore */ } }); ATT.urls = []; const b = $('attachbtn'); if (b) b.classList.remove('on'); }
 function attName(f) { return (f.name || 'photo').replace(/^image\./, 'photo.'); }
 function attThumb(it) {
   const box = el('span', 'at-th');
@@ -2589,28 +2611,38 @@ function openAttachSheet() {
   const more = btn('+ Add more', 'at-more', () => { ATT.add = true; $('filepick').click(); }); more.disabled = ATT.busy || n >= ATT_MAX;
   const status = el('div', 'at-status'); status.id = 'at-status';
   const go = btn(n === 1 ? 'Attach' : 'Attach ' + n, 'go', async () => { await attachAll(go, status); }); go.id = 'at-go'; go.disabled = ATT.busy;
-  const row = el('div', 'btns'); row.append(btn('Cancel', '', () => { attDrop(); closeSheet(); }), go);
+  const row = el('div', 'btns'); row.append(btn('Cancel', '', closeSheet), go);
   box.append(list, more, status, row);
-  openSheet(box);
+  openSheet(box, attDrop);
   grows.forEach((t) => fitBox(t, cap)); setTimeout(() => grows.forEach((t) => fitBox(t, cap)), 90);   // once it is on screen to measure, and again after it has slid up
 }
 // Shrink and upload each file in turn, then write the paths and comments into that session's message box.
 async function attachAll(go, status) {
   if (ATT.busy || !ATT.items.length || !ATT.to) return;
-  const to = ATT.to; ATT.busy = true; go.disabled = true; $('attachbtn').classList.add('on');
+  const to = ATT.to, gen = ATT.gen, batch = ATT.items.slice();
+  const lockUI = (on) => {
+    go.disabled = on;
+    const sh = $('sheet');
+    if (sh) sh.querySelectorAll('.at-x,.at-more').forEach((b) => { b.disabled = on || (b.classList.contains('at-more') && ATT.items.length >= ATT_MAX); });
+  };
+  ATT.busy = true; lockUI(true); $('attachbtn').classList.add('on');
   try {
-    for (let i = 0; i < ATT.items.length; i++) {
-      const it = ATT.items[i]; if (it.path) continue;
-      status.textContent = 'Uploading ' + (i + 1) + ' of ' + ATT.items.length + '…';
+    for (let i = 0; i < batch.length; i++) {
+      if (gen !== ATT.gen) return;
+      const it = batch[i]; if (it.path) continue;
+      status.textContent = 'Uploading ' + (i + 1) + ' of ' + batch.length + '…';
       const { bytes, ext } = await prepareUpload(it.file);
+      if (gen !== ATT.gen) return;
       if (bytes.length > 8 * 1024 * 1024) throw new Error(attName(it.file) + ' is over 8 MB even after shrinking it.');
       const r = await api('api/upload?host=' + encodeURIComponent(to.host) + '&ext=' + encodeURIComponent(ext),
         { method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-Shepr': '1' }, body: bytes });
+      if (gen !== ATT.gen) return;
       it.path = r.path;
     }
-    const many = ATT.items.length > 1, lines = [];
-    ATT.items.forEach((it, i) => { lines.push(it.path); const c = it.comment.replace(/\s+/g, ' ').trim(); if (c) lines.push((many ? 'Photo ' + (i + 1) + ': ' : '') + c); });
-    const block = lines.join('\n'), key = to.host + '|' + to.pane, count = ATT.items.length;
+    if (gen !== ATT.gen) return;
+    const many = batch.length > 1, lines = [];
+    batch.forEach((it, i) => { lines.push(it.path); const c = it.comment.replace(/\s+/g, ' ').trim(); if (c) lines.push((many ? 'Photo ' + (i + 1) + ': ' : '') + c); });
+    const block = lines.join('\n'), key = to.host + '|' + to.pane, count = batch.length;
     if (S.cur && S.cur.host === to.host && S.cur.pane === to.pane) {
       const m = $('msg'); m.value = (m.value.trim() ? m.value.replace(/\s*$/, '\n') : '') + block + '\n'; autosize(); drafts.put(key, m.value);
       notify('Attached ' + count + (count === 1 ? ' file' : ' files') + '. Add a note if you like, then Send.', false);
@@ -2618,10 +2650,9 @@ async function attachAll(go, status) {
       const d = drafts.get(key); drafts.put(key, (d.trim() ? d.replace(/\s*$/, '\n') : '') + block + '\n');
       notify('Attached ' + count + ' to the message waiting in ' + to.pane + '.', false);
     }
-    attDrop();
-    closeSheet();
-  } catch (e) { status.textContent = e.message; status.classList.add('err'); go.disabled = false; notify(e.message, true); }
-  finally { ATT.busy = false; $('attachbtn').classList.remove('on'); }
+    closeSheet();   // triggers attDrop via sheetOnClose
+  } catch (e) { if (gen === ATT.gen) { status.textContent = e.message; status.classList.add('err'); lockUI(false); notify(e.message, true); } }
+  finally { if (gen === ATT.gen) { ATT.busy = false; $('attachbtn').classList.remove('on'); } }
 }
 
 function stageKey(k) {
@@ -2754,7 +2785,7 @@ $('msg').addEventListener('input', () => { paintSlash(); if (S.cur && /^\//.test
 // ---- toasts: inside the session view, or floating above the tab bar elsewhere
 let toastT = null;
 function notify(msg, isErr, action, sticky) {
-  const inDetail = !$('detail').hidden;
+  const inDetail = !$('detail').hidden && !S.sheetOpen;
   let t = inDetail ? $('toast') : $('gtoast');
   if (!t) { t = el('div', 'toast gtoast'); t.id = 'gtoast'; $('app').append(t); }
   t.textContent = ''; t.className = 'toast' + (inDetail ? '' : ' gtoast') + (isErr ? ' err' : ''); t.hidden = false;
@@ -2772,7 +2803,7 @@ function notify(msg, isErr, action, sticky) {
 // ---------------------------------------------------------------------------
 // 11. Pairing: scan the QR the host shows, or type the code
 // ---------------------------------------------------------------------------
-const pairState = { stream: null, raf: 0, scanning: false };
+const pairState = { stream: null, raf: 0, scanning: false, gen: 0 };
 function pairErr(msg) { const e = $('perr'); e.hidden = !msg; e.textContent = msg || ''; }
 function defaultName() {
   const ua = navigator.userAgent || '';
@@ -2821,30 +2852,39 @@ function parsePair(t) {
 function loadScript(src) {
   return new Promise((res, rej) => {
     if (window.jsQR) return res();
-    const s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = () => rej(new Error('scanner failed to load'));
+    const s = document.createElement('script'); s.src = src;
+    s.onload = () => (window.jsQR ? res() : rej(new Error('scanner failed to load')));
+    s.onerror = () => rej(new Error('scanner failed to load'));
     document.head.append(s);
   });
 }
 
 async function startScanner() {
+  const gen = ++pairState.gen;
   pairErr(null);
   $('pbtns').hidden = true; $('pscanner').hidden = false; $('pscanner').classList.remove('hit');
   $('pscanmsg').textContent = 'Starting the camera…';
+  let stream;
   try {
-    pairState.stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } }, audio: false });
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } }, audio: false });
   } catch (e) {
+    if (gen !== pairState.gen) return;
     stopScanner();
     pairErr('The camera is not available (' + (e.name || 'error') + '). Allow it in Settings, or type the code.');
     showForm('');
     return;
   }
+  if (gen !== pairState.gen) { stream.getTracks().forEach((t) => t.stop()); return; }
+  pairState.stream = stream;
   const v = $('pvideo');
-  v.srcObject = pairState.stream;
+  v.srcObject = stream;
   try { await v.play(); } catch (e) { /* autoplay quirks: the stream still decodes */ }
+  if (gen !== pairState.gen) { stopScanner(); return; }
   const det = 'BarcodeDetector' in window ? new BarcodeDetector({ formats: ['qr_code'] }) : null;
   if (!det) {
-    try { await loadScript('vendor/jsQR.js'); } catch (e) { stopScanner(); pairErr(e.message); showForm(''); return; }
+    try { await loadScript('vendor/jsQR.js'); } catch (e) { if (gen !== pairState.gen) return; stopScanner(); pairErr(e.message); showForm(''); return; }
   }
+  if (gen !== pairState.gen) { stopScanner(); return; }
   $('pscanmsg').textContent = 'Point at the QR on your host';
   const cv = document.createElement('canvas'), cx = cv.getContext('2d', { willReadFrequently: true });
   pairState.scanning = true;
@@ -2874,7 +2914,7 @@ async function startScanner() {
   tick();
 }
 function stopScanner() {
-  pairState.scanning = false; clearTimeout(pairState.raf);
+  pairState.gen += 1; pairState.scanning = false; clearTimeout(pairState.raf);
   if (pairState.stream) { pairState.stream.getTracks().forEach((t) => t.stop()); pairState.stream = null; }
   $('pvideo').srcObject = null; $('pscanner').hidden = true;
 }
@@ -2955,7 +2995,8 @@ async function boot() {
   buildTabs();
   try { await syncClock(); } catch (e) { setOnline(false); }
   try { S.dev = await loadDevice(); } catch (e) { S.dev = null; }
-  const hash = decodeURIComponent(location.hash.slice(1));
+  let hash = '';
+  try { hash = decodeURIComponent(location.hash.slice(1)); } catch (e) { hash = ''; }
   const pm = /^shepr-pair=([A-Za-z0-9-]+)$/.exec(hash);
   if (pm) {
     try { history.replaceState(null, '', location.pathname + location.search); } catch (e) { /* ignore */ }

@@ -104,7 +104,7 @@ for ev in ("start", "update", "end"):
     b = json.loads(live.build_payload(ev, st0, KEY, NOW, "gus"))["aps"]
     exp = {"timestamp": NOW, "event": ev}
     good = b["timestamp"] == NOW and b["event"] == ev and live.open_status(b["content-state"]["sealed"], KEY) == st0
-    if ev == "start": good = good and b["attributes-type"] == "ShepActivityAttributes" and b["attributes"] == {"host": "gus"} and "alert" in b and b["stale-date"] == NOW + live.STALE_S
+    if ev == "start": good = good and b["attributes-type"] == "ShepActivityAttributes" and b["attributes"] == {"host": "shepr"} and "gus" not in json.dumps(b) and "alert" in b and b["stale-date"] == NOW + live.STALE_S
     if ev == "update": good = good and "alert" not in b and b["stale-date"] == NOW + live.STALE_S
     if ev == "end": good = good and b["dismissal-date"] == NOW and "stale-date" not in b
     check(f"payload ({ev}) has the keys Apple documents", good)
@@ -197,7 +197,7 @@ T[0] += 20
 check("with nobody blocked, nothing starts (and the host learns the blocked count)", [x for x in L.process(dict(st3, b=0)) if x["device"] == D2] == [])
 T[0] += 20; L.process(dict(st3, b=1)); rq = [x for x in take() if x["path"].endswith(TOKS)]
 aps = json.loads(rq[0]["body"])["aps"] if rq else {}
-check("a session becoming blocked starts a card with the push-to-start token", len(rq) == 1 and aps.get("event") == "start" and aps.get("attributes-type") == "ShepActivityAttributes" and aps.get("attributes") == {"host": "gus"} and "alert" in aps and rq[0]["h"]["apns-priority"] == "10")
+check("a session becoming blocked starts a card with the push-to-start token", len(rq) == 1 and aps.get("event") == "start" and aps.get("attributes-type") == "ShepActivityAttributes" and aps.get("attributes") == {"host": "shepr"} and "gus" not in rq[0]["body"] and "alert" in aps and rq[0]["h"]["apns-priority"] == "10")
 T[0] += 20; L.process(dict(st3, b=2))
 check("a second one right after does not start another", [x for x in take() if x["path"].endswith(TOKS)] == [])
 # rollover before Apple's 8 hour limit
@@ -215,6 +215,32 @@ out = L.test(D1); rq = take()
 check("test sends a plain card to a phone's running cards", len(out) == 1 and out[0]["code"] == 200 and live.open_status(json.loads(rq[0]["body"])["aps"]["content-state"]["sealed"], KEY)["x"].startswith("Test from the host"))
 check("unregister with no id ends all of a phone's cards and stops auto-start", L.unregister(D1)["activities"] == 0 and L._load()[D1]["auto"] is False)
 check("test refuses when no key is set up", raises(lambda: live.Live(tempfile.mkdtemp(), srv.ecdsa_sign, "gus").test(), live.LiveError))
+
+# v57 regressions: unregister race keeps auto=True when newer card exists; rollover end=500/410 does not fire start; bad key length does not starve; curl 000 keeps stderr; forget("") wipes nothing
+L2 = live.Live(tempfile.mkdtemp(), srv.ecdsa_sign, "gus", apns_url=URL, clock=lambda: T[0], log=lambda m: None)
+L2.setup(P8, "ABCDE12345", "TEAM123456", "com.example.shepr")
+L2.register(D1, {"kind": "start", "token": TOKS, "env": "sandbox", "key": K1B})
+L2.register(D1, {"kind": "update", "token": TOK1, "id": ACT1, "env": "sandbox", "key": K1B})
+L2.register(D1, {"kind": "update", "token": TOK2, "id": ACT2, "env": "sandbox", "key": K1B})
+L2.unregister(D1, ACT1)
+check("unregister race: ending old card A1 while newer A2 is active keeps auto=True", L2._load()[D1]["auto"] is True and list(L2._load()[D1]["acts"]) == [ACT2])
+L2.unregister(D1, "99999999-GONE")
+check("unregister race: late unregister of already-gone card keeps auto=True", L2._load()[D1]["auto"] is True)
+T[0] += live.ROLL_S + 1; take(); ANSWERS.append((500, '{"reason":"InternalServerError"}'))
+res500 = L2.process(dict(st3, b=1)); rq500 = take()
+check("rollover end=500: does not send start when end failed", [x["event"] for x in res500] == ["end"] and len(rq500) == 1)
+T[0] += 31; ANSWERS.append((410, '{"reason":"Unregistered"}'))
+res410 = L2.process(dict(st3, b=1)); rq410 = take()
+check("rollover end=410: does not resurrect dismissed card and sets auto=False", [x["event"] for x in res410] == ["end"] and len(rq410) == 1 and L2._load()[D1]["auto"] is False)
+L2._mutate(lambda ds: ds.__setitem__("badkey11", {"key": base64.b64encode(b"short").decode(), "acts": {ACT1: {"token": TOK1, "env": "sandbox", "at": int(T[0]), "sent": 0, "sig": None, "b": 0}}}))
+L2.register(D2, {"kind": "update", "token": TOK2, "id": ACT2, "env": "sandbox", "key": K1B})
+take(); T[0] += 20; res_bk = L2.process(dict(st3, b=2))
+check("corrupt key length in live.json is skipped without crashing or starving other devices", any(x["device"] == D2 and x["code"] == 200 for x in res_bk))
+check("forget('') refuses empty prefix and wipes nothing", L2.forget("") == [] and D2 in L2._load())
+L_dead = live.Live(tempfile.mkdtemp(), srv.ecdsa_sign, "gus", apns_url="http://127.0.0.1:1", clock=lambda: T[0], log=lambda m: None)
+L_dead.setup(P8, "ABCDE12345", "TEAM123456", "com.example.shepr")
+code0, reason0, _ = L_dead._http("sandbox", TOK1, L_dead._headers(10, T[0]), "{}")
+check("curl transport error (000) preserves stderr diagnostic instead of None", code0 == 0 and bool(reason0))
 
 # ---- the HTTP routes, on the real handler with a real signed client
 httpd = srv.CappedServer(("127.0.0.1", 0), functools.partial(srv.Handler, directory=srv.HERE))

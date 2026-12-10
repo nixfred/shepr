@@ -1,6 +1,58 @@
 Shepr change log. Newest first.
 Every outside contribution is listed with the contributor's GitHub profile and, when one could be verified, their X profile.
 
+2026-12-10  server+app+plugin+ios  v57: 5-agent top-to-bottom bug hunt, security hardening, send-safety & Law 17 fixes
+  Checked GitHub and Forgejo for open PRs/issues (none open), then ran a full codebase audit across 5 specialized domains
+      (backend security & HTTP/tailnet, agent state machine & confirm-first safety, watch/usage/live, web PWA/SW/CSS, QML bar plugin & iOS Swift).
+  Confirm-first & agent safety (server.py):
+    - Tightened folder-trust auto-yes (`trust_menu_in`): strictly requires 2 options (1 folder-trust + 1 `No, exit`), rejects permission/hook/command
+      markers in the dialog head or footer, rejects `always allow`/`don't ask again`/`persist`/`chat about`, and matches trust wording only inside
+      the dialog block above option 1. `auto_trust` now locks the pane, updates `LAST_SENT`, and invalidates pending plans on that pane.
+    - Hardened `same_dialog` / `_menu_fp`: hashes the normalized dialog body above option 1 alongside options and cursor so a swapped Bash/Hook
+      command reusing the same `1. Yes / 2. No` options and `state_change_seq` is refused (`moved_on`) across `choose`, `keys`, and `multi`.
+    - Fixed `_parse_numbered_menu` so wrapped description lines saying `Submit` or `Next` cannot inject an action row or shift option indices.
+    - Fixed `multi` when the cursor starts on `Type something` with `text=None` (steps off the typing row before toggling digits).
+    - Fixed `dialog_risk` to evaluate multi-line dialog blocks via `watch.risk_scan` (catching SQL heredocs and wrapped `curl | sh` while preserving
+      pipe characters in `_dialog_body_lines`).
+    - Hardened `plan_new_project` (rejects `\r` and leading `-` in first message), `plan_wake` (rejects control chars/`\r`, enforces `need_write_host`
+      against tmux hosts, wraps `commit_wake` target check+send with `pane_lock`), and `plan_open_folder` / `agy_launcher` (symlink path resolution).
+    - Fixed `history_page` (`HIST_LINE < HIST_SCAN` + guaranteed backward progress across oversized lines), `tmux` fleet/asleep/working exclusions,
+      and `changes_view` / `changes_diff` (streamed byte-capped `_git`, disabled repo `filter.*.(clean|smudge|process)` execution, unborn-HEAD diff
+      against `GIT_EMPTY_TREE`, brace rename numstat expansion).
+  Backend security & HTTP/tailnet (server.py):
+    - Duplicate-header inspection (`_hdr_all`) closes empty-first header bypasses on `Transfer-Encoding`, `X-Forwarded-*`, `Origin`, `Tailscale-Funnel-Request`,
+      and `Tailscale-User-Login`; strict bracketed IPv6 `Host` parsing; `owner_login()` check prevents `tagged-devices` spoof; malformed URLs/Origins
+      return clean 400/403 responses instead of tracebacks.
+    - Atomic `devices()` snapshot reload (no `RuntimeError` or partial view), atomic `do_pair()` rate-limit + save-before-consume ordering, `READONLY`
+      enforcement on `/api/upload` and `save_upload`, `0600` mode on `sends.jsonl`, `prune_uploads(keep=path)` nanosecond ordering so fast multi-uploads
+      never evict the file just saved, `cli_pair` pre-validation and early `SIGTERM`/`SIGINT` cleanup, `cli_tmux` 16-host cap, `tmux_ctl_dir` `lstat` check,
+      `tailnet_peers` filtering of tagged/ShareeNode/null/empty peers, `push_endpoint_ok` scheme/port validation, atomic `dispatch_push` rate-limit reservation,
+      stamp-tracked `push.json` locking, `commit_host` revoke also calling `LIVE.forget`, and `_service_runs` systemd prefix stripping.
+  Watch, Usage & Live (watch.py, usage.py, live.py):
+    - Fixed quadratic ReDoS across `RISK` regexes, expanded `redact()` (API keys, `PGPASSWORD`, AWS keys), hardened `rm`/quote/escape/heredoc/flag parsing,
+      safe `_first_ts`, and `_prune` eviction of aged-out files.
+    - Fixed `usage.py` `month_ms` infinite loop on zero/out-of-range timestamps, restart+429 sample retention, minute-boundary gift dedup tolerance,
+      Kimi-only meter dedup (preserving Claude `Fable Weekly`), locked atomic `set_tracked` with `.tmp` cleanup, and `seven_day_oauth_apps` `None` guard.
+    - Fixed `live.py` `unregister(aid)` auto-flag preservation, rollover `end`-before-`start` ordering, HTTP `000` curl error handling, strict 32-byte key
+      validation in AEAD sealing, and opaque `"shepr"` attributes (no plaintext hostname through APNs).
+  Web PWA, Service Worker & CSS (app.js, sw.js, app.css):
+    - Bumped `BUILD = 'v57'` and `VERSION = 'shepr-v57'`.
+    - Fixed Subs tab 27 px Law 17 overflow at 390x844 (`{"scrolls":false,"over":0,"side":false,"clipped":0}`), `.navrow` `#dtime` visibility alongside model
+      chip + changes button, multi-select button ellipsis, 320 px Settings tab bar fit, and horizontal overflow locks on `.at-list`/`.dview`.
+    - Fixed session-switch `loadTail` race (`tailSeq` + `paintDock()` + read-only tmux dock guard on error), Attach cancel/remove/ObjectURL cleanup and
+      `ImageBitmap.close()`, `sw.js` normalized `/api/queue` cache key + non-navigate offline asset error handling + IndexedDB `db.close()`, `localHost()`
+      fallback when `S.hello` is null, `currentModel()` reading raw `S.tailText`, `notify()` showing `#gtoast` above open sheets, `openSkipSheet` target
+      binding, malformed hash `decodeURIComponent` guard, tmux exclusion in New project host picker, `fetchBurn` span superseding, `loadPush` in-flight
+      Promise reuse, QR scanner `getUserMedia` cancellation track cleanup, and `catchUpCard` note-level risk chip.
+  QML bar plugin & iOS Swift (Service.qml, BarWidget.qml, ShepPanel.qml, ios/):
+    - QML: parses `tailscale`, `unit_error`, `front`, `boot_unsafe`; clears `running` on non-zero `statusProc` exit; surfaces `problemText` in plain text;
+      ignores empty stdout on failed `pairProc` and preserves multi-line stderr; serializes `startPairing`/`endPairing` against running `cancelCode`.
+    - iOS Swift: starts `bootBackground()` in `ShepLiveApp.init()` for headless push-to-start launches; wires `watchActivities()` and `startLoop()` before
+      `refresh()`; guards replaced activities against unregister race; adds `LiveStatus.sameContent(as:)` + 45 min push stale window; cleans seal key and
+      watcher tasks on `unpair()` and registers existing `pushToStartToken`; scans all activities in `syncActivityState()`.
+  Tests: added regression coverage across 16 Python test suites, new `tests/fixes_v57_ui.mjs`, `ios/Tests/ShepLiveKitTests/LiveStatusTests.swift`,
+      and updated `tests/ui.mjs` to be host-agnostic and match v54/v55/v56/v57 UI.
+
 2026-11-29  docs+herdr  v56 follow-up: herdr and Shepr disagreed about an agy waiting on a prompt (herdr done/idle, Shepr blocked)
   Fred: the herdr panel for a larry session and the iPhone app did not say the same thing. Cause: herdr's agy rule (manifest 2026.10.05.1) reads only the
       bottom 2 lines for the permission dialog's key hint, and an agy with a 5-line statusLine puts the hint 6th from the bottom, so herdr
