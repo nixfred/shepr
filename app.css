@@ -898,16 +898,17 @@ html[data-motion=off] *,html[data-motion=off] *::before,html[data-motion=off] *:
 @media (max-width:360px){.setseg{gap:4px}.setseg .mini-btn{font-size:12.5px;padding:0 2px}.drow button{font-size:15px}}
 
 /* ---- Talk section (opt-in car screen companion): strict Law 17 zero-scroll portrait layout (top 2/3 text box, bottom 1/3 giant SEND) ---- */
-.scroll.talkpage{display:flex;flex-direction:column;overflow:hidden;gap:10px;padding:10px 14px 12px;background-image:none}
-.talkhead{flex:0 0 auto;display:flex;align-items:center;justify-content:space-between;gap:6px;min-height:36px}
-.talkhead .tstat{flex:1 1 auto;min-width:0;font:700 13px ui-monospace,Menlo,monospace;color:var(--dim);letter-spacing:.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+body.on-talk .bar{touch-action:none}
+.scroll.talkpage{display:flex;flex-direction:column;overflow:hidden;gap:10px;padding:10px 14px 12px;background-image:none;touch-action:none}
+.talkhead{flex:0 0 auto;display:flex;align-items:center;justify-content:space-between;gap:6px;min-height:44px;touch-action:none;transition:transform .18s ease-out}
+.talkhead .tstat{flex:1 1 auto;min-width:0;font:700 13.5px ui-monospace,Menlo,monospace;color:var(--dim);letter-spacing:.4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:center}
 .talkhead .tstat.on{color:var(--ok)}
-.talkhead .mini-btn{flex:0 0 auto;min-height:34px;padding:0 10px;font-size:13px}
-.talkhead .tstep{min-width:34px;padding:0 8px;font:900 18px/1 -apple-system,BlinkMacSystemFont,Helvetica,Arial,sans-serif;color:var(--accent);border-color:#26455a}
+.talkhead .mini-btn{flex:0 0 auto;min-height:38px;padding:0 11px;font-size:13px;touch-action:none}
+.talkhead .tstep{min-width:44px;min-height:40px;padding:0 10px;font:900 22px/1 -apple-system,BlinkMacSystemFont,Helvetica,Arial,sans-serif;color:var(--accent);border-color:#26455a}
 .talksend.sw-l{animation:tswipel .2s ease-out}
 .talksend.sw-r{animation:tswiper .2s ease-out}
-@keyframes tswipel{0%{transform:translateX(14px);opacity:.75}100%{transform:translateX(0);opacity:1}}
-@keyframes tswiper{0%{transform:translateX(-14px);opacity:.75}100%{transform:translateX(0);opacity:1}}
+@keyframes tswipel{0%{transform:translateX(18px);opacity:.72}100%{transform:translateX(0);opacity:1}}
+@keyframes tswiper{0%{transform:translateX(-18px);opacity:.72}100%{transform:translateX(0);opacity:1}}
 .talkpair{flex:0 0 auto;display:flex;align-items:center;gap:6px}
 .talkpair[hidden]{display:none}
 .carcodein{flex:1 1 auto;min-width:0;height:36px;padding:0 10px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--warn);
@@ -917,20 +918,27 @@ html[data-motion=off] *,html[data-motion=off] *::before,html[data-motion=off] *:
 .talkpair .mini-btn{flex:0 0 auto;min-height:36px;padding:0 12px;font-size:13.5px}
 .carscan-v{width:100%;max-height:42vh;border-radius:12px;background:#000;object-fit:cover;margin:8px 0}
 .talkbox{flex:2 1 0;min-height:0;width:100%;resize:none;padding:16px;border-radius:16px;border:1.5px solid var(--line);background:var(--card);color:#ffffff;
-  font:26px/1.35 -apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;overflow-y:auto;overflow-x:hidden}
+  font:26px/1.35 -apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;overflow-y:auto;overflow-x:hidden;touch-action:pan-y}
 .talkbox:focus{outline:none;border-color:var(--accent)}
 .talkbox::placeholder{color:#53667a}
 .talksend{flex:1 1 0;min-height:0;width:100%;border-radius:18px;border:2px solid var(--accent);background:var(--accent);color:#04141a;
   font:900 24px/1.15 -apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;padding:12px 16px;
-  display:flex;align-items:center;justify-content:center;text-align:center;overflow-wrap:anywhere;transition:background .15s,border-color .15s,color .15s}
+  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;text-align:center;overflow-wrap:anywhere;
+  touch-action:none;transition:background .15s,border-color .15s,color .15s,transform .18s ease-out}
+.talksend .tsend-main{display:block;max-width:100%;overflow-wrap:anywhere}
+.talksend .tsend-hint{display:block;font:700 12px/1 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.7px;text-transform:uppercase;opacity:.62}
 .talksend:active:not(:disabled){filter:brightness(1.12);transform:scale(.99)}
 .talksend:disabled{background:#18212e;border-color:#263447;color:#6e8094}
 .talksend.ok{background:var(--ok);border-color:var(--ok);color:#051404}
+.talk-dragging{transition:none !important}
+.talksend.drag-next{box-shadow:-10px 0 22px rgba(0,240,255,.35);border-color:#ffffff}
+.talksend.drag-prev{box-shadow:10px 0 22px rgba(0,240,255,.35);border-color:#ffffff}
 /* AUQ popup pad inside Talk when active car pane is blocked / asking a question (Law 17 zero scroll) */
 .scroll.talkpage.auq-on .talkbox{flex:1 1 70px;font-size:20px;padding:10px 14px}
 .scroll.talkpage.auq-on .talksend{flex:0 0 54px;font-size:18px;border-radius:14px}
+.scroll.talkpage.auq-on .talksend .tsend-hint{display:none}
 .talkauq{flex:0 0 auto;display:flex;flex-direction:column;gap:8px;padding:10px;border-radius:16px;
-  background:#141219;border:1.5px solid var(--warn);box-shadow:0 0 18px rgba(255,176,0,.22)}
+  background:#141219;border:1.5px solid var(--warn);box-shadow:0 0 18px rgba(255,176,0,.22);touch-action:none}
 .talkauq[hidden]{display:none}
 .auq-h{font:800 12px/1.25 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.7px;text-transform:uppercase;
   color:var(--warn);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}

@@ -4204,6 +4204,7 @@ def car_status_view():
             "project": d.get("active_project"),
             "status": status,
             "host": host,
+            "count": d.get("panes_count"),
             "needs_input": needs_input,
             "multi": bool(ask.get("multi")),
             "question": (str(ask["q"])[:140] if ask.get("q") else None),
@@ -4211,7 +4212,7 @@ def car_status_view():
     except HerdrError:
         return {"enabled": True, "relay_connected": False, "active": False, "car_online": False,
                 "expires": None, "pane": None, "label": None, "project": None, "status": None, "host": LOCAL,
-                "needs_input": False, "multi": False, "question": None}
+                "count": None, "needs_input": False, "multi": False, "question": None}
 
 
 def car_challenge_view(cid):
@@ -4265,7 +4266,9 @@ def car_select(direction=None, pane=None):
     else:
         raise HerdrError("bad_request", "pass dir (1 or -1) or pane")
     _car_call("POST", "/select", payload, timeout=4.0)
-    return car_status_view()
+    res = car_status_view()
+    print(f"shepr: car_select {payload} -> {(res or {}).get('pane')} ({(res or {}).get('label')})", file=sys.stderr, flush=True)
+    return res
 
 
 def save_upload(raw, ext, device):

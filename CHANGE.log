@@ -1,6 +1,14 @@
 Shepr change log. Newest first.
 Every outside contribution is listed with the contributor's GitHub profile and, when one could be verified, their X profile.
 
+2026-12-11  server+app  v63: iOS-proof Talk project swipe with live finger drag & click suppression
+  - Rebuilt Talk swipe gesture in `app.js` + `app.css` for iOS 18 Safari/PWA: attaches across `#app` (header, Talk bar, `<textarea>`, AUQ pad,
+    and giant `SEND` button), uses `touch-action: none` on Talk chrome/buttons + non-passive `touchmove` `preventDefault()` once horizontal
+    intent locks (8px) so iOS never hijacks `<textarea>` swipes or cancels edge swipes, suppresses post-swipe `click` on buttons, prevents
+    accidental keyboard pop on unfocused textarea swipes, slides the header + SEND button live with your finger, and queues rapid multi-swipes.
+  - Added monotonic `carGen` guard so background 2s `pollCarStatus()` / `fetchQueue()` polls never revert a freshly swiped project back.
+  - Added `count` to `car_status_view()` and stderr logging on `car_select()`.
+
 2026-12-11  server+app  v62: One main pane per Herdr workspace in Shepr Queue & Radar
   - Added `select_main_agents()` in `server.py` so multi-tab Herdr workspaces (e.g. a project with 2-3 open sub-tabs) collapse to one clean
     main entry per workspace in Shepr Queue, Radar, and counts, matching the Herdr sidebar and car viewer 1-for-1.

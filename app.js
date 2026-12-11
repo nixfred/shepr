@@ -8,7 +8,7 @@
      3. No timer, retry or "auto" anything ever sends. A failed send is reported, never repeated.
      4. The private key never leaves the phone: it is generated non-extractable and only signs. */
 'use strict';
-const BUILD = 'v62';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
+const BUILD = 'v63';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
 
 // ---------------------------------------------------------------------------
 // 1. Service worker. Without this, a dead tailnet shows Safari's error page and
@@ -331,7 +331,7 @@ function gesture(node, h) {
 // open); otherwise offer it. Never reload under someone's thumb.
 function appIsStale(serverBuild) {
   if (!serverBuild || serverBuild === BUILD) return;
-  const busy = ($('msg') && $('msg').value.trim()) || S.sheetOpen || S.keybuf.length || !$('pair').hidden;
+  const busy = ($('msg') && $('msg').value.trim()) || ($('talkbox') && $('talkbox').value.trim()) || S.sheetOpen || S.keybuf.length || !$('pair').hidden;
   // One automatic reload per advertised build. If the page still comes back old (a cached shell, a half-finished
   // deploy), asking again would loop forever, so the second time it is the Update button.
   let tried = null;
@@ -344,13 +344,17 @@ function appIsStale(serverBuild) {
 }
 // One read at a time. A fresh read asked for while one is in flight (Send, pull to refresh) is not dropped: the read in flight
 // may have left before the change it needs to show, so it runs again once that one is back.
-let fetching = null, fetchAgain = false;
+let fetching = null, fetchAgain = false, carGen = 0;
 function fetchQueue(fresh) {
   if (!S.dev) return Promise.resolve();
   if (fetching) { if (fresh) fetchAgain = true; return fetching; }
   $('mini').classList.add('busy');
+  const qGen = carGen;
   fetching = api('api/queue' + (fresh ? '?fresh=1' : '')).then((q) => {
-    S.q = q; setOnline(!q.cached); safeRender(); if (!q.cached) { appIsStale(q.build); updateBadge(); if (!S.ledgerAt || Date.now() - S.ledgerAt > 60000) loadLedger(); loadActivity(false); afterQueue(); }
+    const newerCar = (qGen !== carGen || S.talkStepBusy) && S.q && S.q.car ? S.q.car : null;
+    S.q = q;
+    if (newerCar && S.q) S.q.car = newerCar;
+    setOnline(!q.cached); safeRender(); if (!q.cached) { appIsStale(q.build); updateBadge(); if (!S.ledgerAt || Date.now() - S.ledgerAt > 60000) loadLedger(); loadActivity(false); afterQueue(); }
     // The app files can be newer than the server process behind them (files are served live, the server only changes when
     // it restarts). New buttons then fail in confusing ways, so say it plainly once.
     if (!q.cached && q.server_build && q.build && q.server_build !== q.build && !S.skewShown) {
@@ -616,6 +620,7 @@ function noDataNode() {
 }
 function paintMain() {
   const m = $('main');
+  document.body.classList.toggle('on-talk', S.tab === 'talk');
   if (S.tab === 'talk' && $('talkbox')) {
     m.classList.remove('radarpage', 'setpage');
     m.classList.add('talkpage');
@@ -3042,7 +3047,8 @@ function updateTalkChrome() {
   if (main && S.tab === 'talk') main.classList.toggle('auq-on', auqOn);
   if (st) {
     if (car && car.active) {
-      st.textContent = (car.label || car.pane || 'Car') + (auqOn ? ' \u00b7 QUESTION' : '') + (car.car_online === false ? ' (reconnecting)' : '');
+      const cnt = (car.count && car.count > 1) ? (' (' + car.count + ')') : '';
+      st.textContent = (car.label || car.pane || 'Car') + (auqOn ? ' \u00b7 QUESTION' : cnt) + (car.car_online === false ? ' (reconnecting)' : '');
       st.classList.add('on');
     } else if (car && !car.relay_connected) {
       st.textContent = 'Car bridge offline';
@@ -3052,8 +3058,8 @@ function updateTalkChrome() {
       st.classList.remove('on');
     }
   }
-  if (prevBtn) { prevBtn.hidden = !(car && car.active); prevBtn.disabled = !!S.talkStepBusy; }
-  if (nextBtn) { nextBtn.hidden = !(car && car.active); nextBtn.disabled = !!S.talkStepBusy; }
+  if (prevBtn) { prevBtn.hidden = !(car && car.active); prevBtn.disabled = false; }
+  if (nextBtn) { nextBtn.hidden = !(car && car.active); nextBtn.disabled = false; }
   if (endBtn) endBtn.hidden = !(car && car.active);
   if (pairBar) pairBar.hidden = !!(car && car.active) || !(car && car.relay_connected);
   if (auq) {
@@ -3064,18 +3070,24 @@ function updateTalkChrome() {
   if (sendBtn) {
     const flashing = S.talkFlash && Date.now() < S.talkFlashUntil;
     sendBtn.classList.toggle('ok', !!flashing);
+    const setSendLabel = (mainText, hintText) => {
+      sendBtn.textContent = '';
+      sendBtn.append(el('span', 'tsend-main', mainText));
+      if (hintText) sendBtn.append(el('span', 'tsend-hint', hintText));
+    };
     if (flashing) {
       sendBtn.disabled = false;
-      sendBtn.textContent = S.talkFlash;
+      setSendLabel(S.talkFlash, '');
     } else if (car && car.active && car.pane) {
       sendBtn.disabled = !!S.talkSending;
-      sendBtn.textContent = S.talkSending ? 'Sending\u2026' : ('SEND \u2192 ' + (car.label || car.pane));
+      setSendLabel(S.talkSending ? 'Sending\u2026' : ('SEND \u2192 ' + (car.label || car.pane)),
+                   S.talkSending ? '' : '\u2039 swipe to switch project \u203a');
     } else if (car && car.active) {
       sendBtn.disabled = true;
-      sendBtn.textContent = 'No active pane';
+      setSendLabel('No active pane', '');
     } else {
       sendBtn.disabled = true;
-      sendBtn.textContent = 'No car screen';
+      setSendLabel('No car screen', '');
     }
   }
 }
@@ -3193,50 +3205,192 @@ function paintTalk(m) {
   m.append(head, pairBar, box, auq, sendBtn);
   updateTalkChrome();
 }
+let talkStepQueue = [];
+let talkSwipeSuppressClickUntil = 0;
 async function stepCarPane(dir) {
   const car = S.q && S.q.car;
-  if (!car || !car.active || S.talkStepBusy) return;
+  if (!car || !car.active) return;
+  const step = dir > 0 ? 1 : -1;
+  if (S.talkStepBusy) {
+    if (talkStepQueue.length < 5) talkStepQueue.push(step);
+    return;
+  }
   S.talkStepBusy = true;
-  updateTalkChrome();
+  carGen += 1;
   try {
-    const next = await post('api/car/select', { dir: dir > 0 ? 1 : -1 });
-    if (S.q && next) S.q.car = next;
-    S.talkFlash = ''; S.talkFlashUntil = 0;
-    updateTalkChrome();
-    const b = $('talksend');
-    if (b) {
-      const cls = dir > 0 ? 'sw-l' : 'sw-r';
-      b.classList.remove('sw-l', 'sw-r'); void b.offsetWidth; b.classList.add(cls);
-      setTimeout(() => b.classList.remove(cls), 240);
+    let cur = step;
+    while (cur !== 0) {
+      carGen += 1;
+      const next = await post('api/car/select', { dir: cur });
+      if (S.q && next) S.q.car = next;
+      S.talkFlash = ''; S.talkFlashUntil = 0;
+      updateTalkChrome();
+      const b = $('talksend');
+      if (b) {
+        const cls = cur > 0 ? 'sw-l' : 'sw-r';
+        b.classList.remove('sw-l', 'sw-r'); void b.offsetWidth; b.classList.add(cls);
+        setTimeout(() => b.classList.remove(cls), 240);
+      }
+      cur = talkStepQueue.length ? talkStepQueue.shift() : 0;
     }
   } catch (e) {
+    talkStepQueue = [];
     notify(e.message, true);
   } finally {
     S.talkStepBusy = false;
     updateTalkChrome();
   }
 }
-// Horizontal swipe anywhere on Talk switches to the next (swipe left) or previous (swipe right) project on both phone and car
+// Horizontal swipe anywhere on Talk (header, text box, AUQ pad, or giant SEND button) switches projects on both phone and car.
+// Uses non-passive touchmove + preventDefault() once horizontal intent locks so iOS Safari/PWA never cancels the gesture on
+// <textarea>, never triggers edge-back, never pops the keyboard on swipe, and never fires an accidental click on SEND.
 (function bindTalkSwipe() {
-  const m = $('main');
-  let sx = 0, sy = 0, st = 0, active = false;
-  m.addEventListener('touchstart', (e) => {
-    if (S.tab !== 'talk' || S.sheetOpen || S.cur || !e.touches || e.touches.length !== 1) { active = false; return; }
+  const app = $('app');
+  const COMMIT_DX = 36;
+  const FLICK_DX = 24;
+  const FLICK_MS = 240;
+  let mode = 'idle'; // 'idle' | 'pending' | 'swipe' | 'scroll'
+  let src = '';      // 'touch' | 'pointer'
+  let pid = null;
+  let sx = 0, sy = 0, lastX = 0, lastY = 0, st = 0;
+  let onBox = false, boxWasFocused = false;
+  let lastTouchAt = 0;
+
+  const canSwipe = (target) => {
+    if (S.tab !== 'talk' || S.sheetOpen || S.cur || !$('pair').hidden) return false;
     const car = S.q && S.q.car;
-    if (!car || !car.active) { active = false; return; }
-    sx = e.touches[0].clientX; sy = e.touches[0].clientY; st = Date.now(); active = true;
-  }, { passive: true });
-  m.addEventListener('touchend', (e) => {
-    if (!active) return;
-    active = false;
-    const t = e.changedTouches && e.changedTouches[0];
-    if (!t || Date.now() - st > 750) return;
-    const dx = t.clientX - sx, dy = t.clientY - sy;
-    if (Math.abs(dx) >= 54 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+    if (!car || !car.active) return false;
+    if (target && target.closest && target.closest('.tabs, #talkpair, #carcodein')) return false;
+    return true;
+  };
+
+  const applyDragVisual = (dx) => {
+    const head = $('talkhead'), send = $('talksend');
+    const tx = Math.max(-84, Math.min(84, dx * 0.55));
+    [head, send].forEach((node) => {
+      if (!node) return;
+      node.classList.add('talk-dragging');
+      node.style.transform = 'translateX(' + tx.toFixed(1) + 'px)';
+    });
+    if (send) {
+      send.classList.toggle('drag-next', dx <= -COMMIT_DX);
+      send.classList.toggle('drag-prev', dx >= COMMIT_DX);
+    }
+  };
+
+  const clearDragVisual = () => {
+    const head = $('talkhead'), send = $('talksend');
+    [head, send].forEach((node) => {
+      if (!node) return;
+      node.classList.remove('talk-dragging', 'drag-next', 'drag-prev');
+      node.style.transform = '';
+    });
+  };
+
+  const begin = (kind, x, y, target, pointerId) => {
+    if (!canSwipe(target)) { mode = 'idle'; return; }
+    src = kind; pid = pointerId;
+    sx = lastX = x; sy = lastY = y; st = Date.now();
+    onBox = !!(target && target.closest && target.closest('#talkbox'));
+    boxWasFocused = onBox && document.activeElement === $('talkbox');
+    mode = 'pending';
+  };
+
+  const move = (kind, x, y, e) => {
+    if (src !== kind || mode === 'idle' || mode === 'scroll') return;
+    lastX = x; lastY = y;
+    const dx = lastX - sx, dy = lastY - sy;
+    const adx = Math.abs(dx), ady = Math.abs(dy);
+    if (mode === 'pending') {
+      if (onBox) {
+        const tb = $('talkbox');
+        if (tb && tb.selectionStart !== tb.selectionEnd) { mode = 'scroll'; return; }
+      }
+      if (adx < 8 && ady < 8) return;
+      if (adx > ady * 1.05) {
+        mode = 'swipe';
+      } else if (onBox && ady > adx * 1.35) {
+        mode = 'scroll';
+        return;
+      } else {
+        return;
+      }
+    }
+    if (mode === 'swipe') {
+      if (e && e.cancelable) e.preventDefault();
+      applyDragVisual(dx);
+    }
+  };
+
+  const finish = (kind, cancelled) => {
+    if (src !== kind || mode === 'idle') return;
+    const wasSwipe = mode === 'swipe';
+    const dx = lastX - sx, dy = lastY - sy;
+    const adx = Math.abs(dx), ady = Math.abs(dy);
+    const dt = Date.now() - st;
+    const wasBox = onBox, wasFocused = boxWasFocused;
+    mode = 'idle'; src = ''; pid = null;
+    clearDragVisual();
+    if (!wasSwipe) return;
+    talkSwipeSuppressClickUntil = Date.now() + 450;
+    if (wasBox && !wasFocused) {
+      const tb = $('talkbox');
+      if (tb && document.activeElement === tb) tb.blur();
+    }
+    const okDist = adx >= COMMIT_DX || (!cancelled && adx >= FLICK_DX && dt <= FLICK_MS);
+    if (okDist && adx > ady * 1.05 && dt <= 1400) {
       stepCarPane(dx < 0 ? 1 : -1);
     }
+  };
+
+  // Capture-phase click suppressor so a swipe across SEND, End car, AUQ keys, or ‹/› never also fires click.
+  app.addEventListener('click', (e) => {
+    if (Date.now() < talkSwipeSuppressClickUntil) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, true);
+
+  // Touch path (primary on iPhone Safari + Standalone PWA)
+  app.addEventListener('touchstart', (e) => {
+    lastTouchAt = Date.now();
+    if (!e.touches || e.touches.length !== 1) { mode = 'idle'; clearDragVisual(); return; }
+    begin('touch', e.touches[0].clientX, e.touches[0].clientY, e.target, null);
   }, { passive: true });
-  m.addEventListener('touchcancel', () => { active = false; }, { passive: true });
+  app.addEventListener('touchmove', (e) => {
+    if (src !== 'touch' || !e.touches || e.touches.length !== 1) return;
+    move('touch', e.touches[0].clientX, e.touches[0].clientY, e);
+  }, { passive: false });
+  app.addEventListener('touchend', (e) => {
+    lastTouchAt = Date.now();
+    if (src === 'touch' && e.changedTouches && e.changedTouches[0]) {
+      lastX = e.changedTouches[0].clientX;
+      lastY = e.changedTouches[0].clientY;
+    }
+    finish('touch', false);
+  }, { passive: true });
+  app.addEventListener('touchcancel', () => {
+    finish('touch', true);
+  }, { passive: true });
+
+  // Non-touch pointer fallback (desktop browsers / trackpad / automated verification)
+  app.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'touch' || !e.isPrimary || e.button !== 0 || Date.now() - lastTouchAt < 600) return;
+    begin('pointer', e.clientX, e.clientY, e.target, e.pointerId);
+  });
+  app.addEventListener('pointermove', (e) => {
+    if (src !== 'pointer' || e.pointerId !== pid) return;
+    move('pointer', e.clientX, e.clientY, e);
+  });
+  app.addEventListener('pointerup', (e) => {
+    if (src !== 'pointer' || e.pointerId !== pid) return;
+    lastX = e.clientX; lastY = e.clientY;
+    finish('pointer', false);
+  });
+  app.addEventListener('pointercancel', (e) => {
+    if (src !== 'pointer' || e.pointerId !== pid) return;
+    finish('pointer', true);
+  });
 })();
 async function sendTalkKey(key, btnEl) {
   const car = S.q && S.q.car;
@@ -3327,9 +3481,11 @@ function endCarSession() {
 }
 let carPolling = false;
 function pollCarStatus() {
-  if (carPolling || !S.dev || !S.q || !S.q.car || !S.q.car.enabled) return;
+  if (carPolling || S.talkStepBusy || !S.dev || !S.q || !S.q.car || !S.q.car.enabled) return;
   carPolling = true;
+  const g = carGen;
   api('api/car/status').then((c) => {
+    if (g !== carGen || S.talkStepBusy) return;
     if (S.q && c) { S.q.car = c; updateTalkChrome(); }
   }).catch(() => {}).finally(() => { carPolling = false; });
 }

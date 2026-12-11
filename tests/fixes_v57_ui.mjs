@@ -304,6 +304,129 @@ try {
   });
   check('WEB-14: Settings tab bar fits 320px width with zero horizontal overflow', !setFit.overflow && !setFit.pageOverflow);
 
+  // ---- v63 Talk swipe: real iPhone touch swipes across textarea, SEND button, header, touchcancel, rapid queue, & pollCarStatus race
+  await page.setViewportSize({ width: 390, height: 844 });
+  const panes = [
+    { pane: 'w1:p1', label: 'Shepr', project: 'shepr' },
+    { pane: 'w2:p1', label: 'Alpha', project: 'alpha' },
+    { pane: 'w3:p1', label: 'Beta', project: 'beta' },
+    { pane: 'w4:p1', label: 'Gamma', project: 'gamma' },
+  ];
+  let carIdx = 0;
+  let selectDelayMs = 0;
+  let sendPrepareCount = 0;
+  const selectDirs = [];
+  const makeCar = (idx) => ({
+    enabled: true, relay_connected: true, active: true, car_online: true, expires: Date.now() + 3600000,
+    pane: panes[idx].pane, label: panes[idx].label, project: panes[idx].project, status: 'idle',
+    host: 'hub', count: panes.length, needs_input: false, multi: false, question: null,
+  });
+  await page.route('**/api/car/select', async (route) => {
+    const body = JSON.parse(route.request().postData() || '{}');
+    selectDirs.push(body.dir);
+    if (selectDelayMs) await new Promise((r) => setTimeout(r, selectDelayMs));
+    carIdx = (carIdx + (body.dir === -1 ? -1 : 1) + panes.length) % panes.length;
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(makeCar(carIdx)) });
+  });
+  let statusDelayMs = 0;
+  await page.route('**/api/car/status', async (route) => {
+    const snap = makeCar(carIdx);
+    if (statusDelayMs) await new Promise((r) => setTimeout(r, statusDelayMs));
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(snap) });
+  });
+  await page.route('**/api/send/prepare', async (route) => {
+    sendPrepareCount += 1;
+    return route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: 'unexpected_send', message: 'should not send on swipe' }) });
+  });
+
+  await page.evaluate((initialCar) => {
+    window.shepr.S.q.car = initialCar;
+    window.shepr.switchTab('talk');
+  }, makeCar(0));
+  await page.waitForSelector('#talkbox');
+  await page.waitForSelector('#talksend');
+
+  const dispatchTouchSwipe = async (selector, dx, dy = 4, opts = {}) => {
+    return page.evaluate(({ selector, dx, dy, cancel, withClick }) => {
+      const target = document.querySelector(selector);
+      const rect = target.getBoundingClientRect();
+      const x0 = rect.left + rect.width * 0.5;
+      const y0 = rect.top + rect.height * 0.5;
+      const mkTouch = (x, y) => new Touch({ identifier: 1, target, clientX: x, clientY: y, pageX: x, pageY: y, screenX: x, screenY: y });
+      const fire = (type, x, y, cancelable = true) => {
+        const t = mkTouch(x, y);
+        const ev = new TouchEvent(type, {
+          bubbles: true, cancelable,
+          touches: (type === 'touchend' || type === 'touchcancel') ? [] : [t],
+          targetTouches: (type === 'touchend' || type === 'touchcancel') ? [] : [t],
+          changedTouches: [t],
+        });
+        target.dispatchEvent(ev);
+        return ev.defaultPrevented;
+      };
+      fire('touchstart', x0, y0, false);
+      let prevented = false;
+      const steps = 6;
+      for (let i = 1; i <= steps; i++) {
+        if (fire('touchmove', x0 + (dx * i) / steps, y0 + (dy * i) / steps, true)) prevented = true;
+      }
+      fire(cancel ? 'touchcancel' : 'touchend', x0 + dx, y0 + dy, false);
+      if (withClick) target.click();
+      return { prevented, activeId: document.activeElement && document.activeElement.id };
+    }, { selector, dx, dy, cancel: !!opts.cancel, withClick: !!opts.withClick });
+  };
+
+  // 1. Swipe left across <textarea id="talkbox"> -> advances Shepr -> Alpha, prevents default, does not focus textarea
+  const rBox = await dispatchTouchSwipe('#talkbox', -110, 6);
+  await page.waitForFunction(() => (document.querySelector('#talksend')?.textContent || '').includes('Alpha'), null, { timeout: 5000 });
+  check('TALK-SWIPE-01: touch swipe left on #talkbox switches to Alpha with preventDefault and no keyboard focus',
+        rBox.prevented && rBox.activeId !== 'talkbox' && carIdx === 1);
+
+  // 2. Swipe right across <button id="talksend"> with drafted text + synthetic trailing click -> steps back to Shepr, ZERO send
+  await page.evaluate(() => { window.shepr.S.talkDraft = 'draft msg'; document.getElementById('talkbox').value = 'draft msg'; });
+  const rSend = await dispatchTouchSwipe('#talksend', 110, 5, { withClick: true });
+  await page.waitForFunction(() => (document.querySelector('#talksend')?.textContent || '').includes('Shepr'), null, { timeout: 5000 });
+  check('TALK-SWIPE-02: touch swipe right on #talksend switches back to Shepr and suppresses click/send',
+        rSend.prevented && carIdx === 0 && sendPrepareCount === 0);
+
+  // 3. Swipe left on top <header class="bar"> -> switches Shepr -> Alpha
+  await dispatchTouchSwipe('header.bar', -95, 4);
+  await page.waitForFunction(() => (document.querySelector('#talksend')?.textContent || '').includes('Alpha'), null, { timeout: 5000 });
+  check('TALK-SWIPE-03: touch swipe left on top header bar switches project', carIdx === 1);
+
+  // 4. iOS Safari touchcancel mid-swipe after 80px horizontal drag -> still commits switch Alpha -> Beta
+  await dispatchTouchSwipe('#talkbox', -80, 4, { cancel: true });
+  await page.waitForFunction(() => (document.querySelector('#talksend')?.textContent || '').includes('Beta'), null, { timeout: 5000 });
+  check('TALK-SWIPE-04: touchcancel after horizontal drag still commits project switch', carIdx === 2);
+
+  // 5. Rapid double-swipe while first select is in flight + stale pollCarStatus resolving late -> steps Beta -> Gamma -> Shepr
+  selectDelayMs = 140;
+  statusDelayMs = 260;
+  await page.evaluate(() => window.shepr.pollCarStatus());
+  await new Promise((r) => setTimeout(r, 20));
+  await dispatchTouchSwipe('#talksend', -100, 3);
+  await new Promise((r) => setTimeout(r, 30));
+  await dispatchTouchSwipe('#talksend', -100, 3);
+  await page.waitForFunction(() => (document.querySelector('#talksend')?.textContent || '').includes('Shepr'), null, { timeout: 5000 });
+  await new Promise((r) => setTimeout(r, 300));
+  const afterStalePoll = await page.evaluate(() => document.querySelector('#talksend')?.textContent || '');
+  selectDelayMs = 0; statusDelayMs = 0;
+  check('TALK-SWIPE-05: rapid double-swipe queues both steps and ignores stale pollCarStatus response',
+        carIdx === 0 && afterStalePoll.includes('Shepr') && selectDirs.slice(-2).join(',') === '1,1');
+
+  // 6. Vertical drag inside #talkbox does NOT trigger a project switch
+  const beforeVert = selectDirs.length;
+  const rVert = await dispatchTouchSwipe('#talkbox', 8, -110);
+  await new Promise((r) => setTimeout(r, 80));
+  check('TALK-SWIPE-06: vertical drag inside #talkbox scrolls normally without switching projects',
+        !rVert.prevented && selectDirs.length === beforeVert);
+
+  // Clean up test draft & routes
+  await page.evaluate(() => { window.shepr.S.talkDraft = ''; document.getElementById('talkbox').value = ''; });
+  await page.unroute('**/api/car/select');
+  await page.unroute('**/api/car/status');
+  await page.unroute('**/api/send/prepare');
+
   check('zero pageerrors across entire v57 suite', errs.length === 0);
 } catch (e) {
   errs.push('uncaught: ' + (e && e.stack ? e.stack : String(e)));
