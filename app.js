@@ -8,7 +8,7 @@
      3. No timer, retry or "auto" anything ever sends. A failed send is reported, never repeated.
      4. The private key never leaves the phone: it is generated non-extractable and only signs. */
 'use strict';
-const BUILD = 'v60';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
+const BUILD = 'v61';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
 
 // ---------------------------------------------------------------------------
 // 1. Service worker. Without this, a dead tailnet shows Safari's error page and
@@ -134,6 +134,7 @@ const S = {
   talkDraft: '',
   talkSending: false,
   talkKeyBusy: false,
+  talkStepBusy: false,
   talkFlash: '',
   talkFlashUntil: 0,
   talkFlashTimer: null,
@@ -3035,12 +3036,13 @@ function flashTalkSent(lbl) {
 function updateTalkChrome() {
   const car = (S.q && S.q.car) || null;
   const st = $('talkstat'), endBtn = $('talkend'), sendBtn = $('talksend'), pairBar = $('talkpair');
+  const prevBtn = $('talkprev'), nextBtn = $('talknext');
   const auq = $('talkauq'), auqH = $('talkauqh'), main = $('main');
   const auqOn = !!(car && car.active && car.pane && (car.status === 'blocked' || car.needs_input));
   if (main && S.tab === 'talk') main.classList.toggle('auq-on', auqOn);
   if (st) {
     if (car && car.active) {
-      st.textContent = 'Car: ' + (car.label || car.pane || 'connected') + (auqOn ? ' \u00b7 QUESTION' : '') + (car.car_online === false ? ' (reconnecting)' : '');
+      st.textContent = (car.label || car.pane || 'Car') + (auqOn ? ' \u00b7 QUESTION' : '') + (car.car_online === false ? ' (reconnecting)' : '');
       st.classList.add('on');
     } else if (car && !car.relay_connected) {
       st.textContent = 'Car bridge offline';
@@ -3050,6 +3052,8 @@ function updateTalkChrome() {
       st.classList.remove('on');
     }
   }
+  if (prevBtn) { prevBtn.hidden = !(car && car.active); prevBtn.disabled = !!S.talkStepBusy; }
+  if (nextBtn) { nextBtn.hidden = !(car && car.active); nextBtn.disabled = !!S.talkStepBusy; }
   if (endBtn) endBtn.hidden = !(car && car.active);
   if (pairBar) pairBar.hidden = !!(car && car.active) || !(car && car.relay_connected);
   if (auq) {
@@ -3133,9 +3137,11 @@ function openCarQrScanner() {
 }
 function paintTalk(m) {
   const head = el('div', 'talkhead'); head.id = 'talkhead';
+  const prevBtn = btn('\u2039', 'mini-btn tstep', () => stepCarPane(-1)); prevBtn.id = 'talkprev'; prevBtn.setAttribute('aria-label', 'Previous project');
   const st = el('span', 'tstat'); st.id = 'talkstat';
-  const endBtn = btn('End car session', 'mini-btn bad', endCarSession); endBtn.id = 'talkend';
-  head.append(st, endBtn);
+  const nextBtn = btn('\u203a', 'mini-btn tstep', () => stepCarPane(1)); nextBtn.id = 'talknext'; nextBtn.setAttribute('aria-label', 'Next project');
+  const endBtn = btn('End car', 'mini-btn bad', endCarSession); endBtn.id = 'talkend';
+  head.append(prevBtn, st, nextBtn, endBtn);
   const pairBar = el('form', 'talkpair'); pairBar.id = 'talkpair';
   const cin = el('input', 'carcodein'); cin.id = 'carcodein'; cin.maxLength = 4;
   cin.autocomplete = 'off'; cin.autocorrect = 'off'; cin.autocapitalize = 'characters'; cin.spellcheck = false;
@@ -3187,6 +3193,51 @@ function paintTalk(m) {
   m.append(head, pairBar, box, auq, sendBtn);
   updateTalkChrome();
 }
+async function stepCarPane(dir) {
+  const car = S.q && S.q.car;
+  if (!car || !car.active || S.talkStepBusy) return;
+  S.talkStepBusy = true;
+  updateTalkChrome();
+  try {
+    const next = await post('api/car/select', { dir: dir > 0 ? 1 : -1 });
+    if (S.q && next) S.q.car = next;
+    S.talkFlash = ''; S.talkFlashUntil = 0;
+    updateTalkChrome();
+    const b = $('talksend');
+    if (b) {
+      const cls = dir > 0 ? 'sw-l' : 'sw-r';
+      b.classList.remove('sw-l', 'sw-r'); void b.offsetWidth; b.classList.add(cls);
+      setTimeout(() => b.classList.remove(cls), 240);
+    }
+  } catch (e) {
+    notify(e.message, true);
+  } finally {
+    S.talkStepBusy = false;
+    updateTalkChrome();
+  }
+}
+// Horizontal swipe anywhere on Talk switches to the next (swipe left) or previous (swipe right) project on both phone and car
+(function bindTalkSwipe() {
+  const m = $('main');
+  let sx = 0, sy = 0, st = 0, active = false;
+  m.addEventListener('touchstart', (e) => {
+    if (S.tab !== 'talk' || S.sheetOpen || S.cur || !e.touches || e.touches.length !== 1) { active = false; return; }
+    const car = S.q && S.q.car;
+    if (!car || !car.active) { active = false; return; }
+    sx = e.touches[0].clientX; sy = e.touches[0].clientY; st = Date.now(); active = true;
+  }, { passive: true });
+  m.addEventListener('touchend', (e) => {
+    if (!active) return;
+    active = false;
+    const t = e.changedTouches && e.changedTouches[0];
+    if (!t || Date.now() - st > 750) return;
+    const dx = t.clientX - sx, dy = t.clientY - sy;
+    if (Math.abs(dx) >= 54 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+      stepCarPane(dx < 0 ? 1 : -1);
+    }
+  }, { passive: true });
+  m.addEventListener('touchcancel', () => { active = false; }, { passive: true });
+})();
 async function sendTalkKey(key, btnEl) {
   const car = S.q && S.q.car;
   if (!car || !car.active || !car.pane || S.talkKeyBusy) return;
@@ -3406,4 +3457,4 @@ async function boot() {
   hideSplash(false);
 }
 boot();
-window.shepr = { openBurn, ACT, BURN, isQuiet, fmtTok, awayWords, checkAway, noteLook, openActivity, openChanges, burnCard, fetchBurn, loadActivity, safeRender, S, ping, fetchQueue, standalone, signHeaders, renderBlocks, appIsStale, BUILD, liveCut, syncHistory, prepareUpload, loadLedger, fmtDur, paceLive, budgetVerdict, drafts, prefs, PREFS, currentModel, seenStore, isSeen, finished, finishedSeen, paintMain, paintHostbar, budgetGuidance, hostRow, paintTailAge, subCard, switchTab, api, openAsleep, openNewProject, openCarApprove, endCarSession, sendTalk, sendTalkKey, pollCarStatus };
+window.shepr = { openBurn, ACT, BURN, isQuiet, fmtTok, awayWords, checkAway, noteLook, openActivity, openChanges, burnCard, fetchBurn, loadActivity, safeRender, S, ping, fetchQueue, standalone, signHeaders, renderBlocks, appIsStale, BUILD, liveCut, syncHistory, prepareUpload, loadLedger, fmtDur, paceLive, budgetVerdict, drafts, prefs, PREFS, currentModel, seenStore, isSeen, finished, finishedSeen, paintMain, paintHostbar, budgetGuidance, hostRow, paintTailAge, subCard, switchTab, api, openAsleep, openNewProject, openCarApprove, endCarSession, sendTalk, sendTalkKey, stepCarPane, pollCarStatus };

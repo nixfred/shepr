@@ -4212,6 +4212,22 @@ def car_end():
     return res
 
 
+def car_select(direction=None, pane=None):
+    """Switch the active pane shown on the car screen (read-only navigation from phone swipe or tap)."""
+    payload = {}
+    if pane is not None and str(pane).strip():
+        p = str(pane).strip()
+        if not PANE_RE.match(p):
+            raise HerdrError("bad_pane", "not a pane id")
+        payload["pane"] = p
+    elif direction in (-1, 1):
+        payload["dir"] = int(direction)
+    else:
+        raise HerdrError("bad_request", "pass dir (1 or -1) or pane")
+    _car_call("POST", "/select", payload, timeout=4.0)
+    return car_status_view()
+
+
 def save_upload(raw, ext, device):
     """Validate and store one upload. Returns {"path", "bytes", "kind"}."""
     if READONLY:
@@ -5004,6 +5020,10 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.json_out(200, car_approve(body.get("id", ""), vname, code=body.get("code")))
             if post and u.path == "/api/car/end":
                 return self.json_out(200, car_end())
+            if post and u.path == "/api/car/select":
+                d_val = body.get("dir")
+                d_int = d_val if isinstance(d_val, int) and not isinstance(d_val, bool) else None
+                return self.json_out(200, car_select(direction=d_int, pane=body.get("pane")))
             if not post and u.path == "/api/pane":
                 host = need_host(q.get("host", ""))
                 pane = q.get("pane", "")

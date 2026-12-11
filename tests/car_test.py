@@ -93,6 +93,18 @@ try:
                 state["last_approve_body"] = body
                 self._send(200, {"ok": True, "expires": state["expires"]})
                 return
+            if self.path == "/select":
+                if body.get("dir") == 1:
+                    state["active_pane"] = "w2:p1"
+                    state["active_label"] = "NextProj"
+                elif body.get("dir") == -1:
+                    state["active_pane"] = "w1:p1"
+                    state["active_label"] = "Shepr"
+                elif body.get("pane"):
+                    state["active_pane"] = body["pane"]
+                    state["active_label"] = body["pane"]
+                self._send(200, state)
+                return
             if self.path == "/revoke":
                 state["revokes"] += 1
                 state["active"] = False
@@ -160,6 +172,12 @@ try:
         except srv.HerdrError as e:
             bad_code_rej = e.code == "bad_request"
         check("car_approve rejects malformed 4-letter code", bad_code_rej)
+
+        # Switch active pane from phone swipe (car_select dir=1 / dir=-1)
+        st_next = srv.car_select(direction=1)
+        check("car_select dir=1 advances active car pane", st_next["pane"] == "w2:p1" and st_next["label"] == "NextProj")
+        st_prev = srv.car_select(direction=-1)
+        check("car_select dir=-1 steps back to previous car pane", st_prev["pane"] == "w1:p1" and st_prev["label"] == "Shepr")
 
         # End revokes session and clears active
         ed = srv.car_end()

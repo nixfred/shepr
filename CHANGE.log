@@ -1,6 +1,12 @@
 Shepr change log. Newest first.
 Every outside contribution is listed with the contributor's GitHub profile and, when one could be verified, their X profile.
 
+2026-12-11  server+app  v61: Swipe left/right on phone Talk tab to switch projects on both phone and car screen
+  - Added signed `POST /api/car/select` in `server.py` forwarding `{ dir: 1 | -1 }` or `{ pane }` to the car bridge and returning the updated
+    car status immediately.
+  - Added horizontal swipe gesture anywhere on the Talk tab (swipe left = next project, swipe right = previous project) plus compact `‹` / `›`
+    step buttons in the Talk header so both the iPhone SEND target and the car screen switch together in sync.
+
 2026-12-10  server+app  v60: Popup AUQ arrow + Select control pad in Talk section
   - Added automatic AUQ / dialog arrow + Select control pad (`◀`, `▲`, `▶`, `Esc`, `▼`, `Space`, `SELECT ⏎`) inside the Talk tab whenever
     the active car pane is blocked or showing an interactive menu (`needs_input`), flexing cleanly within a Law 17 zero-scroll portrait layout.

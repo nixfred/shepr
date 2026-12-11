@@ -899,10 +899,15 @@ html[data-motion=off] *,html[data-motion=off] *::before,html[data-motion=off] *:
 
 /* ---- Talk section (opt-in car screen companion): strict Law 17 zero-scroll portrait layout (top 2/3 text box, bottom 1/3 giant SEND) ---- */
 .scroll.talkpage{display:flex;flex-direction:column;overflow:hidden;gap:10px;padding:10px 14px 12px;background-image:none}
-.talkhead{flex:0 0 auto;display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:34px}
-.talkhead .tstat{font:700 13px ui-monospace,Menlo,monospace;color:var(--dim);letter-spacing:.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.talkhead{flex:0 0 auto;display:flex;align-items:center;justify-content:space-between;gap:6px;min-height:36px}
+.talkhead .tstat{flex:1 1 auto;min-width:0;font:700 13px ui-monospace,Menlo,monospace;color:var(--dim);letter-spacing:.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .talkhead .tstat.on{color:var(--ok)}
-.talkhead .mini-btn{min-height:32px;padding:0 10px;font-size:13px}
+.talkhead .mini-btn{flex:0 0 auto;min-height:34px;padding:0 10px;font-size:13px}
+.talkhead .tstep{min-width:34px;padding:0 8px;font:900 18px/1 -apple-system,BlinkMacSystemFont,Helvetica,Arial,sans-serif;color:var(--accent);border-color:#26455a}
+.talksend.sw-l{animation:tswipel .2s ease-out}
+.talksend.sw-r{animation:tswiper .2s ease-out}
+@keyframes tswipel{0%{transform:translateX(14px);opacity:.75}100%{transform:translateX(0);opacity:1}}
+@keyframes tswiper{0%{transform:translateX(-14px);opacity:.75}100%{transform:translateX(0);opacity:1}}
 .talkpair{flex:0 0 auto;display:flex;align-items:center;gap:6px}
 .talkpair[hidden]{display:none}
 .carcodein{flex:1 1 auto;min-width:0;height:36px;padding:0 10px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--warn);
