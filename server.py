@@ -5663,7 +5663,10 @@ def cli_status(a):
     out["unit_error"] = None if info else unit_trouble(out["units"])   # likewise: systemd is asked only when there is something to explain
     def look(route, session):
         agents = run_herdr(route, ["agent", "list"], timeout=6)["result"]["agents"]
-        labels = {w["workspace_id"]: w.get("label") for w in run_herdr(route, ["workspace", "list"], timeout=6)["result"]["workspaces"]}
+        wlist = run_herdr(route, ["workspace", "list"], timeout=6)["result"]["workspaces"]
+        labels = {w["workspace_id"]: w.get("label") for w in wlist}
+        ws_active_tab = {w["workspace_id"]: w.get("active_tab_id") for w in wlist if isinstance(w, dict) and w.get("active_tab_id")}
+        agents = select_main_agents(agents, ws_active_tab)
         for ag in agents:
             st = ag.get("agent_status") or "unknown"
             out["counts"][st] = out["counts"].get(st, 0) + 1
