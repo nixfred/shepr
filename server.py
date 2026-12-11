@@ -1594,7 +1594,18 @@ def build_plan(body):
         if status == "blocked":
             # The same blocked dialog can change question or command body without moving state_change_seq. Remember the screen.
             tail = read_tail(host, pane, 80)
-            keys_menu, menu_fp = True, _menu_fp(parse_menu(tail), tail)
+            menu = parse_menu(tail)
+            keys_menu, menu_fp = True, _menu_fp(menu, tail)
+            if menu and "enter" in keys:
+                cur_opt = next((o for o in menu["options"] if o["idx"] == menu["cur_idx"]), None)
+                if (cur_opt and cur_opt.get("approves")) or (
+                    menu.get("multi") and menu.get("action") and menu["cur_idx"] == menu["action"]["idx"]
+                    and any(o.get("checked") and o.get("approves") for o in menu["options"])
+                ):
+                    approves = True
+                    risky = dialog_risk(tail, menu)
+                    if risky:
+                        lines.append(("Careful", f"what this allows looks like: {risky['what']}"))
     elif kind == "choose":
         if status != "blocked":
             raise HerdrError("not_blocked", "choosing an option only applies to a blocked agent")
@@ -1725,7 +1736,7 @@ def build_plan(body):
         PLANS[plan["nonce"]] = plan
     return {
         "nonce": plan["nonce"], "kind": kind, "expires_s": NONCE_TTL_S, "approves": approves, "from_box": bool(body.get("from_box")),
-        "risk": risky if kind == "choose" else None,
+        "risk": risky if kind in ("choose", "keys") else None,
         "target": {"host": host["id"], "pane": pane,
                    "title": os.path.basename((a.get("cwd") or "").rstrip("/")) or pane, "project": "", "status": status},
         "lines": [{"k": k, "v": v} for k, v in lines],
@@ -4133,21 +4144,34 @@ def car_status_view():
         return None
     try:
         d = _car_call("GET", "/status", timeout=1.5)
+        pane = d.get("active_pane")
+        host = d.get("host") or LOCAL
+        status = d.get("active_status")
+        snap_a = None
+        if pane:
+            with LOCK:
+                snap_a = next((a for a in SNAP["agents"] if a.get("host") == host and a.get("pane") == pane), None)
+        ask = (snap_a.get("ask") if isinstance(snap_a, dict) else None) or {}
+        needs_input = bool(status == "blocked" or (snap_a and snap_a.get("status") == "blocked") or ask.get("menu"))
         return {
             "enabled": True,
             "relay_connected": bool(d.get("relay_connected")),
             "active": bool(d.get("active")),
             "car_online": bool(d.get("car_online")),
             "expires": d.get("expires"),
-            "pane": d.get("active_pane"),
+            "pane": pane,
             "label": d.get("active_label"),
             "project": d.get("active_project"),
-            "status": d.get("active_status"),
-            "host": d.get("host") or LOCAL,
+            "status": status,
+            "host": host,
+            "needs_input": needs_input,
+            "multi": bool(ask.get("multi")),
+            "question": (str(ask["q"])[:140] if ask.get("q") else None),
         }
     except HerdrError:
         return {"enabled": True, "relay_connected": False, "active": False, "car_online": False,
-                "expires": None, "pane": None, "label": None, "project": None, "status": None, "host": LOCAL}
+                "expires": None, "pane": None, "label": None, "project": None, "status": None, "host": LOCAL,
+                "needs_input": False, "multi": False, "question": None}
 
 
 def car_challenge_view(cid):

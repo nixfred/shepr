@@ -921,5 +921,26 @@ html[data-motion=off] *,html[data-motion=off] *::before,html[data-motion=off] *:
 .talksend:active:not(:disabled){filter:brightness(1.12);transform:scale(.99)}
 .talksend:disabled{background:#18212e;border-color:#263447;color:#6e8094}
 .talksend.ok{background:var(--ok);border-color:var(--ok);color:#051404}
+/* AUQ popup pad inside Talk when active car pane is blocked / asking a question (Law 17 zero scroll) */
+.scroll.talkpage.auq-on .talkbox{flex:1 1 70px;font-size:20px;padding:10px 14px}
+.scroll.talkpage.auq-on .talksend{flex:0 0 54px;font-size:18px;border-radius:14px}
+.talkauq{flex:0 0 auto;display:flex;flex-direction:column;gap:8px;padding:10px;border-radius:16px;
+  background:#141219;border:1.5px solid var(--warn);box-shadow:0 0 18px rgba(255,176,0,.22)}
+.talkauq[hidden]{display:none}
+.auq-h{font:800 12px/1.25 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.7px;text-transform:uppercase;
+  color:var(--warn);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.auq-grid{display:grid;grid-template-columns:1fr 1.25fr 1fr;gap:8px}
+.auq-k{height:52px;border-radius:12px;border:1.5px solid #2b3c52;background:#0c1624;color:#ffffff;
+  font:800 22px/1 -apple-system,BlinkMacSystemFont,Helvetica,Arial,sans-serif;display:flex;align-items:center;justify-content:center;
+  transition:background .12s,border-color .12s,color .12s}
+.auq-k.subk{font:800 14px/1 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.5px;color:var(--txt)}
+.auq-k.esc{border-color:#562634;color:#ff9db0;background:#1a0d12}
+.auq-k:active:not(:disabled){background:#192c44;border-color:var(--accent);transform:scale(.97)}
+.auq-k:disabled,.auq-sel:disabled{opacity:.5}
+.auq-sel{height:58px;width:100%;border-radius:14px;border:2px solid var(--warn);background:var(--warn);color:#140a02;
+  font:900 21px/1 -apple-system,BlinkMacSystemFont,Helvetica,Arial,sans-serif;letter-spacing:.8px;
+  display:flex;align-items:center;justify-content:center;gap:8px;transition:background .12s,border-color .12s}
+.auq-sel:active:not(:disabled){filter:brightness(1.1);transform:scale(.98)}
+.auq-k.ok,.auq-sel.ok{background:var(--ok);border-color:var(--ok);color:#051404}
 .carcode{font:900 44px/1.1 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:10px;text-align:center;color:var(--warn);
   background:var(--bg);border:1px solid #4d3a0f;border-radius:12px;padding:14px 12px 14px 22px;margin:8px 0 10px}

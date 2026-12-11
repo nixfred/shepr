@@ -210,6 +210,25 @@ try:
         srv.mutate_devices(lambda ds: [ds.pop(k) for k in list(ds) if ds[k].get("ts_node") == "nodeIPHONE123"])
         check("rebind: immediately disabled after node devices are revoked", not srv.can_rebind_who(phone_who))
 
+        # AUQ keys safety: Enter on approving risky dialog flags approves+risk; arrows and non-approving AUQ Enter stay 1-tap safe
+        orig_need = srv.need_host
+        orig_get = srv.get_agent
+        orig_tail = srv.read_tail
+        try:
+            srv.need_host = lambda h: {"id": "hub", "machine": None, "kind": "local", "enabled": True}
+            srv.get_agent = lambda host, pane: {"agent_status": "blocked", "state_change_seq": 42, "agent_session": {"value": "s1"}, "cwd": "/tmp/demo"}
+            srv.read_tail = lambda host, pane, n=80: "Do you want to proceed?\n  rm -rf /srv/prod\n\n\u276f 1. Yes\n  2. No\n"
+            p_down = srv.build_plan({"host": "hub", "pane": "w1:p1", "kind": "keys", "keys": ["down"]})
+            check("AUQ keys: Down arrow on risky dialog is safe (approves=False, risk=None)", not p_down["approves"] and not p_down.get("risk"))
+            p_enter_risk = srv.build_plan({"host": "hub", "pane": "w1:p1", "kind": "keys", "keys": ["enter"]})
+            check("AUQ keys: Enter on highlighted Yes+rm-rf flags approves=True and risk", p_enter_risk["approves"] is True and bool(p_enter_risk.get("risk")))
+
+            srv.read_tail = lambda host, pane, n=80: "Which host should run the relay?\n\u276f 1. Cloudflare Worker\n  2. Self-hosted VPS\n"
+            p_enter_auq = srv.build_plan({"host": "hub", "pane": "w1:p1", "kind": "keys", "keys": ["enter"]})
+            check("AUQ keys: Enter on non-approving AUQ choice stays 1-tap safe (approves=False)", not p_enter_auq["approves"] and not p_enter_auq.get("risk"))
+        finally:
+            srv.need_host, srv.get_agent, srv.read_tail = orig_need, orig_get, orig_tail
+
         # Bridge down gracefully degrades car_status_view without raising
         srv.CAR_SOCK = os.path.join(tmp, "missing.sock")
         st4 = srv.car_status_view()

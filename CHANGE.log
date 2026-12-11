@@ -1,6 +1,15 @@
 Shepr change log. Newest first.
 Every outside contribution is listed with the contributor's GitHub profile and, when one could be verified, their X profile.
 
+2026-12-10  server+app  v60: Popup AUQ arrow + Select control pad in Talk section
+  - Added automatic AUQ / dialog arrow + Select control pad (`◀`, `▲`, `▶`, `Esc`, `▼`, `Space`, `SELECT ⏎`) inside the Talk tab whenever
+    the active car pane is blocked or showing an interactive menu (`needs_input`), flexing cleanly within a Law 17 zero-scroll portrait layout.
+  - Enriched `/api/car/status` with `needs_input`, `multi`, and `question` from the live host snapshot so AUQs on both Claude Code and
+    Antigravity pop up the pad automatically.
+  - Extended `build_plan(kind="keys")` on blocked menus to evaluate `approves` and `dialog_risk` whenever `enter` is pressed on an approving
+    option, so Talk AUQ arrow keys and non-approving Select choices commit in 1 tap while risky/approval Enter presses still open Shepr's
+    confirm safety sheet.
+
 2026-12-10  server+app  v59: Persistent Tailscale-node pairing across iOS storage containers + in-app Talk car connect
   - Fixed iOS re-pairing loop across storage containers (Home Screen PWA vs Mobile Safari opened by Camera QR vs Code Scanner vs ITP wipes):
     `ts_whois` now records Tailscale `Node.StableID` (`ts_node`) on paired devices in `devices.json`. When a verified direct `--tailnet`

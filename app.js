@@ -8,7 +8,7 @@
      3. No timer, retry or "auto" anything ever sends. A failed send is reported, never repeated.
      4. The private key never leaves the phone: it is generated non-extractable and only signs. */
 'use strict';
-const BUILD = 'v59';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
+const BUILD = 'v60';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
 
 // ---------------------------------------------------------------------------
 // 1. Service worker. Without this, a dead tailnet shows Safari's error page and
@@ -133,6 +133,7 @@ const S = {
   carTabsOn: false,
   talkDraft: '',
   talkSending: false,
+  talkKeyBusy: false,
   talkFlash: '',
   talkFlashUntil: 0,
   talkFlashTimer: null,
@@ -625,6 +626,7 @@ function paintMain() {
   m.classList.toggle('radarpage', S.tab === 'all');   // the radar page is one fixed screen: the numbers on top, the radar filling the rest
   m.classList.toggle('setpage', S.tab === 'settings');   // Settings is one fixed screen too: four sections behind a bar, each fitting without scrolling
   m.classList.toggle('talkpage', S.tab === 'talk');
+  if (S.tab !== 'talk') m.classList.remove('auq-on');
   if (S.tab !== 'subs') BUD.fresh = true;   // the Subs page animates in each time you arrive, not on every refresh
   if (!S.q && S.tab !== 'settings') { m.append(noDataNode()); return; }   // never a blank page: say the host could not be reached
   if (S.tab === 'talk') {
@@ -3033,9 +3035,12 @@ function flashTalkSent(lbl) {
 function updateTalkChrome() {
   const car = (S.q && S.q.car) || null;
   const st = $('talkstat'), endBtn = $('talkend'), sendBtn = $('talksend'), pairBar = $('talkpair');
+  const auq = $('talkauq'), auqH = $('talkauqh'), main = $('main');
+  const auqOn = !!(car && car.active && car.pane && (car.status === 'blocked' || car.needs_input));
+  if (main && S.tab === 'talk') main.classList.toggle('auq-on', auqOn);
   if (st) {
     if (car && car.active) {
-      st.textContent = 'Car: ' + (car.label || car.pane || 'connected') + (car.car_online === false ? ' (reconnecting)' : '');
+      st.textContent = 'Car: ' + (car.label || car.pane || 'connected') + (auqOn ? ' \u00b7 QUESTION' : '') + (car.car_online === false ? ' (reconnecting)' : '');
       st.classList.add('on');
     } else if (car && !car.relay_connected) {
       st.textContent = 'Car bridge offline';
@@ -3047,6 +3052,11 @@ function updateTalkChrome() {
   }
   if (endBtn) endBtn.hidden = !(car && car.active);
   if (pairBar) pairBar.hidden = !!(car && car.active) || !(car && car.relay_connected);
+  if (auq) {
+    auq.hidden = !auqOn;
+    if (auqH) auqH.textContent = (car && car.question) ? ('QUESTION: ' + car.question) : 'QUESTION WAITING \u00b7 ARROWS + SELECT';
+    auq.querySelectorAll('button').forEach((b) => { b.disabled = !!S.talkKeyBusy || !auqOn; });
+  }
   if (sendBtn) {
     const flashing = S.talkFlash && Date.now() < S.talkFlashUntil;
     sendBtn.classList.toggle('ok', !!flashing);
@@ -3151,10 +3161,63 @@ function paintTalk(m) {
   box.setAttribute('aria-label', 'Message to send to the pane on the car screen');
   box.value = S.talkDraft;
   box.addEventListener('input', () => { S.talkDraft = box.value; });
+
+  // Popup AUQ arrow + select pad: shown automatically whenever the active car pane is blocked / asking a question
+  const auq = el('div', 'talkauq'); auq.id = 'talkauq'; auq.hidden = true;
+  const auqH = el('div', 'auq-h', 'QUESTION WAITING \u00b7 ARROWS + SELECT'); auqH.id = 'talkauqh';
+  const grid = el('div', 'auq-grid');
+  const mkKey = (label, key, cls, aria) => {
+    const b = el('button', cls, label); b.type = 'button'; b.dataset.key = key; b.setAttribute('aria-label', aria);
+    b.addEventListener('click', () => sendTalkKey(key, b));
+    return b;
+  };
+  grid.append(
+    mkKey('\u25c0', 'left', 'auq-k', 'Left arrow'),
+    mkKey('\u25b2', 'up', 'auq-k', 'Up arrow'),
+    mkKey('\u25b6', 'right', 'auq-k', 'Right arrow'),
+    mkKey('Esc', 'esc', 'auq-k subk esc', 'Escape'),
+    mkKey('\u25bc', 'down', 'auq-k', 'Down arrow'),
+    mkKey('Space', 'space', 'auq-k subk', 'Space toggle')
+  );
+  const selBtn = mkKey('SELECT \u23ce', 'enter', 'auq-sel', 'Select highlighted option'); selBtn.id = 'auqselect';
+  auq.append(auqH, grid, selBtn);
+
   const sendBtn = el('button', 'talksend'); sendBtn.id = 'talksend'; sendBtn.type = 'button';
   sendBtn.addEventListener('click', sendTalk);
-  m.append(head, pairBar, box, sendBtn);
+  m.append(head, pairBar, box, auq, sendBtn);
   updateTalkChrome();
+}
+async function sendTalkKey(key, btnEl) {
+  const car = S.q && S.q.car;
+  if (!car || !car.active || !car.pane || S.talkKeyBusy) return;
+  const host = car.host || localHost();
+  const pane = car.pane;
+  S.talkKeyBusy = true;
+  updateTalkChrome();
+  try {
+    const plan = await post('api/send/prepare', { host, pane, kind: 'keys', keys: [key] });
+    plan.kind = plan.kind || 'keys';
+    // Safety floor: if Enter lands on an approval or risky command, open the confirm sheet instead of 1-tapping.
+    if (plan.approves || plan.risk) {
+      S.talkKeyBusy = false;
+      updateTalkChrome();
+      showPlan(plan);
+      return;
+    }
+    await post('api/send/commit', { nonce: plan.nonce });
+    if (btnEl) {
+      btnEl.classList.add('ok');
+      setTimeout(() => btnEl.classList.remove('ok'), 260);
+    }
+    if (key === 'enter' || key === 'esc') {
+      setTimeout(() => { pollCarStatus(); fetchQueue(true); }, 350);
+    }
+  } catch (e) {
+    notify(e.message, true);
+  } finally {
+    S.talkKeyBusy = false;
+    updateTalkChrome();
+  }
 }
 async function sendTalk() {
   const car = S.q && S.q.car;
@@ -3343,4 +3406,4 @@ async function boot() {
   hideSplash(false);
 }
 boot();
-window.shepr = { openBurn, ACT, BURN, isQuiet, fmtTok, awayWords, checkAway, noteLook, openActivity, openChanges, burnCard, fetchBurn, loadActivity, safeRender, S, ping, fetchQueue, standalone, signHeaders, renderBlocks, appIsStale, BUILD, liveCut, syncHistory, prepareUpload, loadLedger, fmtDur, paceLive, budgetVerdict, drafts, prefs, PREFS, currentModel, seenStore, isSeen, finished, finishedSeen, paintMain, paintHostbar, budgetGuidance, hostRow, paintTailAge, subCard, switchTab, api, openAsleep, openNewProject, openCarApprove, endCarSession, sendTalk, pollCarStatus };
+window.shepr = { openBurn, ACT, BURN, isQuiet, fmtTok, awayWords, checkAway, noteLook, openActivity, openChanges, burnCard, fetchBurn, loadActivity, safeRender, S, ping, fetchQueue, standalone, signHeaders, renderBlocks, appIsStale, BUILD, liveCut, syncHistory, prepareUpload, loadLedger, fmtDur, paceLive, budgetVerdict, drafts, prefs, PREFS, currentModel, seenStore, isSeen, finished, finishedSeen, paintMain, paintHostbar, budgetGuidance, hostRow, paintTailAge, subCard, switchTab, api, openAsleep, openNewProject, openCarApprove, endCarSession, sendTalk, sendTalkKey, pollCarStatus };
