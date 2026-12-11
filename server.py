@@ -4199,6 +4199,9 @@ def car_status_view():
             "active": bool(d.get("active")),
             "car_online": bool(d.get("car_online")),
             "expires": d.get("expires"),
+            "screen": (d.get("screen") if d.get("screen") in ("panes", "core") else "panes"),
+            "screen_label": (str(d.get("screen_label"))[:48] if d.get("screen_label") else None),
+            "core_view": (str(d.get("core_view"))[:64] if d.get("core_view") else None),
             "pane": pane,
             "label": d.get("active_label"),
             "project": d.get("active_project"),
@@ -4211,7 +4214,8 @@ def car_status_view():
         }
     except HerdrError:
         return {"enabled": True, "relay_connected": False, "active": False, "car_online": False,
-                "expires": None, "pane": None, "label": None, "project": None, "status": None, "host": LOCAL,
+                "expires": None, "screen": "panes", "screen_label": None, "core_view": None,
+                "pane": None, "label": None, "project": None, "status": None, "host": LOCAL,
                 "count": None, "needs_input": False, "multi": False, "question": None}
 
 
@@ -4268,6 +4272,23 @@ def car_select(direction=None, pane=None):
     _car_call("POST", "/select", payload, timeout=4.0)
     res = car_status_view()
     print(f"shepr: car_select {payload} -> {(res or {}).get('pane')} ({(res or {}).get('label')})", file=sys.stderr, flush=True)
+    return res
+
+
+def car_core_command(text, active_panel, who):
+    """Send a dictated or typed command from phone Talk to the active car dashboard (/core) via the local bridge."""
+    if READONLY:
+        raise HerdrError("read_only", "this server is read-only (SHEPR_READONLY=1)")
+    msg = str(text or "").strip()[:4000]
+    if not msg:
+        raise HerdrError("bad_request", "command text cannot be empty")
+    panel = str(active_panel or "").strip()[:64]
+    payload = {"text": msg, "approved_by": str(who or "iPhone")[:48]}
+    if panel:
+        payload["active_panel"] = panel
+    res = _car_call("POST", "/core/command", payload, timeout=12.0)
+    audit({"host": LOCAL, "pane": "", "kind": "car_core_command", "steps": [{"op": "car_core_command", "text": msg[:200], "panel": panel}]}, True, "")
+    print(f"shepr: car_core_command ({len(msg)}B, panel={panel or '-'}) -> ok", file=sys.stderr, flush=True)
     return res
 
 
@@ -5067,6 +5088,8 @@ class Handler(SimpleHTTPRequestHandler):
                 d_val = body.get("dir")
                 d_int = d_val if isinstance(d_val, int) and not isinstance(d_val, bool) else None
                 return self.json_out(200, car_select(direction=d_int, pane=body.get("pane")))
+            if post and u.path == "/api/car/core-command":
+                return self.json_out(200, car_core_command(body.get("text", ""), body.get("active_panel", ""), vname))
             if not post and u.path == "/api/pane":
                 host = need_host(q.get("host", ""))
                 pane = q.get("pane", "")

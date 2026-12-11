@@ -105,6 +105,10 @@ try:
                     state["active_label"] = body["pane"]
                 self._send(200, state)
                 return
+            if self.path == "/core/command":
+                state["last_core_command"] = body
+                self._send(202, {"ok": True, "accepted": True, "status": "thinking", "echo": body.get("text")})
+                return
             if self.path == "/revoke":
                 state["revokes"] += 1
                 state["active"] = False
@@ -261,6 +265,31 @@ try:
         check("select_main_agents collapses 5 sub-tab panes across 2 workspaces to 2 main panes",
               [a["pane_id"] for a in collapsed] == ["wAN:p3", "wAZ:p3"])
 
+        # Core dashboard screen detection & car_core_command
+        state["active"] = True
+        state["car_online"] = True
+        state["screen"] = "core"
+        state["screen_label"] = "CoreDash"
+        state["core_view"] = "Status"
+        st_core = srv.car_status_view()
+        check("car_status_view surfaces screen=core, screen_label, and core_view",
+              st_core["screen"] == "core" and st_core["screen_label"] == "CoreDash" and st_core["core_view"] == "Status")
+        srv.READONLY = True
+        try:
+            srv.car_core_command("check status", "Status", "iPhone")
+            ro_core = False
+        except srv.HerdrError as e:
+            ro_core = e.code == "read_only"
+        srv.READONLY = False
+        check("READONLY refuses car_core_command", ro_core)
+        cc_res = srv.car_core_command("why is storage yellow?", "Proxmox", "iPhone")
+        check("car_core_command proxies text + active_panel + approved_by to /core/command",
+              cc_res.get("ok") is True and state["last_core_command"]["text"] == "why is storage yellow?"
+              and state["last_core_command"]["active_panel"] == "Proxmox"
+              and state["last_core_command"]["approved_by"] == "iPhone")
+        state["screen"] = "panes"
+        state["active"] = False
+
         # Bridge down gracefully degrades car_status_view without raising
         srv.CAR_SOCK = os.path.join(tmp, "missing.sock")
         st4 = srv.car_status_view()
@@ -270,7 +299,8 @@ try:
         audit_path = srv.state_path("sends.jsonl")
         lines = [json.loads(x) for x in open(audit_path) if x.strip()]
         kinds = [x.get("kind") for x in lines]
-        check("audit log records car_approve and car_end", "car_approve" in kinds and "car_end" in kinds)
+        check("audit log records car_approve, car_end, and car_core_command",
+              "car_approve" in kinds and "car_end" in kinds and "car_core_command" in kinds)
     finally:
         bridge_srv.shutdown()
         bridge_srv.server_close()

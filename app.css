@@ -903,6 +903,7 @@ body.on-talk .bar{touch-action:none}
 .talkhead{flex:0 0 auto;display:flex;align-items:center;justify-content:space-between;gap:6px;min-height:44px;touch-action:none;transition:transform .18s ease-out}
 .talkhead .tstat{flex:1 1 auto;min-width:0;font:700 13.5px ui-monospace,Menlo,monospace;color:var(--dim);letter-spacing:.4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:center}
 .talkhead .tstat.on{color:var(--ok)}
+.talkhead .tstat.core{color:#2ef0ff}
 .talkhead .mini-btn{flex:0 0 auto;min-height:38px;padding:0 11px;font-size:13px;touch-action:none}
 .talkhead .tstep{min-width:44px;min-height:40px;padding:0 10px;font:900 22px/1 -apple-system,BlinkMacSystemFont,Helvetica,Arial,sans-serif;color:var(--accent);border-color:#26455a}
 .talksend.sw-l{animation:tswipel .2s ease-out}
@@ -930,6 +931,8 @@ body.on-talk .bar{touch-action:none}
 .talksend:active:not(:disabled){filter:brightness(1.12);transform:scale(.99)}
 .talksend:disabled{background:#18212e;border-color:#263447;color:#6e8094}
 .talksend.ok{background:var(--ok);border-color:var(--ok);color:#051404}
+.talksend.core{background:linear-gradient(135deg,#00f0ff 0%,#35e3a8 100%);border-color:#72f8ff;color:#03161b;box-shadow:0 0 22px rgba(0,240,255,.22)}
+.scroll.talkpage.core-on .talkbox{border-color:#1e4d63}
 .talk-dragging{transition:none !important}
 .talksend.drag-next{box-shadow:-10px 0 22px rgba(0,240,255,.35);border-color:#ffffff}
 .talksend.drag-prev{box-shadow:10px 0 22px rgba(0,240,255,.35);border-color:#ffffff}

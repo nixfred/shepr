@@ -421,8 +421,68 @@ try {
   check('TALK-SWIPE-06: vertical drag inside #talkbox scrolls normally without switching projects',
         !rVert.prevented && selectDirs.length === beforeVert);
 
+  // 7. v64 auto-detect car screen switch (panes -> core -> panes) and route Talk send to /api/car/core-command
+  let coreCmdPayloads = [];
+  await page.route('**/api/car/core-command', async (route) => {
+    const body = JSON.parse(route.request().postData() || '{}');
+    coreCmdPayloads.push(body);
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true, accepted: true, status: 'thinking' }) });
+  });
+  await page.evaluate(() => {
+    window.shepr.S.q.car = Object.assign({}, window.shepr.S.q.car, {
+      screen: 'core', screen_label: 'CoreDash', core_view: 'Proxmox', car_online: true, active: true,
+    });
+    window.shepr.paintMain();
+  });
+  const coreUi = await page.evaluate(() => ({
+    stat: document.getElementById('talkstat')?.textContent || '',
+    send: document.getElementById('talksend')?.textContent || '',
+    hasCoreClass: document.getElementById('talksend')?.classList.contains('core'),
+    prevHidden: document.getElementById('talkprev')?.hidden,
+    placeholder: document.getElementById('talkbox')?.placeholder || '',
+  }));
+  check('TALK-CORE-01: Talk auto-switches UI to CoreDash when car.screen === core',
+        coreUi.stat.includes('COREDASH') && coreUi.stat.includes('Proxmox')
+        && coreUi.send.includes('SEND → CoreDash') && coreUi.hasCoreClass && coreUi.prevHidden
+        && coreUi.placeholder.includes('CoreDash'));
+
+  // Swiping while on Core must NOT call /api/car/select
+  const beforeCoreSwipe = selectDirs.length;
+  await dispatchTouchSwipe('#talksend', -110, 4);
+  await new Promise((r) => setTimeout(r, 60));
+  check('TALK-CORE-02: horizontal swipe is suppressed while car screen is in Core mode', selectDirs.length === beforeCoreSwipe);
+
+  // Sending a command in Core mode routes to /api/car/core-command (never /api/send/prepare) and flashes checkmark
+  await page.evaluate(() => {
+    window.shepr.S.talkDraft = 'Why is Proxmox yellow?';
+    document.getElementById('talkbox').value = 'Why is Proxmox yellow?';
+  });
+  await page.click('#talksend');
+  await page.waitForFunction(() => (document.getElementById('talksend')?.textContent || '').includes('✓ CoreDash'), null, { timeout: 5000 });
+  const boxCleared = await page.evaluate(() => document.getElementById('talkbox').value === '');
+  check('TALK-CORE-03: SEND in Core mode posts to /api/car/core-command with active_panel and clears box',
+        coreCmdPayloads.length === 1 && coreCmdPayloads[0].text === 'Why is Proxmox yellow?'
+        && coreCmdPayloads[0].active_panel === 'Proxmox' && boxCleared && sendPrepareCount === 0);
+
+  // Flipping back to panes auto-switches Talk right back to SEND -> Shepr
+  await page.evaluate(() => {
+    window.shepr.S.talkFlash = ''; window.shepr.S.talkFlashUntil = 0;
+    window.shepr.S.q.car = Object.assign({}, window.shepr.S.q.car, {
+      screen: 'panes', screen_label: null, core_view: null, pane: 'w1:p1', label: 'Shepr',
+    });
+    window.shepr.paintMain();
+  });
+  const backUi = await page.evaluate(() => ({
+    send: document.getElementById('talksend')?.textContent || '',
+    hasCoreClass: document.getElementById('talksend')?.classList.contains('core'),
+    prevHidden: document.getElementById('talkprev')?.hidden,
+  }));
+  check('TALK-CORE-04: flipping back to panes auto-restores SEND -> Shepr and stepper controls',
+        backUi.send.includes('SEND → Shepr') && !backUi.hasCoreClass && !backUi.prevHidden);
+
   // Clean up test draft & routes
   await page.evaluate(() => { window.shepr.S.talkDraft = ''; document.getElementById('talkbox').value = ''; });
+  await page.unroute('**/api/car/core-command');
   await page.unroute('**/api/car/select');
   await page.unroute('**/api/car/status');
   await page.unroute('**/api/send/prepare');

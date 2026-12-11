@@ -1,6 +1,13 @@
 Shepr change log. Newest first.
 Every outside contribution is listed with the contributor's GitHub profile and, when one could be verified, their X profile.
 
+2026-12-11  server+app  v64: Auto-detect car dashboard (/core) vs Herdr panes in Shepr Talk
+  - `car_status_view()` now reads `screen` (`panes` | `core`), `screen_label`, and `core_view` from the local car bridge.
+  - Added signed `POST /api/car/core-command` in `server.py` forwarding dictated/typed Talk commands to the bridge's `/core/command`
+    endpoint with audit logging and `SHEPR_READONLY` enforcement.
+  - Shepr Talk automatically detects what is currently shown on the car screen and switches between Herdr pane target (`SEND -> <pane>`)
+    and car dashboard target (`SEND -> <screen_label>`) without manual switching.
+
 2026-12-11  server+app  v63: iOS-proof Talk project swipe with live finger drag & click suppression
   - Rebuilt Talk swipe gesture in `app.js` + `app.css` for iOS 18 Safari/PWA: attaches across `#app` (header, Talk bar, `<textarea>`, AUQ pad,
     and giant `SEND` button), uses `touch-action: none` on Talk chrome/buttons + non-passive `touchmove` `preventDefault()` once horizontal

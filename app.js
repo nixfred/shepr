@@ -8,7 +8,7 @@
      3. No timer, retry or "auto" anything ever sends. A failed send is reported, never repeated.
      4. The private key never leaves the phone: it is generated non-extractable and only signs. */
 'use strict';
-const BUILD = 'v63';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
+const BUILD = 'v64';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
 
 // ---------------------------------------------------------------------------
 // 1. Service worker. Without this, a dead tailnet shows Safari's error page and
@@ -3041,12 +3041,22 @@ function flashTalkSent(lbl) {
 function updateTalkChrome() {
   const car = (S.q && S.q.car) || null;
   const st = $('talkstat'), endBtn = $('talkend'), sendBtn = $('talksend'), pairBar = $('talkpair');
-  const prevBtn = $('talkprev'), nextBtn = $('talknext');
+  const prevBtn = $('talkprev'), nextBtn = $('talknext'), box = $('talkbox');
   const auq = $('talkauq'), auqH = $('talkauqh'), main = $('main');
-  const auqOn = !!(car && car.active && car.pane && (car.status === 'blocked' || car.needs_input));
-  if (main && S.tab === 'talk') main.classList.toggle('auq-on', auqOn);
+  const isCore = !!(car && car.active && car.screen === 'core');
+  const coreLbl = (car && car.screen_label) || 'Core';
+  const auqOn = !!(!isCore && car && car.active && car.pane && (car.status === 'blocked' || car.needs_input));
+  if (main && S.tab === 'talk') {
+    main.classList.toggle('auq-on', auqOn);
+    main.classList.toggle('core-on', isCore);
+  }
   if (st) {
-    if (car && car.active) {
+    st.classList.toggle('core', isCore);
+    if (isCore) {
+      const view = car.core_view ? (' \u00b7 ' + car.core_view) : '';
+      st.textContent = coreLbl.toUpperCase() + view + (car.car_online === false ? ' (reconnecting)' : '');
+      st.classList.add('on');
+    } else if (car && car.active) {
       const cnt = (car.count && car.count > 1) ? (' (' + car.count + ')') : '';
       st.textContent = (car.label || car.pane || 'Car') + (auqOn ? ' \u00b7 QUESTION' : cnt) + (car.car_online === false ? ' (reconnecting)' : '');
       st.classList.add('on');
@@ -3058,8 +3068,11 @@ function updateTalkChrome() {
       st.classList.remove('on');
     }
   }
-  if (prevBtn) { prevBtn.hidden = !(car && car.active); prevBtn.disabled = false; }
-  if (nextBtn) { nextBtn.hidden = !(car && car.active); nextBtn.disabled = false; }
+  if (box) {
+    box.placeholder = isCore ? ('Dictate or type a command for ' + coreLbl + '\u2026') : 'Dictate or type your message\u2026';
+  }
+  if (prevBtn) { prevBtn.hidden = !(car && car.active) || isCore; prevBtn.disabled = false; }
+  if (nextBtn) { nextBtn.hidden = !(car && car.active) || isCore; nextBtn.disabled = false; }
   if (endBtn) endBtn.hidden = !(car && car.active);
   if (pairBar) pairBar.hidden = !!(car && car.active) || !(car && car.relay_connected);
   if (auq) {
@@ -3070,6 +3083,7 @@ function updateTalkChrome() {
   if (sendBtn) {
     const flashing = S.talkFlash && Date.now() < S.talkFlashUntil;
     sendBtn.classList.toggle('ok', !!flashing);
+    sendBtn.classList.toggle('core', isCore && !flashing);
     const setSendLabel = (mainText, hintText) => {
       sendBtn.textContent = '';
       sendBtn.append(el('span', 'tsend-main', mainText));
@@ -3078,6 +3092,10 @@ function updateTalkChrome() {
     if (flashing) {
       sendBtn.disabled = false;
       setSendLabel(S.talkFlash, '');
+    } else if (isCore) {
+      sendBtn.disabled = !!S.talkSending;
+      setSendLabel(S.talkSending ? 'Sending\u2026' : ('SEND \u2192 ' + coreLbl),
+                   S.talkSending ? '' : (coreLbl + ' active on car screen'));
     } else if (car && car.active && car.pane) {
       sendBtn.disabled = !!S.talkSending;
       setSendLabel(S.talkSending ? 'Sending\u2026' : ('SEND \u2192 ' + (car.label || car.pane)),
@@ -3209,7 +3227,7 @@ let talkStepQueue = [];
 let talkSwipeSuppressClickUntil = 0;
 async function stepCarPane(dir) {
   const car = S.q && S.q.car;
-  if (!car || !car.active) return;
+  if (!car || !car.active || car.screen === 'core') return;
   const step = dir > 0 ? 1 : -1;
   if (S.talkStepBusy) {
     if (talkStepQueue.length < 5) talkStepQueue.push(step);
@@ -3259,7 +3277,7 @@ async function stepCarPane(dir) {
   const canSwipe = (target) => {
     if (S.tab !== 'talk' || S.sheetOpen || S.cur || !$('pair').hidden) return false;
     const car = S.q && S.q.car;
-    if (!car || !car.active) return false;
+    if (!car || !car.active || car.screen === 'core') return false;
     if (target && target.closest && target.closest('.tabs, #talkpair, #carcodein')) return false;
     return true;
   };
@@ -3426,9 +3444,29 @@ async function sendTalkKey(key, btnEl) {
 }
 async function sendTalk() {
   const car = S.q && S.q.car;
-  if (!car || !car.active || !car.pane || S.talkSending) return;
+  if (!car || !car.active || S.talkSending) return;
+  const isCore = car.screen === 'core';
+  if (!isCore && !car.pane) return;
   const text = S.talkDraft.trim();
   if (!text) { notify('Dictate or type a message first.', true); return; }
+  if (isCore) {
+    const coreLbl = car.screen_label || 'Core';
+    S.talkSending = true;
+    S.lastText = text;
+    updateTalkChrome();
+    try {
+      await post('api/car/core-command', { text, active_panel: car.core_view || '' });
+      S.talkDraft = '';
+      const tb = $('talkbox'); if (tb) tb.value = '';
+      flashTalkSent(coreLbl);
+    } catch (e) {
+      notify(e.message, true);
+    } finally {
+      S.talkSending = false;
+      updateTalkChrome();
+    }
+    return;
+  }
   const host = car.host || localHost();
   const pane = car.pane;
   const lbl = car.label || pane;
