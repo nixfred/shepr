@@ -8,7 +8,7 @@
      3. No timer, retry or "auto" anything ever sends. A failed send is reported, never repeated.
      4. The private key never leaves the phone: it is generated non-extractable and only signs. */
 'use strict';
-const BUILD = 'v57';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
+const BUILD = 'v58';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
 
 // ---------------------------------------------------------------------------
 // 1. Service worker. Without this, a dead tailnet shows Safari's error page and
@@ -130,6 +130,13 @@ const S = {
   menu: null,
   agent: null,
   shown: new Set(),   // rows already animated in, so a poll does not replay the entrance
+  carTabsOn: false,
+  talkDraft: '',
+  talkSending: false,
+  talkFlash: '',
+  talkFlashUntil: 0,
+  talkFlashTimer: null,
+  pendingCarApprove: null,
 };
 if (S.tab === 'go') S.tab = 'waiting';
 if (S.tab === 'keys') S.tab = 'settings';   // the Keys tab is now Settings
@@ -386,6 +393,7 @@ const queueList = () => waiting().concat(finished(), finishedSeen(), working(), 
 // ---------------------------------------------------------------------------
 const ICON = {
   waiting: '<path d="M6 9a6 6 0 0 1 12 0c0 6 2 7 2 7H4s2-1 2-7"/><path d="M10 19a2 2 0 0 0 4 0"/>',
+  talk: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v3M8.5 21h7"/>',
   all: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4.8"/><path d="M12 12 18.4 5.6"/><circle cx="16.2" cy="15.4" r="1.1" fill="currentColor" stroke="none"/>',
   subs: '<path d="M3.5 17a8.5 8.5 0 0 1 17 0"/><path d="m12 17 4.2-5.4"/><circle cx="12" cy="17" r="1.3" fill="currentColor" stroke="none"/><path d="M6.2 12.6l1 .7M17.8 12.6l-1 .7M12 8.5v1.2"/>',
   hosts: '<rect x="3.5" y="4" width="17" height="6.5" rx="2"/><rect x="3.5" y="13.5" width="17" height="6.5" rx="2"/><path d="M7 7.25h.01M7 16.75h.01"/>',
@@ -395,12 +403,18 @@ const TABS = [
   { id: 'waiting', label: 'Queue' }, { id: 'all', label: 'Radar' }, { id: 'subs', label: 'Subs' },
   { id: 'hosts', label: 'Hosts' }, { id: 'settings', label: 'Settings' },
 ];
+function activeTabs() {
+  if (!(S.q && S.q.car && S.q.car.enabled)) return TABS;
+  return [TABS[0], { id: 'talk', label: 'Talk' }].concat(TABS.slice(1));
+}
 function buildTabs() {
+  const tabs = activeTabs();
+  S.carTabsOn = tabs.some((t) => t.id === 'talk');
   const nav = $('tabs');
   nav.textContent = '';
-  const ind = el('div', 'tab-ind'); ind.id = 'tabind'; ind.style.width = (100 / TABS.length) + '%';
+  const ind = el('div', 'tab-ind'); ind.id = 'tabind'; ind.style.width = (100 / tabs.length) + '%';
   nav.append(ind);
-  TABS.forEach((t) => {
+  tabs.forEach((t) => {
     const b = el('button', 'tab' + (t.action ? ' go' : '')); b.dataset.view = t.id; b.type = 'button';
     b.setAttribute('aria-label', t.label);
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -424,6 +438,7 @@ function switchTab(id) {
   if (b) { b.classList.remove('bump'); void b.offsetWidth; b.classList.add('bump'); }
   render();
   if (id === 'hosts' || id === 'settings') loadHosts();
+  if (id === 'talk') pollCarStatus();
 }
 function paintTabs() {
   let i = 0;
@@ -518,6 +533,11 @@ function render() {
     if (was !== String(totalWaiting) && totalWaiting) { b.classList.remove('pop'); void b.offsetWidth; b.classList.add('pop'); }
   }
   document.title = (totalWaiting ? '(' + totalWaiting + ') ' : '') + 'Shepr';
+  const carOn = !!(q.car && q.car.enabled);
+  if (carOn !== S.carTabsOn) {
+    if (!carOn && S.tab === 'talk') { S.tab = 'waiting'; store.set('shepr.tab', 'waiting'); }
+    buildTabs();
+  }
   paintBanner();
   paintHostbar();
   paintTabs();
@@ -588,12 +608,23 @@ function noDataNode() {
 }
 function paintMain() {
   const m = $('main');
+  if (S.tab === 'talk' && $('talkbox')) {
+    m.classList.remove('radarpage', 'setpage');
+    m.classList.add('talkpage');
+    updateTalkChrome();
+    return;
+  }
   const keep = m.scrollTop;
   m.textContent = '';
   m.classList.toggle('radarpage', S.tab === 'all');   // the radar page is one fixed screen: the numbers on top, the radar filling the rest
   m.classList.toggle('setpage', S.tab === 'settings');   // Settings is one fixed screen too: four sections behind a bar, each fitting without scrolling
+  m.classList.toggle('talkpage', S.tab === 'talk');
   if (S.tab !== 'subs') BUD.fresh = true;   // the Subs page animates in each time you arrive, not on every refresh
   if (!S.q && S.tab !== 'settings') { m.append(noDataNode()); return; }   // never a blank page: say the host could not be reached
+  if (S.tab === 'talk') {
+    paintTalk(m);
+    return;
+  }
   if (S.tab === 'waiting') {
     const w = waiting(), d = finished(), ds = finishedSeen(), sl = sleeping(), wk = working();
     if (S.q && S.q.writes) {   // the one big button: a brand-new project (name, folder, the start command)
@@ -659,7 +690,7 @@ $('refresh').addEventListener('click', () => { fetchQueue(true); if (S.tab === '
     ind.classList.toggle('spin', !!spin);
   };
   m.addEventListener('touchstart', (e) => {
-    y0 = (m.scrollTop <= 0 && !S.sheetOpen && !S.cur && e.touches.length === 1) ? e.touches[0].clientY : null; pull = 0;
+    y0 = (m.scrollTop <= 0 && !S.sheetOpen && !S.cur && S.tab !== 'talk' && e.touches.length === 1) ? e.touches[0].clientY : null; pull = 0;
   }, { passive: true });
   m.addEventListener('touchmove', (e) => {
     if (y0 == null) return;
@@ -1533,6 +1564,12 @@ function setPhones(b) {
   const add = el('div', 'hrow'), am = el('div', 'meta');
   am.append(el('div', 'ttl', 'Pair another phone'), el('div', 'sub', 'On the host run: shepr pair, then tap Scan'));
   add.append(am); b.append(add);
+  if (q && q.car && q.car.active) {
+    const cr = el('div', 'hrow'), cm = el('div', 'meta');
+    cm.append(el('div', 'ttl', 'Car screen'), el('div', 'sub', 'Active \u00b7 ' + (q.car.label || q.car.pane || 'connected')));
+    cr.append(cm, btn('End car session', 'mini-btn bad', endCarSession));
+    b.append(cr);
+  }
   const row = el('div', 'btns'); row.append(btn('Forget this phone…', 'bad', forgetThisPhone)); b.append(row);
 }
 function setAbout(b) {
@@ -1914,6 +1951,11 @@ function commit(plan, goBtn) {
     const fromBox = plan.kind === 'text' || plan.from_box === true;   // words typed in the box that went in as an answer are used up too
     if (fromBox && sentTo) drafts.put(sentTo, '');   // sent: nothing left to keep, even if you have moved on since
     if (S.cur && S.cur.host + '|' + S.cur.pane === sentTo) { S.keybuf = []; paintStage(); if (fromBox) { $('msg').value = ''; autosize(); } }   // a tapped option must not wipe the words you have not sent
+    if (plan.from_talk || (S.tab === 'talk' && plan.kind === 'text')) {
+      S.talkDraft = '';
+      const tb = $('talkbox'); if (tb) tb.value = '';
+      flashTalkSent(plan.talk_label || (plan.target && (plan.target.title || plan.target.pane)) || 'pane');
+    }
     if (plan.kind === 'text') noteSlashUse(plan.target.host, S.lastText);
     notify('Sent to ' + (plan.target.title || plan.target.pane), false);
     setTimeout(loadTail, 1400);
@@ -2937,13 +2979,187 @@ $('pform').addEventListener('submit', async (e) => {
     try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (x) { /* optional */ }
     $('pdonemsg').textContent = 'Paired with ' + res.host;
     $('pdone').hidden = false;
-    setTimeout(() => { $('pair').hidden = true; $('pdone').hidden = true; fetchQueue(true); switchTab('waiting'); }, REDUCED ? 300 : 1700);
+    setTimeout(() => {
+      $('pair').hidden = true; $('pdone').hidden = true;
+      fetchQueue(true).then(() => {
+        if (S.pendingCarApprove) { const cid = S.pendingCarApprove; S.pendingCarApprove = null; openCarApprove(cid); }
+      });
+      switchTab('waiting');
+    }, REDUCED ? 300 : 1700);
   } catch (err) {
     pairErr(err.message);
   } finally {
     $('pgo').disabled = false; $('pgo').textContent = 'Pair';
   }
 });
+
+// ---------------------------------------------------------------------------
+// 11b. Talk section & Car screen approval (opt-in when host configures SHEPR_CAR_SOCK)
+// ---------------------------------------------------------------------------
+function flashTalkSent(lbl) {
+  S.talkFlash = '\u2713 ' + lbl;
+  S.talkFlashUntil = Date.now() + 1600;
+  clearTimeout(S.talkFlashTimer);
+  updateTalkChrome();
+  S.talkFlashTimer = setTimeout(() => { S.talkFlash = ''; S.talkFlashUntil = 0; updateTalkChrome(); }, 1650);
+}
+function updateTalkChrome() {
+  const car = (S.q && S.q.car) || null;
+  const st = $('talkstat'), endBtn = $('talkend'), sendBtn = $('talksend');
+  if (st) {
+    if (car && car.active) {
+      st.textContent = 'Car: ' + (car.label || car.pane || 'connected') + (car.car_online === false ? ' (reconnecting)' : '');
+      st.classList.add('on');
+    } else if (car && !car.relay_connected) {
+      st.textContent = 'Car bridge offline';
+      st.classList.remove('on');
+    } else {
+      st.textContent = 'No car screen';
+      st.classList.remove('on');
+    }
+  }
+  if (endBtn) endBtn.hidden = !(car && car.active);
+  if (sendBtn) {
+    const flashing = S.talkFlash && Date.now() < S.talkFlashUntil;
+    sendBtn.classList.toggle('ok', !!flashing);
+    if (flashing) {
+      sendBtn.disabled = false;
+      sendBtn.textContent = S.talkFlash;
+    } else if (car && car.active && car.pane) {
+      sendBtn.disabled = !!S.talkSending;
+      sendBtn.textContent = S.talkSending ? 'Sending\u2026' : ('SEND \u2192 ' + (car.label || car.pane));
+    } else if (car && car.active) {
+      sendBtn.disabled = true;
+      sendBtn.textContent = 'No active pane';
+    } else {
+      sendBtn.disabled = true;
+      sendBtn.textContent = 'No car screen';
+    }
+  }
+}
+function paintTalk(m) {
+  const head = el('div', 'talkhead'); head.id = 'talkhead';
+  const st = el('span', 'tstat'); st.id = 'talkstat';
+  const endBtn = btn('End car session', 'mini-btn bad', endCarSession); endBtn.id = 'talkend';
+  head.append(st, endBtn);
+  const box = el('textarea', 'talkbox'); box.id = 'talkbox';
+  box.placeholder = 'Dictate or type your message\u2026';
+  box.setAttribute('aria-label', 'Message to send to the pane on the car screen');
+  box.value = S.talkDraft;
+  box.addEventListener('input', () => { S.talkDraft = box.value; });
+  const sendBtn = el('button', 'talksend'); sendBtn.id = 'talksend'; sendBtn.type = 'button';
+  sendBtn.addEventListener('click', sendTalk);
+  m.append(head, box, sendBtn);
+  updateTalkChrome();
+}
+async function sendTalk() {
+  const car = S.q && S.q.car;
+  if (!car || !car.active || !car.pane || S.talkSending) return;
+  const text = S.talkDraft.trim();
+  if (!text) { notify('Dictate or type a message first.', true); return; }
+  const host = car.host || localHost();
+  const pane = car.pane;
+  const lbl = car.label || pane;
+  S.talkSending = true;
+  S.lastText = text;
+  updateTalkChrome();
+  try {
+    const plan = await post('api/send/prepare', { host, pane, kind: 'text', text });
+    plan.kind = plan.kind || 'text';
+    plan.from_talk = true;
+    plan.talk_label = lbl;
+    // Safety floor: never 1-tap an approval or risky command. Normal prompts commit straight away.
+    if (plan.approves || plan.risk) {
+      S.talkSending = false;
+      updateTalkChrome();
+      showPlan(plan);
+      return;
+    }
+    await post('api/send/commit', { nonce: plan.nonce });
+    S.talkDraft = '';
+    const tb = $('talkbox'); if (tb) tb.value = '';
+    noteSlashUse(host, text);
+    flashTalkSent(lbl);
+    fetchQueue(true);
+  } catch (e) {
+    if (SKIPPABLE.indexOf(e.code) >= 0) {
+      openSkipSheet(text, { host, pane });
+    } else {
+      notify(e.message, true);
+    }
+  } finally {
+    S.talkSending = false;
+    updateTalkChrome();
+  }
+}
+function endCarSession() {
+  return post('api/car/end', {}).then((r) => {
+    if (S.q && S.q.car) {
+      S.q.car.active = false; S.q.car.car_online = false; S.q.car.expires = null;
+      if (r && r.status) Object.assign(S.q.car, {
+        active: !!r.status.active, car_online: !!r.status.car_online, expires: r.status.expires || null,
+        pane: r.status.active_pane || null, label: r.status.active_label || null,
+      });
+    }
+    updateTalkChrome();
+    if (S.tab === 'settings') paintMain();
+    notify('Car session ended.', false);
+    fetchQueue(true);
+  }).catch((e) => notify(e.message, true));
+}
+let carPolling = false;
+function pollCarStatus() {
+  if (carPolling || !S.dev || !S.q || !S.q.car || !S.q.car.enabled) return;
+  carPolling = true;
+  api('api/car/status').then((c) => {
+    if (S.q && c) { S.q.car = c; updateTalkChrome(); }
+  }).catch(() => {}).finally(() => { carPolling = false; });
+}
+function openCarApprove(id) {
+  if (!id || !/^[0-9a-f]{32}$/.test(id)) { notify('That is not a valid car login code.', true); return; }
+  const box = el('div');
+  box.append(el('h3', null, 'Approve car screen?'));
+  const sub = el('div', 'sub', 'Checking code with the host\u2026');
+  const codeEl = el('div', 'carcode', '\u2022 \u2022 \u2022 \u2022');
+  const note = el('div', 'sub', 'Read-only terminal view for 24 hours. End it anytime from Talk or Settings.');
+  const go = btn('Approve', 'go', () => {
+    go.disabled = true; go.textContent = 'Approving\u2026';
+    post('api/car/approve', { id }).then(() => {
+      closeSheet();
+      notify('Car screen approved for 24h.', false);
+      fetchQueue(true).then(() => { if (S.q && S.q.car && S.q.car.enabled) switchTab('talk'); });
+    }).catch((e) => {
+      go.disabled = false; go.textContent = 'Approve';
+      notify(e.message, true);
+    });
+  });
+  go.disabled = true;
+  const row = el('div', 'btns');
+  row.append(btn('Cancel', '', closeSheet), go);
+  box.append(sub, codeEl, note, row);
+  openSheet(box);
+  api('api/car/challenge?id=' + encodeURIComponent(id)).then((r) => {
+    if (!r || !r.code) throw new Error('The car login code expired. Reload the car screen.');
+    codeEl.textContent = String(r.code).split('').join(' ');
+    sub.textContent = 'Confirm these 4 letters match the car screen before tapping Approve.';
+    go.disabled = false;
+  }).catch((e) => {
+    codeEl.textContent = 'EXPIRED';
+    sub.textContent = e.message || 'Could not load the car login code.';
+    go.disabled = true;
+  });
+}
+function checkCarApproveHash() {
+  let hash = '';
+  try { hash = decodeURIComponent(location.hash.slice(1)); } catch (e) { hash = ''; }
+  const cm = /^car-approve=([0-9a-f]{32})$/.exec(hash);
+  if (!cm) return false;
+  try { history.replaceState(null, '', location.pathname + location.search); } catch (e) { /* ignore */ }
+  if (!S.dev) { S.pendingCarApprove = cm[1]; return true; }
+  openCarApprove(cm[1]);
+  return true;
+}
+window.addEventListener('hashchange', checkCarApproveHash);
 
 // ---------------------------------------------------------------------------
 // 12. Keyboard: the on-screen keyboard shrinks the VISUAL viewport on iOS but not the layout
@@ -2982,12 +3198,13 @@ function hideSplash(force) {
 splash.addEventListener('pointerdown', () => { splashGone = false; hideSplash(true); });
 
 document.addEventListener('visibilitychange', () => { if (!document.hidden && S.dev) { checkNet(); fetchQueue(true); loadTail(); } });
-let queueTimer = null, tailTimer = null;
+let queueTimer = null, tailTimer = null, carTimer = null;
 function startPolls() {   // Settings > Refresh sets how often the queue and an open session are re-read
-  clearInterval(queueTimer); clearInterval(tailTimer);
+  clearInterval(queueTimer); clearInterval(tailTimer); clearInterval(carTimer);
   const [qms, tms] = REFRESH_MS[prefs.get('refresh')];
   if (qms) queueTimer = setInterval(() => { if (!document.hidden && !S.sheetOpen && S.dev && $('pair').hidden) fetchQueue(false); }, qms);
   if (tms) tailTimer = setInterval(() => { if (S.cur && !S.sheetOpen && !document.hidden) loadTail(); }, tms);
+  carTimer = setInterval(() => { if (S.tab === 'talk' && !document.hidden && !S.sheetOpen && S.dev && $('pair').hidden) pollCarStatus(); }, 2000);
 }
 startPolls();
 
@@ -2998,18 +3215,25 @@ async function boot() {
   let hash = '';
   try { hash = decodeURIComponent(location.hash.slice(1)); } catch (e) { hash = ''; }
   const pm = /^shepr-pair=([A-Za-z0-9-]+)$/.exec(hash);
+  const cm = /^car-approve=([0-9a-f]{32})$/.exec(hash);
   if (pm) {
     try { history.replaceState(null, '', location.pathname + location.search); } catch (e) { /* ignore */ }
     showPair(null, pm[1]);
   } else if (!S.dev) {
+    if (cm) { S.pendingCarApprove = cm[1]; try { history.replaceState(null, '', location.pathname + location.search); } catch (e) { /* ignore */ } }
     showPair(S.hello ? null : 'Cannot reach the host. Is Tailscale on?');
   } else {
     if (S.hello) await fetchQueue(true); else { fetchQueue(true); paintMain(); }   // host unreachable: show that now, keep trying behind it
-    // A link like #gus/w4E:p1 opens that session directly.
-    const m = hash.match(/^(.+)\/(w[0-9A-Za-z]+:p[0-9A-Za-z]+)$/);
-    if (m) openDetail(m[1], m[2], 'all');
+    if (cm) {
+      try { history.replaceState(null, '', location.pathname + location.search); } catch (e) { /* ignore */ }
+      openCarApprove(cm[1]);
+    } else {
+      // A link like #gus/w4E:p1 opens that session directly.
+      const m = hash.match(/^(.+)\/(w[0-9A-Za-z]+:p[0-9A-Za-z]+)$/);
+      if (m) openDetail(m[1], m[2], 'all');
+    }
   }
   hideSplash(false);
 }
 boot();
-window.shepr = { openBurn, ACT, BURN, isQuiet, fmtTok, awayWords, checkAway, noteLook, openActivity, openChanges, burnCard, fetchBurn, loadActivity, safeRender, S, ping, fetchQueue, standalone, signHeaders, renderBlocks, appIsStale, BUILD, liveCut, syncHistory, prepareUpload, loadLedger, fmtDur, paceLive, budgetVerdict, drafts, prefs, PREFS, currentModel, seenStore, isSeen, finished, finishedSeen, paintMain, paintHostbar, budgetGuidance, hostRow, paintTailAge, subCard, switchTab, api, openAsleep, openNewProject };
+window.shepr = { openBurn, ACT, BURN, isQuiet, fmtTok, awayWords, checkAway, noteLook, openActivity, openChanges, burnCard, fetchBurn, loadActivity, safeRender, S, ping, fetchQueue, standalone, signHeaders, renderBlocks, appIsStale, BUILD, liveCut, syncHistory, prepareUpload, loadLedger, fmtDur, paceLive, budgetVerdict, drafts, prefs, PREFS, currentModel, seenStore, isSeen, finished, finishedSeen, paintMain, paintHostbar, budgetGuidance, hostRow, paintTailAge, subCard, switchTab, api, openAsleep, openNewProject, openCarApprove, endCarSession, sendTalk, pollCarStatus };

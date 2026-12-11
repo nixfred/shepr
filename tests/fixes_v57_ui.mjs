@@ -82,7 +82,7 @@ try {
   // Pair the browser
   await page.click('#pcode'); await page.fill('#pcodein', code.toLowerCase().replace(/-/g, '')); await page.fill('#pname', 'v57Test'); await page.click('#pgo');
   await page.waitForSelector('#pdone:not([hidden])', { timeout: 15000 });
-  await page.waitForFunction(() => window.shepr && window.shepr.S.q && window.shepr.BUILD === 'v57', null, { timeout: 20000 });
+  await page.waitForFunction(() => window.shepr && window.shepr.S.q && /^v\d+$/.test(window.shepr.BUILD), null, { timeout: 20000 });
   await page.waitForSelector('#splash', { state: 'detached', timeout: 12000 }).catch(() => {});
 
   // ---- WEB-03 & WEB-04: SW normalizes /api/queue?fresh=1 cache and does not serve index.html for failed non-navigate assets
@@ -97,12 +97,13 @@ try {
   await page.waitForFunction(() => window.shepr && window.shepr.S.q, null, { timeout: 20000 });
   const swRes = await page.evaluate(async () => {
     const keys = await caches.keys();
-    const hasV57 = keys.includes('shepr-v57');
-    const c = hasV57 ? await caches.open('shepr-v57') : null;
+    const cname = 'shepr-' + window.shepr.BUILD;
+    const hasCur = keys.includes(cname);
+    const c = hasCur ? await caches.open(cname) : null;
     const hit = c ? await c.match('/api/queue') : null;
-    return { hasV57, hasNormalizedQueue: !!hit };
+    return { hasCur, hasNormalizedQueue: !!hit };
   });
-  check('WEB-03: sw.js v57 caches /api/queue?fresh=1 under normalized /api/queue key', swRes.hasV57 && swRes.hasNormalizedQueue);
+  check('WEB-03: sw.js caches /api/queue?fresh=1 under normalized /api/queue key', swRes.hasCur && swRes.hasNormalizedQueue);
   await ctx.setOffline(true);
   const offlineRes = await page.evaluate(async () => {
     const q = await fetch('/api/queue').then((r) => r.json()).catch(() => null);

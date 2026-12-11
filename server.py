@@ -35,6 +35,7 @@ import functools
 import glob
 import hashlib
 import hmac
+import http.client
 import io
 import ipaddress
 import json
@@ -4015,6 +4016,93 @@ def prune_uploads(keep=None):
             pass
 
 
+CAR_SOCK = os.environ.get("SHEPR_CAR_SOCK", "").strip()   # optional owner-only Unix socket of the car-viewer bridge (unset on normal installs)
+CAR_ID_RE = re.compile(r"^[a-f0-9]{32}$")
+
+
+class _UnixHTTP(http.client.HTTPConnection):
+    def __init__(self, sock_path, timeout=4.0):
+        super().__init__("localhost", timeout=timeout)
+        self._sock_path = sock_path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self._sock_path)
+
+
+def _car_call(method, path, body=None, timeout=4.5):
+    """Talk to the local car-viewer bridge over its 0600 Unix socket. Raises HerdrError on failure."""
+    if not CAR_SOCK:
+        raise HerdrError("not_configured", "car screen bridge is not enabled on this host")
+    try:
+        conn = _UnixHTTP(CAR_SOCK, timeout=timeout)
+        try:
+            data = json.dumps(body).encode("utf-8") if body is not None else None
+            hdrs = {"Content-Type": "application/json"} if data is not None else {}
+            conn.request(method, path, body=data, headers=hdrs)
+            resp = conn.getresponse()
+            raw = resp.read(65536)
+        finally:
+            conn.close()
+    except OSError as e:
+        raise HerdrError("car_offline", f"car screen bridge is not reachable ({e})")
+    try:
+        parsed = json.loads(raw.decode("utf-8", "replace")) if raw else {}
+    except ValueError:
+        raise HerdrError("car_offline", "car screen bridge returned invalid JSON")
+    if resp.status >= 400:
+        raise HerdrError(str(parsed.get("error") or "car_error"), str(parsed.get("message") or f"car bridge HTTP {resp.status}"))
+    return parsed
+
+
+def car_status_view():
+    """Lightweight status for the phone's Talk section. Never raises when the bridge is down."""
+    if not CAR_SOCK:
+        return None
+    try:
+        d = _car_call("GET", "/status", timeout=1.5)
+        return {
+            "enabled": True,
+            "relay_connected": bool(d.get("relay_connected")),
+            "active": bool(d.get("active")),
+            "car_online": bool(d.get("car_online")),
+            "expires": d.get("expires"),
+            "pane": d.get("active_pane"),
+            "label": d.get("active_label"),
+            "project": d.get("active_project"),
+            "status": d.get("active_status"),
+            "host": d.get("host") or LOCAL,
+        }
+    except HerdrError:
+        return {"enabled": True, "relay_connected": False, "active": False, "car_online": False,
+                "expires": None, "pane": None, "label": None, "project": None, "status": None, "host": LOCAL}
+
+
+def car_challenge_view(cid):
+    if not isinstance(cid, str) or not CAR_ID_RE.match(cid):
+        raise HerdrError("bad_request", "that is not a valid car login code")
+    return _car_call("GET", f"/challenge?id={cid}", timeout=5.0)
+
+
+def car_approve(cid, who):
+    if READONLY:
+        raise HerdrError("read_only", "this server is read-only (SHEPR_READONLY=1)")
+    if not isinstance(cid, str) or not CAR_ID_RE.match(cid):
+        raise HerdrError("bad_request", "that is not a valid car login code")
+    res = _car_call("POST", "/approve", {"id": cid, "approved_by": str(who or "iPhone")[:48]}, timeout=5.0)
+    audit({"host": LOCAL, "pane": "", "kind": "car_approve", "steps": [{"op": "car_approve", "id": cid[:8]}]}, True, "")
+    return res
+
+
+def car_end():
+    if READONLY:
+        raise HerdrError("read_only", "this server is read-only (SHEPR_READONLY=1)")
+    res = _car_call("POST", "/revoke", {}, timeout=5.0)
+    audit({"host": LOCAL, "pane": "", "kind": "car_end", "steps": [{"op": "car_end"}]}, True, "")
+    return res
+
+
 def save_upload(raw, ext, device):
     """Validate and store one upload. Returns {"path", "bytes", "kind"}."""
     if READONLY:
@@ -4784,7 +4872,21 @@ class Handler(SimpleHTTPRequestHandler):
                     out["pushed"] = {"why": last["why"], "at": last["at"]}
                 with LOCK:
                     out["push_on"] = viewer in PUSH
+                car = car_status_view()
+                if car is not None:
+                    out["car"] = car
                 return self.json_out(200, out)
+            if not post and u.path == "/api/car/status":
+                car = car_status_view()
+                if car is None:
+                    raise HerdrError("not_configured", "car screen bridge is not enabled on this host")
+                return self.json_out(200, car)
+            if not post and u.path == "/api/car/challenge":
+                return self.json_out(200, car_challenge_view(q.get("id", "")))
+            if post and u.path == "/api/car/approve":
+                return self.json_out(200, car_approve(body.get("id", ""), vname))
+            if post and u.path == "/api/car/end":
+                return self.json_out(200, car_end())
             if not post and u.path == "/api/pane":
                 host = need_host(q.get("host", ""))
                 pane = q.get("pane", "")

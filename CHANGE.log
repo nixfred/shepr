@@ -1,6 +1,16 @@
 Shepr change log. Newest first.
 Every outside contribution is listed with the contributor's GitHub profile and, when one could be verified, their X profile.
 
+2026-12-10  server+app  v58: Opt-in Talk section and QR car-screen approval bridge (`SHEPR_CAR_SOCK`)
+  - Added opt-in Unix-socket car-screen bridge support in `server.py` (`SHEPR_CAR_SOCK`): when unset, Shepr behaves identically with 5 tabs and
+    zero car endpoints exposed in `/api/queue`. When set, adds signed `GET /api/car/status`, `GET /api/car/challenge`, `POST /api/car/approve`,
+    and `POST /api/car/end` (all enforcing device signatures, `READONLY` guards, and audit logging).
+  - Added `"Talk"` section in `app.js` / `app.css` (shown only when `SHEPR_CAR_SOCK` is configured): Law 17 zero-scroll portrait layout with
+    top-2/3 large dictation textarea and bottom-1/3 `"SEND → <pane>"` button (or disabled gray `"No car screen"` when no session is active),
+    using Shepr's `prepare`/`commit` pipeline while preserving the confirm/skip sheets whenever a pane is blocked, risky, or asks for approval.
+  - Added `#car-approve=<32hex>` QR deep-link flow showing the 4-letter verification code fetched live over the host bridge before approving
+    a 24-hour read-only car screen session, plus `"End car session"` controls in Talk and Settings > Phones.
+
 2026-12-10  server+app+plugin+ios  v57: 5-agent top-to-bottom bug hunt, security hardening, send-safety & Law 17 fixes
   Checked GitHub and Forgejo for open PRs/issues (none open), then ran a full codebase audit across 5 specialized domains
       (backend security & HTTP/tailnet, agent state machine & confirm-first safety, watch/usage/live, web PWA/SW/CSS, QML bar plugin & iOS Swift).
