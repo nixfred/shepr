@@ -1087,6 +1087,44 @@ def _poll_tmux(host, now):
     return host, agents, ws, None
 
 
+_MAIN_STATUS_ORDER = {"blocked": 0, "done": 1, "working": 2, "idle": 3, "unknown": 4}
+
+
+def select_main_agents(agents, ws_active_tab):
+    """Collapse multi-tab/sub-pane herdr workspaces down to one main agent pane per workspace.
+    Only collapses workspaces present in ws_active_tab (real herdr workspace.list with active_tab_id)
+    whose agents carry tab_id. Priority: blocked > active_tab_id > focused > status > seq > pane_id."""
+    if not ws_active_tab:
+        return agents
+    by_ws, order = {}, []
+    for a in agents:
+        wid = a.get("workspace_id")
+        if wid and wid in ws_active_tab and a.get("tab_id"):
+            if wid not in by_ws:
+                by_ws[wid] = []
+                order.append(("_ws_", wid))
+            by_ws[wid].append(a)
+        else:
+            order.append(("_one_", a))
+    picked = []
+    for kind, val in order:
+        if kind == "_one_":
+            picked.append(val)
+            continue
+        active_tab = ws_active_tab.get(val)
+        group = by_ws[val]
+        group.sort(key=lambda a: (
+            0 if a.get("agent_status") == "blocked" else 1,
+            0 if (active_tab and a.get("tab_id") == active_tab) else 1,
+            0 if a.get("focused") else 1,
+            _MAIN_STATUS_ORDER.get(a.get("agent_status"), 4),
+            -(a.get("state_change_seq") or 0),
+            a.get("pane_id") or "",
+        ))
+        picked.append(group[0])
+    return picked
+
+
 def _poll_host(host):
     now = time.time()
     if isinstance(host["machine"], TmuxTarget):
@@ -1124,9 +1162,11 @@ def _poll_host(host):
     try:
         wlist = run_herdr(host["machine"], ["workspace", "list"], timeout=9)["result"]["workspaces"]
         ws = {w["workspace_id"]: w.get("label") for w in wlist}
+        ws_active_tab = {w["workspace_id"]: w.get("active_tab_id") for w in wlist if isinstance(w, dict) and w.get("active_tab_id")}
         ASLEEP_N[host["id"]] = sum(1 for w in wlist if isinstance(w, dict) and w.get("agent_status") == "unknown")
     except (HerdrError, KeyError, TypeError):
-        ws = {}
+        ws, ws_active_tab = {}, {}
+    agents = select_main_agents(agents, ws_active_tab)
     with LOCK:
         note_seen(host, agents, now, ws)
         if host["kind"] == "local":

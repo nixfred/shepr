@@ -1,6 +1,12 @@
 Shepr change log. Newest first.
 Every outside contribution is listed with the contributor's GitHub profile and, when one could be verified, their X profile.
 
+2026-12-11  server+app  v62: One main pane per Herdr workspace in Shepr Queue & Radar
+  - Added `select_main_agents()` in `server.py` so multi-tab Herdr workspaces (e.g. a project with 2-3 open sub-tabs) collapse to one clean
+    main entry per workspace in Shepr Queue, Radar, and counts, matching the Herdr sidebar and car viewer 1-for-1.
+  - Priority inside each workspace: `blocked` (never hides a waiting question even in a sub-tab) > workspace `active_tab_id` > `focused` >
+    status priority > highest `state_change_seq`.
+
 2026-12-11  server+app  v61: Swipe left/right on phone Talk tab to switch projects on both phone and car screen
   - Added signed `POST /api/car/select` in `server.py` forwarding `{ dir: 1 | -1 }` or `{ pane }` to the car bridge and returning the updated
     car status immediately.

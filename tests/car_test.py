@@ -247,6 +247,20 @@ try:
         finally:
             srv.need_host, srv.get_agent, srv.read_tail = orig_need, orig_get, orig_tail
 
+        # select_main_agents collapses multi-tab workspaces to one main pane while elevating blocked sub-tabs
+        collapsed = srv.select_main_agents(
+            [
+                {"pane_id": "wAN:p1", "workspace_id": "wAN", "tab_id": "wAN:t1", "agent_status": "done", "state_change_seq": 143},
+                {"pane_id": "wAN:p2", "workspace_id": "wAN", "tab_id": "wAN:t2", "agent_status": "idle", "state_change_seq": 15},
+                {"pane_id": "wAN:p3", "workspace_id": "wAN", "tab_id": "wAN:t3", "agent_status": "idle", "state_change_seq": 863},
+                {"pane_id": "wAZ:p1", "workspace_id": "wAZ", "tab_id": "wAZ:t1", "agent_status": "idle", "state_change_seq": 28},
+                {"pane_id": "wAZ:p3", "workspace_id": "wAZ", "tab_id": "wAZ:t3", "agent_status": "blocked", "state_change_seq": 29},
+            ],
+            {"wAN": "wAN:t3", "wAZ": "wAZ:t1"},
+        )
+        check("select_main_agents collapses 5 sub-tab panes across 2 workspaces to 2 main panes",
+              [a["pane_id"] for a in collapsed] == ["wAN:p3", "wAZ:p3"])
+
         # Bridge down gracefully degrades car_status_view without raising
         srv.CAR_SOCK = os.path.join(tmp, "missing.sock")
         st4 = srv.car_status_view()
