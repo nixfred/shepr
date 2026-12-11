@@ -77,7 +77,9 @@ try:
             body = json.loads(self.rfile.read(ln).decode("utf-8") or "{}") if ln else {}
             if self.path == "/approve":
                 cid = body.get("id", "")
-                if cid not in state["challenges"]:
+                code = (body.get("code") or "").upper()
+                matched = cid in state["challenges"] or any(v["code"] == code for v in state["challenges"].values())
+                if not matched:
                     self._send(404, {"error": "expired", "message": "Login code expired"})
                     return
                 state["active"] = True
@@ -88,6 +90,7 @@ try:
                 state["active_project"] = "shepr"
                 state["active_status"] = "idle"
                 state["approved_by"] = body.get("approved_by")
+                state["last_approve_body"] = body
                 self._send(200, {"ok": True, "expires": state["expires"]})
                 return
             if self.path == "/revoke":
@@ -148,11 +151,64 @@ try:
         st2 = srv.car_status_view()
         check("car_status_view reflects active pane after approve", st2["active"] is True and st2["pane"] == "w1:p1" and st2["label"] == "Shepr")
 
+        # Approve by 4-letter code directly
+        ap_code = srv.car_approve("", "Test iPhone", code="k7qm")
+        check("car_approve by 4-letter code succeeds", ap_code["ok"] is True and state["last_approve_body"].get("code") == "K7QM")
+        try:
+            srv.car_approve("", "Test iPhone", code="12")
+            bad_code_rej = False
+        except srv.HerdrError as e:
+            bad_code_rej = e.code == "bad_request"
+        check("car_approve rejects malformed 4-letter code", bad_code_rej)
+
         # End revokes session and clears active
         ed = srv.car_end()
         check("car_end revokes active session", ed["ok"] is True and state["revokes"] == 1)
         st3 = srv.car_status_view()
         check("car_status_view shows inactive after car_end", st3["active"] is False and st3["pane"] is None)
+
+        # Tailscale-node same-device auto-rebind security & cap tests
+        import hashlib, time
+        srv.OWNER["login"] = "owner@example.com"
+        def mk_jwk(k):
+            x, y = srv._mul(k, srv._G)
+            return {"kty": "EC", "crv": "P-256", "x": srv.b64u(x.to_bytes(32, "big")), "y": srv.b64u(y.to_bytes(32, "big"))}
+        phone_who = {"login": "owner@example.com", "node": "iphone", "stable_id": "nodeIPHONE123", "tagged": False}
+        other_who = {"login": "owner@example.com", "node": "ipad", "stable_id": "nodeIPAD999", "tagged": False}
+        stranger_who = {"login": "evil@example.com", "node": "iphone", "stable_id": "nodeIPHONE123", "tagged": False}
+        tagged_who = {"login": "owner@example.com", "node": "iphone", "stable_id": "nodeIPHONE123", "tagged": True}
+
+        check("rebind: refused before node has ever paired", not srv.can_rebind_who(phone_who))
+        try:
+            srv.do_rebind({"jwk": mk_jwk(101), "name": "Safari"}, "ua", phone_who)
+            refused_unpaired = False
+        except srv.HerdrError as e:
+            refused_unpaired = e.code == "rebind_refused"
+        check("rebind: do_rebind raises rebind_refused for unpaired node", refused_unpaired)
+
+        # Pair primary key on phone_who -> stamps ts_node
+        pcode = "ABCD-EFGH-JKLM"
+        srv.write_pairing({"hash": hashlib.sha256(srv.norm_code(pcode).encode()).hexdigest(), "expires": time.time() + 60, "used_by": None})
+        primary = srv.do_pair({"code": pcode, "jwk": mk_jwk(102), "name": "Spike"}, "ua", who=phone_who)
+        primary_id = primary["device"]
+        check("pair: stamps ts_node on primary device", srv.devices()[primary_id].get("ts_node") == "nodeIPHONE123")
+        check("rebind: allowed for same owner physical node", srv.can_rebind_who(phone_who))
+        check("rebind: refused for different physical node", not srv.can_rebind_who(other_who))
+        check("rebind: refused for non-owner login", not srv.can_rebind_who(stranger_who))
+        check("rebind: refused for tagged node", not srv.can_rebind_who(tagged_who))
+        check("rebind: refused for loopback (who=None)", not srv.can_rebind_who(None))
+
+        # 5 consecutive auto-rebinds stay capped at REBIND_KEEP_PER_NODE=3 and never evict primary
+        for k in (103, 104, 105, 106, 107):
+            srv.do_rebind({"jwk": mk_jwk(k), "name": f"Safari-{k}"}, "ua", phone_who)
+        devs_now = srv.devices()
+        rebounds = [d for d in devs_now.values() if d.get("ts_node") == "nodeIPHONE123" and d.get("rebound")]
+        check("rebind: caps rebound keys per node to 3 and preserves primary key",
+              primary_id in devs_now and len(rebounds) == srv.REBIND_KEEP_PER_NODE)
+
+        # Revoking all entries for nodeIPHONE123 immediately disables rebind
+        srv.mutate_devices(lambda ds: [ds.pop(k) for k in list(ds) if ds[k].get("ts_node") == "nodeIPHONE123"])
+        check("rebind: immediately disabled after node devices are revoked", not srv.can_rebind_who(phone_who))
 
         # Bridge down gracefully degrades car_status_view without raising
         srv.CAR_SOCK = os.path.join(tmp, "missing.sock")

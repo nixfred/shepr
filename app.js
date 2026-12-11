@@ -8,7 +8,7 @@
      3. No timer, retry or "auto" anything ever sends. A failed send is reported, never repeated.
      4. The private key never leaves the phone: it is generated non-extractable and only signs. */
 'use strict';
-const BUILD = 'v58';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
+const BUILD = 'v59';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
 
 // ---------------------------------------------------------------------------
 // 1. Service worker. Without this, a dead tailnet shows Safari's error page and
@@ -137,6 +137,7 @@ const S = {
   talkFlashUntil: 0,
   talkFlashTimer: null,
   pendingCarApprove: null,
+  rebindTried: false,
 };
 if (S.tab === 'go') S.tab = 'waiting';
 if (S.tab === 'keys') S.tab = 'settings';   // the Keys tab is now Settings
@@ -217,8 +218,13 @@ async function api(path, opts) {
       await syncClock();
       return api(path, Object.assign({}, opts, { retried: true }));
     }
-    if (!opts.public && AUTH_CODES.indexOf(e.code) >= 0) showPair(e.code === 'unknown_device'
-      ? 'This phone is not authorised on the host any more. Pair it again.' : null);
+    if (!opts.public && AUTH_CODES.indexOf(e.code) >= 0) {
+      if (method === 'GET' && !opts.rebound && S.hello && S.hello.can_rebind && await tryAutoRebind()) {
+        return api(path, Object.assign({}, opts, { rebound: true }));
+      }
+      showPair(e.code === 'unknown_device'
+        ? 'This phone is not authorised on the host any more. Pair it again.' : null);
+    }
     throw e;
   }
   return j;
@@ -2993,6 +2999,27 @@ $('pform').addEventListener('submit', async (e) => {
   }
 });
 
+async function tryAutoRebind() {
+  if (S.rebindTried || !(S.hello && S.hello.can_rebind)) return false;
+  if (!(window.crypto && crypto.subtle)) return false;
+  S.rebindTried = true;
+  try {
+    const k = await newKey();
+    const name = defaultName();
+    const res = await api('api/pair/rebind', {
+      method: 'POST', public: true,
+      headers: { 'Content-Type': 'application/json', 'X-Shepr': '1' },
+      body: JSON.stringify({ jwk: k.jwk, name }),
+    });
+    S.dev = { id: res.device, key: k.key, jwk: k.jwk, name, host: res.host };
+    try { await saveDevice(S.dev); } catch (e) { /* Private mode: keep in memory for this session */ }
+    try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) { /* optional */ }
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 11b. Talk section & Car screen approval (opt-in when host configures SHEPR_CAR_SOCK)
 // ---------------------------------------------------------------------------
@@ -3005,7 +3032,7 @@ function flashTalkSent(lbl) {
 }
 function updateTalkChrome() {
   const car = (S.q && S.q.car) || null;
-  const st = $('talkstat'), endBtn = $('talkend'), sendBtn = $('talksend');
+  const st = $('talkstat'), endBtn = $('talkend'), sendBtn = $('talksend'), pairBar = $('talkpair');
   if (st) {
     if (car && car.active) {
       st.textContent = 'Car: ' + (car.label || car.pane || 'connected') + (car.car_online === false ? ' (reconnecting)' : '');
@@ -3019,6 +3046,7 @@ function updateTalkChrome() {
     }
   }
   if (endBtn) endBtn.hidden = !(car && car.active);
+  if (pairBar) pairBar.hidden = !!(car && car.active) || !(car && car.relay_connected);
   if (sendBtn) {
     const flashing = S.talkFlash && Date.now() < S.talkFlashUntil;
     sendBtn.classList.toggle('ok', !!flashing);
@@ -3037,11 +3065,87 @@ function updateTalkChrome() {
     }
   }
 }
+function parseCarApproveUrl(t) {
+  try {
+    const u = new URL(String(t || '').trim());
+    const m = /^#?car-approve=([0-9a-f]{32})$/.exec(u.hash || '');
+    return m ? m[1] : null;
+  } catch (e) { return null; }
+}
+function openCarQrScanner() {
+  let alive = true, stream = null, raf = null;
+  const stop = () => {
+    alive = false; clearTimeout(raf);
+    if (stream) { stream.getTracks().forEach((tr) => tr.stop()); stream = null; }
+  };
+  const box = el('div');
+  box.append(el('h3', null, 'Scan car QR'));
+  const msg = el('div', 'sub', 'Starting the camera\u2026');
+  const vid = el('video', 'carscan-v'); vid.playsInline = true; vid.muted = true;
+  const row = el('div', 'btns'); row.append(btn('Cancel', '', closeSheet));
+  box.append(msg, vid, row);
+  openSheet(box, stop);
+  (async () => {
+    try {
+      const s = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } }, audio: false });
+      if (!alive) { s.getTracks().forEach((tr) => tr.stop()); return; }
+      stream = s; vid.srcObject = s;
+      try { await vid.play(); } catch (e) { /* ignore */ }
+      const det = 'BarcodeDetector' in window ? new BarcodeDetector({ formats: ['qr_code'] }) : null;
+      if (!det) await loadScript('vendor/jsQR.js');
+      if (!alive) return;
+      msg.textContent = 'Point at the QR on the car screen';
+      const cv = document.createElement('canvas'), cx = cv.getContext('2d', { willReadFrequently: true });
+      const tick = async () => {
+        if (!alive) return;
+        if (vid.readyState >= 2 && vid.videoWidth) {
+          const w = Math.min(640, vid.videoWidth), h = Math.round(w * vid.videoHeight / vid.videoWidth);
+          cv.width = w; cv.height = h; cx.drawImage(vid, 0, 0, w, h);
+          let text = null;
+          try {
+            if (det) { const r = await det.detect(cv); text = r[0] && r[0].rawValue; }
+            else { const r = window.jsQR(cx.getImageData(0, 0, w, h).data, w, h, { inversionAttempts: 'dontInvert' }); text = r && r.data; }
+          } catch (e) { /* retry next frame */ }
+          if (text) {
+            const cid = parseCarApproveUrl(text);
+            if (cid) { closeSheet(); openCarApprove(cid); return; }
+            msg.textContent = 'That QR is not a car screen login code.';
+          }
+        }
+        raf = setTimeout(tick, 120);
+      };
+      tick();
+    } catch (e) {
+      if (!alive) return;
+      msg.textContent = 'Camera unavailable (' + (e.name || 'error') + '). Type the 4 letters instead.';
+    }
+  })();
+}
 function paintTalk(m) {
   const head = el('div', 'talkhead'); head.id = 'talkhead';
   const st = el('span', 'tstat'); st.id = 'talkstat';
   const endBtn = btn('End car session', 'mini-btn bad', endCarSession); endBtn.id = 'talkend';
   head.append(st, endBtn);
+  const pairBar = el('form', 'talkpair'); pairBar.id = 'talkpair';
+  const cin = el('input', 'carcodein'); cin.id = 'carcodein'; cin.maxLength = 4;
+  cin.autocomplete = 'off'; cin.autocorrect = 'off'; cin.autocapitalize = 'characters'; cin.spellcheck = false;
+  cin.placeholder = '4-LETTER CODE'; cin.setAttribute('aria-label', '4-letter code shown on car screen');
+  cin.addEventListener('input', () => { cin.value = cin.value.toUpperCase().replace(/[^A-Z2-9]/g, '').slice(0, 4); });
+  const cgo = el('button', 'mini-btn on', 'Connect'); cgo.id = 'carcodego'; cgo.type = 'submit';
+  const cscan = btn('Scan QR', 'mini-btn', openCarQrScanner); cscan.id = 'carscan';
+  pairBar.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const code = cin.value.toUpperCase().replace(/[^A-Z2-9]/g, '');
+    if (code.length !== 4) { notify('Enter the 4 letters shown on the car screen.', true); return; }
+    cgo.disabled = true; cgo.textContent = '\u2026';
+    post('api/car/approve', { code }).then(() => {
+      cin.value = '';
+      notify('Car screen approved for 24h.', false);
+      pollCarStatus(); fetchQueue(true);
+    }).catch((err) => notify(err.message, true))
+      .finally(() => { cgo.disabled = false; cgo.textContent = 'Connect'; });
+  });
+  pairBar.append(cin, cgo, cscan);
   const box = el('textarea', 'talkbox'); box.id = 'talkbox';
   box.placeholder = 'Dictate or type your message\u2026';
   box.setAttribute('aria-label', 'Message to send to the pane on the car screen');
@@ -3049,7 +3153,7 @@ function paintTalk(m) {
   box.addEventListener('input', () => { S.talkDraft = box.value; });
   const sendBtn = el('button', 'talksend'); sendBtn.id = 'talksend'; sendBtn.type = 'button';
   sendBtn.addEventListener('click', sendTalk);
-  m.append(head, box, sendBtn);
+  m.append(head, pairBar, box, sendBtn);
   updateTalkChrome();
 }
 async function sendTalk() {
@@ -3212,6 +3316,9 @@ async function boot() {
   buildTabs();
   try { await syncClock(); } catch (e) { setOnline(false); }
   try { S.dev = await loadDevice(); } catch (e) { S.dev = null; }
+  if (!S.dev && S.hello && S.hello.can_rebind) {
+    await tryAutoRebind();
+  }
   let hash = '';
   try { hash = decodeURIComponent(location.hash.slice(1)); } catch (e) { hash = ''; }
   const pm = /^shepr-pair=([A-Za-z0-9-]+)$/.exec(hash);

@@ -1,6 +1,16 @@
 Shepr change log. Newest first.
 Every outside contribution is listed with the contributor's GitHub profile and, when one could be verified, their X profile.
 
+2026-12-10  server+app  v59: Persistent Tailscale-node pairing across iOS storage containers + in-app Talk car connect
+  - Fixed iOS re-pairing loop across storage containers (Home Screen PWA vs Mobile Safari opened by Camera QR vs Code Scanner vs ITP wipes):
+    `ts_whois` now records Tailscale `Node.StableID` (`ts_node`) on paired devices in `devices.json`. When a verified direct `--tailnet`
+    owner connection arrives from that same already-paired physical Tailscale node with an empty IndexedDB, `GET /api/hello` advertises
+    `can_rebind: true` and `app.js` silently binds a fresh non-extractable ECDSA P-256 key via `POST /api/pair/rebind` (rate-limited to
+    12/hr, capped at 3 auto-rebound keys per node, never touching manually paired primary keys, immediately disabled if the node is revoked).
+  - Logged `AUTH_ERR` rejections cleanly to stderr so auth failures are visible in the host journal.
+  - Added direct 4-letter car code entry (`Connect`) and in-app camera QR scanner (`Scan QR`) inside the Talk tab when no car screen is
+    active, so car sessions can be approved without leaving the Home Screen PWA.
+
 2026-12-10  server+app  v58: Opt-in Talk section and QR car-screen approval bridge (`SHEPR_CAR_SOCK`)
   - Added opt-in Unix-socket car-screen bridge support in `server.py` (`SHEPR_CAR_SOCK`): when unset, Shepr behaves identically with 5 tabs and
     zero car endpoints exposed in `/api/queue`. When set, adds signed `GET /api/car/status`, `GET /api/car/challenge`, `POST /api/car/approve`,

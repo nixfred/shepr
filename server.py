@@ -1996,8 +1996,11 @@ DEVICES = {}
 _dev_stamp = [None]
 NONCES = {}
 PAIR_FAILS = []
+REBIND_RATE = {}   # stable_id -> [timestamps]
+REBIND_MAX_PER_HOUR = 12
+REBIND_KEEP_PER_NODE = 3
 AUTH_ERR = {"unpaired": 401, "unknown_device": 401, "bad_signature": 401, "stale": 401, "replay": 401,
-            "bad_code": 403, "slow_down": 429}
+            "bad_code": 403, "rebind_refused": 403, "slow_down": 429}
 HTTP_STATUS = {"moved_on": 409, "expired": 410, "read_only": 403, "bad_host": 404,
                "agent_not_found": 404, "pane_not_found": 404}   # a pane herdr no longer has is gone, not a bad request
 UPSTREAM_ERR = {"timeout", "error", "bad_json", "no_herdr", "agent_blocked", "agent_not_ready"}
@@ -2121,7 +2124,7 @@ def precheck_request(headers):
     return dev, d, ts, nonce, sigb
 
 
-def verify_request(headers, method, target, body):
+def verify_request(headers, method, target, body, who=None):
     """Every /api call except hello and pair carries a signature from an authorized device."""
     dev, d, ts, nonce, sigb = precheck_request(headers)
     msg = f"{ts}\n{nonce}\n{method}\n{target}\n{hashlib.sha256(body).hexdigest()}".encode()
@@ -2135,11 +2138,17 @@ def verify_request(headers, method, target, body):
         if nonce in NONCES:
             raise HerdrError("replay", "that request was already seen")
         NONCES[nonce] = now + 300
-    if now - (d.get("last_seen") or 0) > 60:
+    sid = str(who.get("stable_id") or "").strip() if (who and is_owner(who)) else ""
+    need_stamp = bool(sid) and d.get("ts_node") != sid
+    if need_stamp or now - (d.get("last_seen") or 0) > 60:
         def touch(devs):
             if dev not in devs:   # revoked while this request was being verified
                 raise HerdrError("unknown_device", "this device is not authorized here (revoked, or never paired)")
             devs[dev]["last_seen"] = int(now)
+            if sid:
+                devs[dev]["ts_node"] = sid
+                if who.get("node"):
+                    devs[dev]["ts_name"] = who["node"]
         try:
             mutate_devices(touch)
         except OSError:
@@ -2176,24 +2185,42 @@ def write_pairing(d):
     os.replace(tmp, pairing_path())
 
 
-def do_pair(body, ua):
-    now = time.time()
-    with LOCK:
-        PAIR_FAILS[:] = [t for t in PAIR_FAILS if now - t < 60]
-        if len(PAIR_FAILS) >= 5:
-            raise HerdrError("slow_down", "too many wrong codes: wait a minute and run `shepr pair` again")
-    code = norm_code(body.get("code", ""))
-    jwk = body.get("jwk") or {}
+def _parse_p256_jwk(jwk):
     try:
         if not isinstance(jwk, dict) or jwk.get("kty") != "EC" or jwk.get("crv") != "P-256":
             raise ValueError
         x, y = int.from_bytes(b64u_dec(jwk["x"]), "big"), int.from_bytes(b64u_dec(jwk["y"]), "big")
         if not on_curve(x, y):
             raise ValueError
+        return x, y
     except (ValueError, KeyError, TypeError):
         raise HerdrError("bad_key", "that is not a P-256 public key")
+
+
+def can_rebind_who(who):
+    """True when `who` is a verified direct --tailnet owner peer whose Tailscale StableID already
+    has an authorized (non-revoked) device in devices.json. Lets the same physical iPhone stay
+    paired across iOS storage containers (Home Screen PWA vs Safari vs QR Code Scanner vs ITP)."""
+    if not is_owner(who):
+        return False
+    sid = str(who.get("stable_id") or "").strip()
+    if not sid:
+        return False
+    return any(isinstance(d, dict) and d.get("ts_node") == sid for d in devices().values())
+
+
+def do_pair(body, ua, who=None):
+    now = time.time()
+    with LOCK:
+        PAIR_FAILS[:] = [t for t in PAIR_FAILS if now - t < 60]
+        if len(PAIR_FAILS) >= 5:
+            raise HerdrError("slow_down", "too many wrong codes: wait a minute and run `shepr pair` again")
+    code = norm_code(body.get("code", ""))
+    x, y = _parse_p256_jwk(body.get("jwk") or {})
     name = re.sub(r"[^\w .@'-]", "", str(body.get("name") or "iPhone"))[:40].strip() or "iPhone"
     did = hashlib.sha256(b"\x04" + x.to_bytes(32, "big") + y.to_bytes(32, "big")).hexdigest()[:16]
+    sid = str(who.get("stable_id") or "").strip() if (who and is_owner(who)) else ""
+    tname = (who.get("node") or "") if sid else ""
     # Read, check rate limit, consume and register under ONE lock: concurrent bursts cannot bypass PAIR_FAILS or double-redeem.
     with LOCK, state_lock():
         now = time.time()
@@ -2206,12 +2233,56 @@ def do_pair(body, ua):
         if not good:
             PAIR_FAILS.append(now)
             raise HerdrError("bad_code", "that code is wrong, used, or expired: run `shepr pair` for a fresh QR")
-        _mutate_devices_locked(lambda devs: devs.__setitem__(did, {
-            "name": name, "x": b64u(x.to_bytes(32, "big")), "y": b64u(y.to_bytes(32, "big")),
-            "added": int(now), "last_seen": int(now), "ua": (ua or "")[:160]}))
+        entry = {"name": name, "x": b64u(x.to_bytes(32, "big")), "y": b64u(y.to_bytes(32, "big")),
+                 "added": int(now), "last_seen": int(now), "ua": (ua or "")[:160]}
+        if sid:
+            entry["ts_node"] = sid
+            if tname:
+                entry["ts_name"] = tname
+        _mutate_devices_locked(lambda devs: devs.__setitem__(did, entry))
         pend["used_by"] = did
         write_pairing(pend)
     print(f"shepr: paired {name!r} {fingerprint(x, y)}", file=sys.stderr, flush=True)
+    return {"device": did, "fp": fingerprint(x, y), "host": LOCAL, "t": now}
+
+
+def do_rebind(body, ua, who):
+    """Register a new browser-container key for a physical Tailscale node that is already paired.
+    Only ever allowed on verified direct --tailnet owner connections; revoked nodes are refused."""
+    if not is_owner(who):
+        raise HerdrError("rebind_refused", "automatic re-pairing only works for an already-paired Tailscale device")
+    sid = str(who.get("stable_id") or "").strip()
+    if not sid:
+        raise HerdrError("rebind_refused", "Tailscale node identity is unavailable")
+    x, y = _parse_p256_jwk(body.get("jwk") or {})
+    name = re.sub(r"[^\w .@'-]", "", str(body.get("name") or who.get("node") or "iPhone"))[:40].strip() or "iPhone"
+    did = hashlib.sha256(b"\x04" + x.to_bytes(32, "big") + y.to_bytes(32, "big")).hexdigest()[:16]
+    tname = who.get("node") or ""
+    with LOCK, state_lock():
+        now = time.time()
+        hist = [t for t in REBIND_RATE.get(sid, []) if now - t < 3600]
+        if len(hist) >= REBIND_MAX_PER_HOUR:
+            REBIND_RATE[sid] = hist
+            raise HerdrError("slow_down", "too many automatic re-binds in the last hour; run `shepr pair`")
+        def add_rebind(devs):
+            if not any(isinstance(d, dict) and d.get("ts_node") == sid for d in devs.values()):
+                raise HerdrError("rebind_refused", "this device has no active pairing here: run `shepr pair`")
+            devs[did] = {"name": name, "x": b64u(x.to_bytes(32, "big")), "y": b64u(y.to_bytes(32, "big")),
+                         "added": int(now), "last_seen": int(now), "ua": (ua or "")[:160],
+                         "ts_node": sid, "ts_name": tname, "rebound": True}
+            # Cap ephemeral auto-rebound keys per physical node (never evict manually paired primary keys).
+            extras = sorted(
+                [(k, d.get("last_seen") or d.get("added") or 0) for k, d in devs.items()
+                 if k != did and isinstance(d, dict) and d.get("ts_node") == sid and d.get("rebound")],
+                key=lambda kv: kv[1],
+            )
+            while len(extras) >= REBIND_KEEP_PER_NODE:
+                old_id, _ = extras.pop(0)
+                devs.pop(old_id, None)
+        _mutate_devices_locked(add_rebind)
+        hist.append(now)
+        REBIND_RATE[sid] = hist
+    print(f"shepr: auto-rebound {name!r} on {tname or sid} {fingerprint(x, y)}", file=sys.stderr, flush=True)
     return {"device": did, "fp": fingerprint(x, y), "host": LOCAL, "t": now}
 
 
@@ -4085,13 +4156,27 @@ def car_challenge_view(cid):
     return _car_call("GET", f"/challenge?id={cid}", timeout=5.0)
 
 
-def car_approve(cid, who):
+CAR_CODE_RE = re.compile(r"^[A-Z2-9]{4}$")
+
+
+def car_approve(cid, who, code=None):
     if READONLY:
         raise HerdrError("read_only", "this server is read-only (SHEPR_READONLY=1)")
-    if not isinstance(cid, str) or not CAR_ID_RE.match(cid):
-        raise HerdrError("bad_request", "that is not a valid car login code")
-    res = _car_call("POST", "/approve", {"id": cid, "approved_by": str(who or "iPhone")[:48]}, timeout=5.0)
-    audit({"host": LOCAL, "pane": "", "kind": "car_approve", "steps": [{"op": "car_approve", "id": cid[:8]}]}, True, "")
+    payload = {"approved_by": str(who or "iPhone")[:48]}
+    step = {"op": "car_approve"}
+    if code is not None and str(code).strip():
+        norm = re.sub(r"[^A-Za-z0-9]", "", str(code)).upper()
+        if not CAR_CODE_RE.match(norm):
+            raise HerdrError("bad_request", "enter the 4 letters shown on the car screen")
+        payload["code"] = norm
+        step["code"] = norm
+    else:
+        if not isinstance(cid, str) or not CAR_ID_RE.match(cid):
+            raise HerdrError("bad_request", "that is not a valid car login code")
+        payload["id"] = cid
+        step["id"] = cid[:8]
+    res = _car_call("POST", "/approve", payload, timeout=5.0)
+    audit({"host": LOCAL, "pane": "", "kind": "car_approve", "steps": [step]}, True, "")
     return res
 
 
@@ -4330,7 +4415,11 @@ def ts_whois(ip):
         raise ValueError("whois answered in a shape Shepr does not know")   # nobody is let in on a guess
     login = str(prof.get("LoginName") or "").strip().lower()
     name = re.sub(r"[^\w.@ -]", "", str(node.get("ComputedName") or node.get("Name") or ""))[:64]   # it goes into the journal: no line breaks, no escapes
-    return {"login": login, "node": name, "tagged": bool(node.get("Tags")) or login == "tagged-devices"}
+    stable_id = re.sub(r"[^A-Za-z0-9._-]", "", str(node.get("StableID") or ""))[:64]
+    out = {"login": login, "node": name, "tagged": bool(node.get("Tags")) or login == "tagged-devices"}
+    if stable_id:
+        out["stable_id"] = stable_id
+    return out
 
 
 def owner_login():
@@ -4827,7 +4916,7 @@ class Handler(SimpleHTTPRequestHandler):
         try:
             raw = b""
             if post:
-                if u.path != "/api/pair":   # pairing is the one write a not-yet-paired phone may make
+                if u.path not in ("/api/pair", "/api/pair/rebind"):   # pairing/rebind are the writes a not-yet-paired browser container may make
                     precheck_request(self.headers)   # anyone else is turned away before a byte of body is read
                 n = declared_body(self.headers)
                 if n is None or not 0 < n <= (UPLOAD_MAX if u.path == "/api/upload" else 16384):
@@ -4850,16 +4939,20 @@ class Handler(SimpleHTTPRequestHandler):
             if post and not isinstance(body, dict):
                 raise HerdrError("bad_request", "body must be an object")
 
+            who = getattr(self, "_who", None)
             if u.path == "/api/hello" and not post:
                 # The one request every launch makes first: worth a journal line, it is how you see a phone arrive.
-                via = f" on {self._who['node']}" if getattr(self, "_who", None) and self._who["node"] else ""   # which of the owner's devices, when Tailscale said
+                via = f" on {who['node']}" if who and who["node"] else ""   # which of the owner's devices, when Tailscale said
                 print(f"shepr: hello from {net}{via} build={(self.headers.get('X-Shepr-Build') or '?')[:12]} ({(self.headers.get('User-Agent') or '')[:70]})", file=sys.stderr, flush=True)
                 return self.json_out(200, {"app": "shepr", "v": 1, "name": LOCAL, "t": time.time(),
-                                           "paired": bool(devices()), "writes": not READONLY, "build": shell_build(), "server_build": BOOT_BUILD})
+                                           "paired": bool(devices()), "can_rebind": can_rebind_who(who),
+                                           "writes": not READONLY, "build": shell_build(), "server_build": BOOT_BUILD})
             if u.path == "/api/pair" and post:
-                return self.json_out(200, do_pair(body, self.headers.get("User-Agent")))
+                return self.json_out(200, do_pair(body, self.headers.get("User-Agent"), who=who))
+            if u.path == "/api/pair/rebind" and post:
+                return self.json_out(200, do_rebind(body, self.headers.get("User-Agent"), who))
 
-            viewer = verify_request(self.headers, "POST" if post else "GET", self.path, raw)
+            viewer = verify_request(self.headers, "POST" if post else "GET", self.path, raw, who=who)
             vname = devices().get(viewer, {}).get("name", viewer)
 
             if not post and u.path == "/api/queue":
@@ -4884,7 +4977,7 @@ class Handler(SimpleHTTPRequestHandler):
             if not post and u.path == "/api/car/challenge":
                 return self.json_out(200, car_challenge_view(q.get("id", "")))
             if post and u.path == "/api/car/approve":
-                return self.json_out(200, car_approve(body.get("id", ""), vname))
+                return self.json_out(200, car_approve(body.get("id", ""), vname, code=body.get("code")))
             if post and u.path == "/api/car/end":
                 return self.json_out(200, car_end())
             if not post and u.path == "/api/pane":
@@ -4984,6 +5077,9 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.json_out(200, commit_plan(body.get("nonce")))
             return self.json_out(404, {"error": "not_found", "message": u.path})
         except HerdrError as e:
+            if e.code in AUTH_ERR:
+                did_h = (self.headers.get("X-Shepr-Device") or "-")[:16]
+                print(f"shepr: auth rejected {e.code} on {'POST' if post else 'GET'} {u.path} dev={did_h}", file=sys.stderr, flush=True)
             return self.json_out(http_status(e.code), {"error": e.code, "message": e.message})
         except (BrokenPipeError, ConnectionResetError, ClientGone):
             raise   # the phone went away mid-answer: there is no one to tell
