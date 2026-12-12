@@ -1,6 +1,12 @@
 Shepr change log. Newest first.
 Every outside contribution is listed with the contributor's GitHub profile and, when one could be verified, their X profile.
 
+2026-12-11  server+app  v65: Unified car screen sync, 1-tap Herdr/Core screen switch, and live Core pulse
+  - `car_status_view()` now surfaces live `core_pulse` (dashboard score/RED/AMBER counts) and `blocked_count` from the local car bridge.
+  - Added signed `POST /api/car/screen` (`car_switch_screen`) in `server.py` with `SHEPR_READONLY` enforcement.
+  - Added 1-tap `Herdr`/`Core` screen toggle right in the iPhone Talk header (`#talkmode`) with live `NEEDS YOU` / `RED` indicator and live dashboard score in the Talk status bar.
+  - Fixed Settings `Car screen` display when on `core`, guarded `endCarSession()` with `carGen` monotonicity, and updated approval copy for unified Herdr + Core dashboard access.
+
 2026-12-11  server+app  v64: Auto-detect car dashboard (/core) vs Herdr panes in Shepr Talk
   - `car_status_view()` now reads `screen` (`panes` | `core`), `screen_label`, and `core_view` from the local car bridge.
   - Added signed `POST /api/car/core-command` in `server.py` forwarding dictated/typed Talk commands to the bridge's `/core/command`

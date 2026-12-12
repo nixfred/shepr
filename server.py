@@ -4202,6 +4202,8 @@ def car_status_view():
             "screen": (d.get("screen") if d.get("screen") in ("panes", "core") else "panes"),
             "screen_label": (str(d.get("screen_label"))[:48] if d.get("screen_label") else None),
             "core_view": (str(d.get("core_view"))[:64] if d.get("core_view") else None),
+            "core_pulse": (d.get("core_pulse") if isinstance(d.get("core_pulse"), dict) else None),
+            "blocked_count": (int(d.get("blocked_count")) if isinstance(d.get("blocked_count"), int) else 0),
             "pane": pane,
             "label": d.get("active_label"),
             "project": d.get("active_project"),
@@ -4214,8 +4216,8 @@ def car_status_view():
         }
     except HerdrError:
         return {"enabled": True, "relay_connected": False, "active": False, "car_online": False,
-                "expires": None, "screen": "panes", "screen_label": None, "core_view": None,
-                "pane": None, "label": None, "project": None, "status": None, "host": LOCAL,
+                "expires": None, "screen": "panes", "screen_label": None, "core_view": None, "core_pulse": None,
+                "blocked_count": 0, "pane": None, "label": None, "project": None, "status": None, "host": LOCAL,
                 "count": None, "needs_input": False, "multi": False, "question": None}
 
 
@@ -4272,6 +4274,22 @@ def car_select(direction=None, pane=None):
     _car_call("POST", "/select", payload, timeout=4.0)
     res = car_status_view()
     print(f"shepr: car_select {payload} -> {(res or {}).get('pane')} ({(res or {}).get('label')})", file=sys.stderr, flush=True)
+    return res
+
+
+def car_switch_screen(screen, view=None):
+    """Remotely switch the unified car screen between Herdr panes and Core dashboard from phone Talk."""
+    if READONLY:
+        raise HerdrError("read_only", "this server is read-only (SHEPR_READONLY=1)")
+    scr = str(screen or "").strip().lower()
+    if scr not in ("core", "panes"):
+        raise HerdrError("bad_request", "screen must be 'core' or 'panes'")
+    payload = {"screen": scr}
+    if view and str(view).strip():
+        payload["view"] = str(view).strip()[:64]
+    _car_call("POST", "/screen", payload, timeout=4.0)
+    res = car_status_view()
+    print(f"shepr: car_switch_screen {payload} -> {(res or {}).get('screen')}", file=sys.stderr, flush=True)
     return res
 
 
@@ -5088,6 +5106,8 @@ class Handler(SimpleHTTPRequestHandler):
                 d_val = body.get("dir")
                 d_int = d_val if isinstance(d_val, int) and not isinstance(d_val, bool) else None
                 return self.json_out(200, car_select(direction=d_int, pane=body.get("pane")))
+            if post and u.path == "/api/car/screen":
+                return self.json_out(200, car_switch_screen(body.get("screen", "panes"), body.get("view")))
             if post and u.path == "/api/car/core-command":
                 return self.json_out(200, car_core_command(body.get("text", ""), body.get("active_panel", ""), vname))
             if not post and u.path == "/api/pane":

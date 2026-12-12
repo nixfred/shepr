@@ -8,7 +8,7 @@
      3. No timer, retry or "auto" anything ever sends. A failed send is reported, never repeated.
      4. The private key never leaves the phone: it is generated non-extractable and only signs. */
 'use strict';
-const BUILD = 'v64';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
+const BUILD = 'v65';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
 
 // ---------------------------------------------------------------------------
 // 1. Service worker. Without this, a dead tailnet shows Safari's error page and
@@ -1580,7 +1580,10 @@ function setPhones(b) {
   add.append(am); b.append(add);
   if (q && q.car && q.car.active) {
     const cr = el('div', 'hrow'), cm = el('div', 'meta');
-    cm.append(el('div', 'ttl', 'Car screen'), el('div', 'sub', 'Active \u00b7 ' + (q.car.label || q.car.pane || 'connected')));
+    const carDesc = q.car.screen === 'core'
+      ? ((q.car.screen_label || 'Core') + (q.car.core_view ? ' \u00b7 ' + q.car.core_view : ''))
+      : (q.car.label || q.car.pane || 'connected');
+    cm.append(el('div', 'ttl', 'Car screen'), el('div', 'sub', 'Active \u00b7 ' + carDesc));
     cr.append(cm, btn('End car session', 'mini-btn bad', endCarSession));
     b.append(cr);
   }
@@ -3041,10 +3044,12 @@ function flashTalkSent(lbl) {
 function updateTalkChrome() {
   const car = (S.q && S.q.car) || null;
   const st = $('talkstat'), endBtn = $('talkend'), sendBtn = $('talksend'), pairBar = $('talkpair');
-  const prevBtn = $('talkprev'), nextBtn = $('talknext'), box = $('talkbox');
+  const prevBtn = $('talkprev'), nextBtn = $('talknext'), box = $('talkbox'), modeBtn = $('talkmode');
   const auq = $('talkauq'), auqH = $('talkauqh'), main = $('main');
   const isCore = !!(car && car.active && car.screen === 'core');
   const coreLbl = (car && car.screen_label) || 'Core';
+  const pulse = (car && car.core_pulse) || null;
+  const blockedCnt = Number((car && car.blocked_count) || 0);
   const auqOn = !!(!isCore && car && car.active && car.pane && (car.status === 'blocked' || car.needs_input));
   if (main && S.tab === 'talk') {
     main.classList.toggle('auq-on', auqOn);
@@ -3053,8 +3058,11 @@ function updateTalkChrome() {
   if (st) {
     st.classList.toggle('core', isCore);
     if (isCore) {
+      const scoreTag = pulse && typeof pulse.score === 'number'
+        ? (pulse.red > 0 ? (' \u00b7 ' + pulse.red + ' RED') : (' \u00b7 ' + pulse.score + '%'))
+        : '';
       const view = car.core_view ? (' \u00b7 ' + car.core_view) : '';
-      st.textContent = coreLbl.toUpperCase() + view + (car.car_online === false ? ' (reconnecting)' : '');
+      st.textContent = coreLbl.toUpperCase() + scoreTag + view + (car.car_online === false ? ' (reconnecting)' : '');
       st.classList.add('on');
     } else if (car && car.active) {
       const cnt = (car.count && car.count > 1) ? (' (' + car.count + ')') : '';
@@ -3066,6 +3074,16 @@ function updateTalkChrome() {
     } else {
       st.textContent = 'No car screen';
       st.classList.remove('on');
+    }
+  }
+  if (modeBtn) {
+    modeBtn.hidden = !(car && car.active);
+    if (isCore) {
+      modeBtn.textContent = blockedCnt > 0 ? ('Herdr (' + blockedCnt + ')') : 'Herdr';
+      modeBtn.classList.toggle('bad', blockedCnt > 0);
+    } else {
+      modeBtn.textContent = (pulse && pulse.red > 0) ? ('Core (' + pulse.red + ' RED)') : 'Core';
+      modeBtn.classList.toggle('bad', !!(pulse && pulse.red > 0));
     }
   }
   if (box) {
@@ -3170,8 +3188,9 @@ function paintTalk(m) {
   const prevBtn = btn('\u2039', 'mini-btn tstep', () => stepCarPane(-1)); prevBtn.id = 'talkprev'; prevBtn.setAttribute('aria-label', 'Previous project');
   const st = el('span', 'tstat'); st.id = 'talkstat';
   const nextBtn = btn('\u203a', 'mini-btn tstep', () => stepCarPane(1)); nextBtn.id = 'talknext'; nextBtn.setAttribute('aria-label', 'Next project');
+  const modeBtn = btn('Core', 'mini-btn', toggleCarScreenMode); modeBtn.id = 'talkmode'; modeBtn.setAttribute('aria-label', 'Switch car screen between Herdr and Core dashboard');
   const endBtn = btn('End car', 'mini-btn bad', endCarSession); endBtn.id = 'talkend';
-  head.append(prevBtn, st, nextBtn, endBtn);
+  head.append(prevBtn, st, nextBtn, modeBtn, endBtn);
   const pairBar = el('form', 'talkpair'); pairBar.id = 'talkpair';
   const cin = el('input', 'carcodein'); cin.id = 'carcodein'; cin.maxLength = 4;
   cin.autocomplete = 'off'; cin.autocorrect = 'off'; cin.autocapitalize = 'characters'; cin.spellcheck = false;
@@ -3502,7 +3521,21 @@ async function sendTalk() {
     updateTalkChrome();
   }
 }
+async function toggleCarScreenMode() {
+  const car = S.q && S.q.car;
+  if (!car || !car.active) return;
+  const nextScreen = car.screen === 'core' ? 'panes' : 'core';
+  carGen += 1;
+  try {
+    const r = await post('api/car/screen', { screen: nextScreen, view: nextScreen === 'core' ? 'Home' : '' });
+    if (S.q && r) S.q.car = r;
+    updateTalkChrome();
+  } catch (e) {
+    notify(e.message, true);
+  }
+}
 function endCarSession() {
+  carGen += 1;
   return post('api/car/end', {}).then((r) => {
     if (S.q && S.q.car) {
       S.q.car.active = false; S.q.car.car_online = false; S.q.car.expires = null;
@@ -3533,7 +3566,7 @@ function openCarApprove(id) {
   box.append(el('h3', null, 'Approve car screen?'));
   const sub = el('div', 'sub', 'Checking code with the host\u2026');
   const codeEl = el('div', 'carcode', '\u2022 \u2022 \u2022 \u2022');
-  const note = el('div', 'sub', 'Read-only terminal view for 24 hours. End it anytime from Talk or Settings.');
+  const note = el('div', 'sub', 'Unified car screen (Herdr panes + Core dashboard) for 24 hours. End it anytime from Talk or Settings.');
   const go = btn('Approve', 'go', () => {
     go.disabled = true; go.textContent = 'Approving\u2026';
     post('api/car/approve', { id }).then(() => {

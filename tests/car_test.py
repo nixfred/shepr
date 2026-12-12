@@ -109,6 +109,15 @@ try:
                 state["last_core_command"] = body
                 self._send(202, {"ok": True, "accepted": True, "status": "thinking", "echo": body.get("text")})
                 return
+            if self.path == "/screen":
+                sc = body.get("screen")
+                if sc not in ("panes", "core"):
+                    self._send(400, {"error": "bad_screen"})
+                    return
+                state["screen"] = sc
+                state["screen_label"] = "CoreDash" if sc == "core" else "Herdr"
+                self._send(200, state)
+                return
             if self.path == "/revoke":
                 state["revokes"] += 1
                 state["active"] = False
@@ -265,22 +274,41 @@ try:
         check("select_main_agents collapses 5 sub-tab panes across 2 workspaces to 2 main panes",
               [a["pane_id"] for a in collapsed] == ["wAN:p3", "wAZ:p3"])
 
-        # Core dashboard screen detection & car_core_command
+        # Core dashboard screen detection, core_pulse, car_switch_screen, & car_core_command
         state["active"] = True
         state["car_online"] = True
         state["screen"] = "core"
         state["screen_label"] = "CoreDash"
         state["core_view"] = "Status"
+        state["blocked_count"] = 2
+        state["core_pulse"] = {"score": 95, "red": 1, "amber": 0, "openFixes": 1}
         st_core = srv.car_status_view()
-        check("car_status_view surfaces screen=core, screen_label, and core_view",
-              st_core["screen"] == "core" and st_core["screen_label"] == "CoreDash" and st_core["core_view"] == "Status")
+        check("car_status_view surfaces screen=core, screen_label, core_view, core_pulse, and blocked_count",
+              st_core["screen"] == "core" and st_core["screen_label"] == "CoreDash" and st_core["core_view"] == "Status"
+              and st_core["blocked_count"] == 2 and (st_core["core_pulse"] or {}).get("score") == 95)
+        sw_panes = srv.car_switch_screen("panes")
+        check("car_switch_screen switches car to panes", sw_panes["screen"] == "panes")
+        sw_core = srv.car_switch_screen("core")
+        check("car_switch_screen switches car back to core", sw_core["screen"] == "core")
+        try:
+            srv.car_switch_screen("bogus")
+            bad_sc_rej = False
+        except srv.HerdrError as e:
+            bad_sc_rej = e.code == "bad_request"
+        check("car_switch_screen rejects invalid screen name", bad_sc_rej)
         srv.READONLY = True
+        try:
+            srv.car_switch_screen("panes")
+            ro_sw = False
+        except srv.HerdrError as e:
+            ro_sw = e.code == "read_only"
         try:
             srv.car_core_command("check status", "Status", "iPhone")
             ro_core = False
         except srv.HerdrError as e:
             ro_core = e.code == "read_only"
         srv.READONLY = False
+        check("READONLY refuses car_switch_screen", ro_sw)
         check("READONLY refuses car_core_command", ro_core)
         cc_res = srv.car_core_command("why is storage yellow?", "Proxmox", "iPhone")
         check("car_core_command proxies text + active_panel + approved_by to /core/command",
