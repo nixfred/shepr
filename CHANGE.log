@@ -1,6 +1,13 @@
 Shepr change log. Newest first.
 Every outside contribution is listed with the contributor's GitHub profile and, when one could be verified, their X profile.
 
+2026-12-12  server+app  v68: Crop split-screen tmux panes to main screen only and reflow text cleanly
+  - Added display-width-accurate `_strip_tmux_splits()` in `server.py` (handles wide emojis & `U+FE0F` selectors) for herdr remote-tmux panes:
+    crops out right-hand sub-agent split panes (`│`/`├`/`┬`), strips tmux border/status chrome and collapsed sub-agent roster drawers, and
+    reflows hard-wrapped lines so the main conversation reads cleanly on iPhone screens.
+  - Collapsed multi-pane windows in `tmux_panes()` to the primary pane per window so direct tmux hosts show only the main screen instead of
+    listing every right-hand sub-agent split.
+
 2026-12-12  server+app  v67: Surface herdr remote-tmux panes in Queue, Radar, Talk, and Send
   - `_poll_host()` now checks `herdr pane list` for workspaces omitted by `herdr agent list` whose pane title contains `tmux` (such as an
     open SSH-to-tmux workspace) and surfaces them as live `tmux` sessions instead of burying them under Asleep.

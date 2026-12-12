@@ -379,6 +379,30 @@ try:
         finally:
             srv.need_host, srv.get_agent = orig_need2, orig_get2
 
+        # _strip_tmux_splits crops right-hand sub-agent splits (including emoji lines), drops roster drawer, and reflows main prose
+        split_sample = "\n".join([
+            '──1 "Main Agent"───────────────────────┬── Sub Agent 1 ──────────────',
+            "                                [2/100]│─────────────────────────────",
+            "● Main update                          │  sub-agent status 92%",
+            "  📝 This is a long main sentence split│  sub-agent line two",
+            " across narrow columns cleanly.        ├── Sub Agent 2 ──────────────",
+            "  🗣️  Say 1 or 2 to proceed now.        │  sub-agent line three",
+            "───────────────────────────────────────│  sub-agent line four",
+            "❯                                      │  sub-agent line five",
+            "───────────────────────────────────────│  sub-agent line six",
+            "  status │ main-box │ 42%              │  sub-agent line seven",
+            "  ● main                               │  sub-agent line eight",
+            "  ◯ worker-1    Background task        │  sub-agent line nine",
+            " work  1:[tmux]*                         host 17:00",
+        ])
+        cropped = srv._strip_tmux_splits(split_sample)
+        check("_strip_tmux_splits removes all right-hand sub-agents and tmux chrome",
+              "sub-agent" not in cropped and "Sub Agent" not in cropped and "[tmux]*" not in cropped and "[2/100]" not in cropped)
+        check("_strip_tmux_splits drops trailing sub-agent roster drawer and keeps clean emoji lines + reflow",
+              "worker-1" not in cropped and "● main" not in cropped
+              and "Main update" in cropped and "sentence split across narrow columns cleanly." in cropped
+              and "Say 1 or 2 to proceed now." in cropped and "│" not in cropped.split("status")[0])
+
         # Bridge down gracefully degrades car_status_view without raising
         srv.CAR_SOCK = os.path.join(tmp, "missing.sock")
         st4 = srv.car_status_view()

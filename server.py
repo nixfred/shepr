@@ -57,6 +57,7 @@ import sys
 import threading
 import time
 import traceback
+import unicodedata
 import urllib.error
 import urllib.request
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -343,7 +344,7 @@ def tmux_panes(machine, fresh=False):
         return hit[1]
     tail = ' && printf \'NOW %s\\n\' "$(date +%s)"'
     scopes = [["-s", "-t", "=" + s] for s in machine.sessions] or [["-a"]]
-    now, agents, ws = None, [], {}
+    now, agents, ws, seen_win = None, [], {}, set()
     for scope in scopes:
         out = tmux_ssh(machine, "tmux list-panes " + " ".join(shlex.quote(x) for x in scope) + " -F " + shlex.quote(TMUX_FMT) + tail)
         for line in out.splitlines():
@@ -357,6 +358,11 @@ def tmux_panes(machine, fresh=False):
             if len(f) != 7 or not re.fullmatch(r"@\d+", f[1]) or not re.fullmatch(r"%\d+", f[3]):
                 continue
             ses, wid, wname, pid, path, cmd, act = f
+            # Keep only the main pane (first pane) per tmux window so split sub-agent panes do not clutter the phone.
+            win_key = (ses, wid)
+            if win_key in seen_win:
+                continue
+            seen_win.add(win_key)
             try:
                 act = int(act)
             except ValueError:
@@ -469,6 +475,116 @@ def _tail_text(out, lines, max_bytes):
 
 
 _HERDR_TMUX_TITLE_RE = re.compile(r"\btmux\b", re.I)
+_TMUX_DIV_CHARS = frozenset("│├┬┼┴┃┣┳╋┻")
+_TMUX_RULE_RE = re.compile(r"^[─━╌╍═]{8,}")
+_TMUX_BORDER_RE = re.compile(r"^[─━]{2,}.*[─━]{2,}$")
+_TMUX_ROSTER_START_RE = re.compile(r"^\s*(?:●\s+main|/rc)\s*$")
+_TMUX_CONT_BLOCK_RE = re.compile(r"^\s*(?:[●•◦◯❯>⎿─━╌╍│├└┌┐┘┤┬┴┼]|- |\* |\d+\. )")
+
+
+def _line_display_cells(line):
+    """Map each character in `line` to its terminal display column (start, end, idx, ch)."""
+    out, col, n = [], 0, len(line)
+    for i, ch in enumerate(line):
+        nxt = line[i + 1] if i + 1 < n else ""
+        if ch == "\t":
+            w = 4
+        elif unicodedata.category(ch) in ("Mn", "Me", "Cf"):
+            w = 0
+        elif (unicodedata.east_asian_width(ch) in ("W", "F")
+              or (nxt and ord(nxt) == 0xFE0F)
+              or 0x1F300 <= ord(ch) <= 0x1FAFF):
+            w = 2
+        else:
+            w = 1
+        out.append((col, col + w, i, ch))
+        col += w
+    return out, col
+
+
+def _strip_tmux_splits(text):
+    """Crop a split-screen tmux capture down to ONLY the left main pane (dropping right-hand
+    sub-agent splits, tmux border/status chrome, and any trailing sub-agent roster drawer),
+    then reflow prose lines that tmux hard-wrapped at the narrow split width."""
+    lines = text.split("\n")
+    while lines and not lines[-1].strip():
+        lines.pop()
+    non_empty = [l for l in lines if l.strip()]
+    if len(non_empty) < 6:
+        return text
+    counts = {}
+    for l in non_empty:
+        cells, _ = _line_display_cells(l)
+        seen = set()
+        for sc, _ec, _idx, ch in cells:
+            if sc >= 20 and ch in _TMUX_DIV_CHARS and sc not in seen:
+                counts[sc] = counts.get(sc, 0) + 1
+                seen.add(sc)
+    if not counts:
+        return text
+    split_col, _hits = max(counts.items(), key=lambda kv: kv[1])
+    near_hits = sum(c for col, c in counts.items() if abs(col - split_col) <= 1)
+    if near_hits < max(5, int(len(non_empty) * 0.45)):
+        return text
+    if lines and re.search(r"\[tmux\]", lines[-1], re.I):
+        lines = lines[:-1]
+    cropped = []
+    for l in lines:
+        cells, _ = _line_display_cells(l)
+        cut = None
+        for sc, ec, idx, ch in cells:
+            if abs(sc - split_col) <= 1 and ch in _TMUX_DIV_CHARS:
+                cut = idx
+                break
+            if ec > split_col:
+                cut = idx
+                break
+        cropped.append((l[:cut] if cut is not None else l).rstrip())
+    if cropped and _TMUX_BORDER_RE.match(cropped[0]):
+        cropped = cropped[1:]
+    if cropped and re.match(r"^\s*\[\d+/\d+\]\s*$", cropped[0]):
+        cropped = cropped[1:]
+    merged = []
+    for l in cropped:
+        if merged and _TMUX_RULE_RE.match(merged[-1]) and re.match(r"^[─━]{4,}", l):
+            continue
+        merged.append(l)
+    rule_at = -1
+    for i in range(len(merged) - 1, -1, -1):
+        if _TMUX_RULE_RE.match(merged[i]):
+            rule_at = i
+            break
+    if rule_at >= 0:
+        tail_zone = merged[rule_at + 1:]
+        cut_roster = next((j for j, tl in enumerate(tail_zone) if _TMUX_ROSTER_START_RE.match(tl)), None)
+        if cut_roster is not None:
+            tail_zone = tail_zone[:cut_roster]
+        tail_zone = [tl for tl in tail_zone if not re.match(r"^\s*(?:to manage|✔|Update installed\b.*)$", tl)]
+        merged = merged[:rule_at + 1] + tail_zone
+        while merged and not merged[-1].strip():
+            merged.pop()
+    stop_reflow = rule_at if rule_at >= 0 else len(merged)
+    reflowed = []
+    for i, l in enumerate(merged):
+        if i >= stop_reflow or not reflowed:
+            reflowed.append(l)
+            continue
+        prev = reflowed[-1]
+        _, prev_w = _line_display_cells(prev)
+        is_cont = (
+            prev.strip() and l.strip()
+            and prev_w >= split_col - 6
+            and not _TMUX_RULE_RE.match(prev) and not _TMUX_RULE_RE.match(l)
+            and not _TMUX_CONT_BLOCK_RE.match(l)
+            and not re.match(r"^\s{4,}", l)
+        )
+        if is_cont:
+            nxt_clean = l.lstrip()
+            no_space = nxt_clean.startswith((",", ".", ";", ":", ")", "]", "…")) or prev.endswith(("-", "/"))
+            reflowed[-1] = prev + ("" if no_space else " ") + nxt_clean
+        else:
+            reflowed.append(l)
+    return "\n".join(reflowed).rstrip()
 
 
 def _is_herdr_tmux_pane(p):
@@ -501,15 +617,23 @@ def read_tail(host, pane, lines, max_bytes=TAIL_MAX_BYTES):
     if isinstance(host["machine"], TmuxTarget):
         return tmux_tail(host["machine"], pane, lines, max_bytes)
     src_cmd = "agent"
+    read_n = lines
     try:
         out = run_herdr(host["machine"], ["agent", "read", pane, "--source", "recent-unwrapped",
-                                          "--lines", str(lines)], timeout=10 if lines <= 200 else 20, want_json=False)
+                                          "--lines", str(read_n)], timeout=10 if lines <= 200 else 20, want_json=False)
     except HerdrError as e:
         if e.code not in ("agent_not_found", "not_found"):
             raise
         src_cmd = "pane"
+        read_n = max(lines, 80)   # read full tmux viewport before stripping right-hand splits & bottom agent drawer
         out = run_herdr(host["machine"], ["pane", "read", pane, "--source", "recent-unwrapped",
-                                          "--lines", str(lines)], timeout=10 if lines <= 200 else 20, want_json=False)
+                                          "--lines", str(read_n)], timeout=10 if lines <= 200 else 20, want_json=False)
+    if src_cmd == "pane":
+        raw = clean_text(out).rstrip()
+        if not raw.strip():
+            out = run_herdr(host["machine"], ["pane", "read", pane, "--source", "visible", "--lines", str(read_n)], timeout=10, want_json=False)
+            raw = clean_text(out).rstrip()
+        return _tail_text(_strip_tmux_splits(raw), lines, max_bytes)
     text = _tail_text(out, lines, max_bytes)
     if not text.strip():
         # A full-screen (alternate screen) view keeps nothing in scrollback: Antigravity draws its folder-trust dialog that way
