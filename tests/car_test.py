@@ -364,6 +364,21 @@ try:
         srv.DEVICES.clear()
         srv._dev_stamp[0] = None
 
+        # Herdr remote-tmux pane support: detects tmux title, builds send-text + enter plan (not agent prompt)
+        check("_is_herdr_tmux_pane matches tmux title and ignores bare shell",
+              srv._is_herdr_tmux_pane({"pane_id": "wT:p1", "terminal_title_stripped": "work:[tmux]"})
+              and not srv._is_herdr_tmux_pane({"pane_id": "wT:p2", "terminal_title_stripped": "bash"}))
+        orig_need2, orig_get2 = srv.need_host, srv.get_agent
+        try:
+            srv.need_host = lambda h: {"id": "hub", "machine": None, "kind": "local", "enabled": True}
+            srv.get_agent = lambda host, pane: srv._pane_to_tmux_agent({"pane_id": pane, "workspace_id": "wT", "terminal_title_stripped": "work:[tmux]"})
+            p_tmux = srv.build_plan({"host": "hub", "pane": "wT:p1", "kind": "text", "text": "status check"})
+            stored_steps = srv.PLANS[p_tmux["nonce"]]["steps"]
+            check("build_plan for herdr tmux pane uses text + enter steps instead of agent prompt",
+                  stored_steps == [{"op": "text", "text": "status check"}, {"op": "keys", "keys": ["enter"]}])
+        finally:
+            srv.need_host, srv.get_agent = orig_need2, orig_get2
+
         # Bridge down gracefully degrades car_status_view without raising
         srv.CAR_SOCK = os.path.join(tmp, "missing.sock")
         st4 = srv.car_status_view()

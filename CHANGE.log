@@ -1,6 +1,12 @@
 Shepr change log. Newest first.
 Every outside contribution is listed with the contributor's GitHub profile and, when one could be verified, their X profile.
 
+2026-12-12  server+app  v67: Surface herdr remote-tmux panes in Queue, Radar, Talk, and Send
+  - `_poll_host()` now checks `herdr pane list` for workspaces omitted by `herdr agent list` whose pane title contains `tmux` (such as an
+    open SSH-to-tmux workspace) and surfaces them as live `tmux` sessions instead of burying them under Asleep.
+  - Added `pane get` and `pane read` fallbacks in `get_agent()` and `read_tail()` for those herdr tmux panes, and wired `build_plan()` to
+    send text via `pane send-text` + `pane send-keys enter` cleanly.
+
 2026-12-12  server+app  v66: Hardened Talk send/swipe locking, SW shell cache, & bridge fault isolation
   - Serialized Talk send/key, swipe, and Herdr/Core screen switch actions in `app.js` with `carGen` + monotonic server `rev` (`CAR_LOCK` in
     `server.py`) so an in-flight `sendTalk` never commits after a target change and background `fetchQueue` / `pollCarStatus` polls never

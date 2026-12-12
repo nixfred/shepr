@@ -468,16 +468,53 @@ def _tail_text(out, lines, max_bytes):
     return text[-max_bytes:]
 
 
+_HERDR_TMUX_TITLE_RE = re.compile(r"\btmux\b", re.I)
+
+
+def _is_herdr_tmux_pane(p):
+    """True for a herdr pane attached to a remote/nested tmux session (e.g. ssh host tmux attach).
+    herdr's `agent list` omits these as `unknown` because the agent runs inside tmux on another box."""
+    if not isinstance(p, dict) or not isinstance(p.get("pane_id"), str):
+        return False
+    ttl = str(p.get("terminal_title_stripped") or p.get("terminal_title") or "")
+    return bool(_HERDR_TMUX_TITLE_RE.search(ttl))
+
+
+def _pane_to_tmux_agent(p):
+    return {
+        "pane_id": p["pane_id"],
+        "workspace_id": p.get("workspace_id"),
+        "tab_id": p.get("tab_id"),
+        "agent": "tmux",
+        "agent_status": "idle",
+        "state_change_seq": None,
+        "terminal_title": p.get("terminal_title") or "",
+        "terminal_title_stripped": p.get("terminal_title_stripped") or "",
+        "cwd": p.get("cwd") or "",
+        "foreground_cwd": p.get("foreground_cwd") or "",
+        "focused": bool(p.get("focused")),
+        "_pane_only": True,
+    }
+
+
 def read_tail(host, pane, lines, max_bytes=TAIL_MAX_BYTES):
     if isinstance(host["machine"], TmuxTarget):
         return tmux_tail(host["machine"], pane, lines, max_bytes)
-    out = run_herdr(host["machine"], ["agent", "read", pane, "--source", "recent-unwrapped",
-                                      "--lines", str(lines)], timeout=10 if lines <= 200 else 20, want_json=False)
+    src_cmd = "agent"
+    try:
+        out = run_herdr(host["machine"], ["agent", "read", pane, "--source", "recent-unwrapped",
+                                          "--lines", str(lines)], timeout=10 if lines <= 200 else 20, want_json=False)
+    except HerdrError as e:
+        if e.code not in ("agent_not_found", "not_found"):
+            raise
+        src_cmd = "pane"
+        out = run_herdr(host["machine"], ["pane", "read", pane, "--source", "recent-unwrapped",
+                                          "--lines", str(lines)], timeout=10 if lines <= 200 else 20, want_json=False)
     text = _tail_text(out, lines, max_bytes)
     if not text.strip():
         # A full-screen (alternate screen) view keeps nothing in scrollback: Antigravity draws its folder-trust dialog that way
         # (seen 2026-11-28, recent-unwrapped came back empty while the dialog was up). Then the screen as drawn is what there is.
-        out = run_herdr(host["machine"], ["agent", "read", pane, "--source", "visible", "--lines", str(lines)], timeout=10, want_json=False)
+        out = run_herdr(host["machine"], [src_cmd, "read", pane, "--source", "visible", "--lines", str(lines)], timeout=10, want_json=False)
         text = _tail_text(out, lines, max_bytes)
     return text
 
@@ -642,8 +679,17 @@ def get_agent(host, pane):
             if a["pane_id"] == pane:
                 return dict(a)
         raise HerdrError("no_pane", "that pane is not in a session Shepr may read")
-    r = run_herdr(host["machine"], ["agent", "get", pane], timeout=8)
-    a = r["result"]["agent"]
+    try:
+        r = run_herdr(host["machine"], ["agent", "get", pane], timeout=8)
+        a = r["result"]["agent"]
+    except HerdrError as e:
+        if e.code not in ("agent_not_found", "not_found"):
+            raise
+        pr = run_herdr(host["machine"], ["pane", "get", pane], timeout=8)
+        p = (pr.get("result") or {}).get("pane") if isinstance(pr, dict) else None
+        if not _is_herdr_tmux_pane(p):
+            raise
+        return _pane_to_tmux_agent(p)
     if isinstance(a, dict) and isinstance(a.get("pane_id"), str):
         apply_trust(host, a, fresh=True)
     return a
@@ -1153,9 +1199,23 @@ def _poll_host(host):
         wlist = run_herdr(host["machine"], ["workspace", "list"], timeout=9)["result"]["workspaces"]
         ws = {w["workspace_id"]: w.get("label") for w in wlist}
         ws_active_tab = {w["workspace_id"]: w.get("active_tab_id") for w in wlist if isinstance(w, dict) and w.get("active_tab_id")}
-        ASLEEP_N[host["id"]] = sum(1 for w in wlist if isinstance(w, dict) and w.get("agent_status") == "unknown")
+        asleep_ws = {w["workspace_id"] for w in wlist if isinstance(w, dict) and w.get("agent_status") == "unknown"}
     except (HerdrError, KeyError, TypeError):
-        ws, ws_active_tab = {}, {}
+        ws, ws_active_tab, asleep_ws = {}, {}, set()
+    # Surface herdr panes attached to remote/nested tmux sessions (e.g. ssh host tmux attach)
+    # that `herdr agent list` omits because the agent runs inside tmux on another machine.
+    try:
+        plist = run_herdr(host["machine"], ["pane", "list"], timeout=9)["result"]["panes"]
+        if isinstance(plist, list):
+            covered_ws = {a.get("workspace_id") for a in agents if a.get("workspace_id")}
+            for p in plist:
+                if _is_herdr_tmux_pane(p) and p.get("workspace_id") not in covered_ws:
+                    agents.append(_pane_to_tmux_agent(p))
+                    if p.get("workspace_id"):
+                        asleep_ws.discard(p["workspace_id"])
+    except (HerdrError, KeyError, TypeError):
+        pass
+    ASLEEP_N[host["id"]] = len(asleep_ws)
     agents = select_main_agents(agents, ws_active_tab)
     for a in [x for x in agents if x["agent_status"] == "blocked"][:16]:
         if a.get("_ask"):
@@ -1599,6 +1659,11 @@ def build_plan(body):
             steps = [{"op": "text", "text": text}, {"op": "keys", "keys": ["enter"]}]
             lines = [("Types into the dialog", text), ("Then presses", "⏎")]
             bare_text = True
+        elif a.get("_pane_only"):
+            if CTRL_RE.search(text.replace("\n", "")):
+                raise HerdrError("bad_text", "text cannot contain control characters")
+            steps = [{"op": "text", "text": text}, {"op": "keys", "keys": ["enter"]}]
+            lines = [("Types into the tmux pane", text), ("Then presses", "⏎")]
         else:
             steps = [{"op": "prompt", "text": text}]
             lines = [("Sends as a prompt", text)]
