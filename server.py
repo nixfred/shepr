@@ -1087,13 +1087,14 @@ def _poll_tmux(host, now):
     return host, agents, ws, None
 
 
-_MAIN_STATUS_ORDER = {"blocked": 0, "done": 1, "working": 2, "idle": 3, "unknown": 4}
+_MAIN_STATUS_ORDER = {"blocked": 0, "working": 1, "done": 2, "idle": 3, "unknown": 4}
 
 
 def select_main_agents(agents, ws_active_tab):
-    """Collapse multi-tab/sub-pane herdr workspaces down to one main agent pane per workspace.
-    Only collapses workspaces present in ws_active_tab (real herdr workspace.list with active_tab_id)
-    whose agents carry tab_id. Priority: blocked > active_tab_id > focused > status > seq > pane_id."""
+    """Collapse multi-tab/sub-pane herdr workspaces down to one main agent pane per workspace
+    while keeping every simultaneously blocked sub-tab visible so no AskUserQuestion is hidden
+    or falsely logged as answered. Only collapses workspaces present in ws_active_tab whose
+    agents carry tab_id. Priority: blocked > active_tab_id > focused > status > seq > pane_id."""
     if not ws_active_tab:
         return agents
     by_ws, order = {}, []
@@ -1121,7 +1122,11 @@ def select_main_agents(agents, ws_active_tab):
             -(a.get("state_change_seq") or 0),
             a.get("pane_id") or "",
         ))
-        picked.append(group[0])
+        blocked = [a for a in group if a.get("agent_status") == "blocked"]
+        if len(blocked) > 1:
+            picked.extend(blocked)
+        else:
+            picked.append(group[0])
     return picked
 
 
@@ -1144,7 +1149,15 @@ def _poll_host(host):
             m = apply_trust(host, a)
             if m:
                 auto_trust(host, a, m, os.path.basename((a.get("cwd") or a.get("foreground_cwd") or "").rstrip("/")) or a["pane_id"])
-    for a in [x for x in agents if x["agent_status"] == "blocked"][:6]:
+    try:
+        wlist = run_herdr(host["machine"], ["workspace", "list"], timeout=9)["result"]["workspaces"]
+        ws = {w["workspace_id"]: w.get("label") for w in wlist}
+        ws_active_tab = {w["workspace_id"]: w.get("active_tab_id") for w in wlist if isinstance(w, dict) and w.get("active_tab_id")}
+        ASLEEP_N[host["id"]] = sum(1 for w in wlist if isinstance(w, dict) and w.get("agent_status") == "unknown")
+    except (HerdrError, KeyError, TypeError):
+        ws, ws_active_tab = {}, {}
+    agents = select_main_agents(agents, ws_active_tab)
+    for a in [x for x in agents if x["agent_status"] == "blocked"][:16]:
         if a.get("_ask"):
             continue
         try:   # what is it waiting on? the question on screen, or "nothing", which is itself worth knowing
@@ -1159,14 +1172,6 @@ def _poll_host(host):
         if tm:
             a["_trust"] = True
             auto_trust(host, a, tm, os.path.basename((a.get("cwd") or a.get("foreground_cwd") or "").rstrip("/")) or a["pane_id"])
-    try:
-        wlist = run_herdr(host["machine"], ["workspace", "list"], timeout=9)["result"]["workspaces"]
-        ws = {w["workspace_id"]: w.get("label") for w in wlist}
-        ws_active_tab = {w["workspace_id"]: w.get("active_tab_id") for w in wlist if isinstance(w, dict) and w.get("active_tab_id")}
-        ASLEEP_N[host["id"]] = sum(1 for w in wlist if isinstance(w, dict) and w.get("agent_status") == "unknown")
-    except (HerdrError, KeyError, TypeError):
-        ws, ws_active_tab = {}, {}
-    agents = select_main_agents(agents, ws_active_tab)
     with LOCK:
         note_seen(host, agents, now, ws)
         if host["kind"] == "local":
@@ -2093,9 +2098,9 @@ def _devices_locked():
         except FileNotFoundError:
             DEVICES.clear()
             _dev_stamp[0] = stamp
-        except ValueError:
-            DEVICES.clear()
-            _dev_stamp[0] = stamp
+        except ValueError as e:
+            print(f"shepr: devices.json unreadable ({e}); keeping last known devices", file=sys.stderr, flush=True)
+            pass   # corrupt/truncated file: keep last known devices and do not cache the stamp or persist a wipe
         except OSError:
             pass   # transient I/O error: keep last known devices and do not cache the stamp
     return DEVICES
@@ -4140,6 +4145,8 @@ def prune_uploads(keep=None):
 
 CAR_SOCK = os.environ.get("SHEPR_CAR_SOCK", "").strip()   # optional owner-only Unix socket of the car-viewer bridge (unset on normal installs)
 CAR_ID_RE = re.compile(r"^[a-f0-9]{32}$")
+CAR_LOCK = threading.Lock()
+_CAR_REV = [0]
 
 
 class _UnixHTTP(http.client.HTTPConnection):
@@ -4167,7 +4174,7 @@ def _car_call(method, path, body=None, timeout=4.5):
             raw = resp.read(65536)
         finally:
             conn.close()
-    except OSError as e:
+    except (OSError, http.client.HTTPException) as e:
         raise HerdrError("car_offline", f"car screen bridge is not reachable ({e})")
     try:
         parsed = json.loads(raw.decode("utf-8", "replace")) if raw else {}
@@ -4178,10 +4185,11 @@ def _car_call(method, path, body=None, timeout=4.5):
     return parsed
 
 
-def car_status_view():
-    """Lightweight status for the phone's Talk section. Never raises when the bridge is down."""
+def _car_status_view_locked():
+    """Caller holds CAR_LOCK. Returns lightweight Talk status; never raises when bridge is down."""
     if not CAR_SOCK:
         return None
+    rev = _CAR_REV[0]
     try:
         d = _car_call("GET", "/status", timeout=1.5)
         pane = d.get("active_pane")
@@ -4195,6 +4203,7 @@ def car_status_view():
         needs_input = bool(status == "blocked" or (snap_a and snap_a.get("status") == "blocked") or ask.get("menu"))
         return {
             "enabled": True,
+            "rev": rev,
             "relay_connected": bool(d.get("relay_connected")),
             "active": bool(d.get("active")),
             "car_online": bool(d.get("car_online")),
@@ -4215,10 +4224,18 @@ def car_status_view():
             "question": (str(ask["q"])[:140] if ask.get("q") else None),
         }
     except HerdrError:
-        return {"enabled": True, "relay_connected": False, "active": False, "car_online": False,
+        return {"enabled": True, "rev": rev, "relay_connected": False, "active": False, "car_online": False,
                 "expires": None, "screen": "panes", "screen_label": None, "core_view": None, "core_pulse": None,
                 "blocked_count": 0, "pane": None, "label": None, "project": None, "status": None, "host": LOCAL,
                 "count": None, "needs_input": False, "multi": False, "question": None}
+
+
+def car_status_view():
+    """Lightweight status for the phone's Talk section. Never raises when the bridge is down."""
+    if not CAR_SOCK:
+        return None
+    with CAR_LOCK:
+        return _car_status_view_locked()
 
 
 def car_challenge_view(cid):
@@ -4246,7 +4263,9 @@ def car_approve(cid, who, code=None):
             raise HerdrError("bad_request", "that is not a valid car login code")
         payload["id"] = cid
         step["id"] = cid[:8]
-    res = _car_call("POST", "/approve", payload, timeout=5.0)
+    with CAR_LOCK:
+        res = _car_call("POST", "/approve", payload, timeout=5.0)
+        _CAR_REV[0] += 1
     audit({"host": LOCAL, "pane": "", "kind": "car_approve", "steps": [step]}, True, "")
     return res
 
@@ -4254,13 +4273,17 @@ def car_approve(cid, who, code=None):
 def car_end():
     if READONLY:
         raise HerdrError("read_only", "this server is read-only (SHEPR_READONLY=1)")
-    res = _car_call("POST", "/revoke", {}, timeout=5.0)
+    with CAR_LOCK:
+        res = _car_call("POST", "/revoke", {}, timeout=5.0)
+        _CAR_REV[0] += 1
     audit({"host": LOCAL, "pane": "", "kind": "car_end", "steps": [{"op": "car_end"}]}, True, "")
     return res
 
 
 def car_select(direction=None, pane=None):
-    """Switch the active pane shown on the car screen (read-only navigation from phone swipe or tap)."""
+    """Switch the active pane shown on the car screen from phone swipe or tap."""
+    if READONLY:
+        raise HerdrError("read_only", "this server is read-only (SHEPR_READONLY=1)")
     payload = {}
     if pane is not None and str(pane).strip():
         p = str(pane).strip()
@@ -4271,8 +4294,10 @@ def car_select(direction=None, pane=None):
         payload["dir"] = int(direction)
     else:
         raise HerdrError("bad_request", "pass dir (1 or -1) or pane")
-    _car_call("POST", "/select", payload, timeout=4.0)
-    res = car_status_view()
+    with CAR_LOCK:
+        _car_call("POST", "/select", payload, timeout=4.0)
+        _CAR_REV[0] += 1
+        res = _car_status_view_locked()
     print(f"shepr: car_select {payload} -> {(res or {}).get('pane')} ({(res or {}).get('label')})", file=sys.stderr, flush=True)
     return res
 
@@ -4287,8 +4312,10 @@ def car_switch_screen(screen, view=None):
     payload = {"screen": scr}
     if view and str(view).strip():
         payload["view"] = str(view).strip()[:64]
-    _car_call("POST", "/screen", payload, timeout=4.0)
-    res = car_status_view()
+    with CAR_LOCK:
+        _car_call("POST", "/screen", payload, timeout=4.0)
+        _CAR_REV[0] += 1
+        res = _car_status_view_locked()
     print(f"shepr: car_switch_screen {payload} -> {(res or {}).get('screen')}", file=sys.stderr, flush=True)
     return res
 
@@ -4563,7 +4590,12 @@ def whois_cached(ip):
         if hit and hit[0] > now:
             return hit[1]
         if len(WHO) > 512:   # never more than the tailnet has nodes, in practice
-            WHO.clear(); WHO_LOCKS.clear()
+            for k in [k for k, v in WHO.items() if v[0] <= now]:
+                WHO.pop(k, None)
+            if len(WHO) > 512:
+                WHO.clear()
+            for k in [k for k, lk in list(WHO_LOCKS.items()) if k not in WHO and not lk.locked()]:
+                WHO_LOCKS.pop(k, None)
         one = WHO_LOCKS.setdefault(ip, threading.Lock())
     with one:
         with WHO_LOCK:

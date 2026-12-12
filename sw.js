@@ -2,7 +2,7 @@
    Goal: when the tailnet is unreachable, the user sees YOUR app with YOUR message,
    not Safari's error page. It is NOT a general offline database. */
 
-const VERSION = 'shepr-v65';
+const VERSION = 'shepr-v66';
 // The app shell: everything needed to paint a useful screen with no network.
 const SHELL = ['./', 'index.html', 'app.css', 'app.js', 'manifest.webmanifest', 'icons/icon-180.png', 'icons/icon-192.png'];
 
@@ -58,16 +58,27 @@ self.addEventListener('fetch', (e) => {
   if (url.pathname.startsWith('/api/')) return;
 
   // Shell: NETWORK first, so a change shows on the very next open instead of the one after. If the network
-  // is gone or slower than 2.5s (a dead tailnet can hang for a long time), fall back to the cache, which is
-  // what keeps the app opening offline.
+  // is gone, returns a 5xx during a restart, or is slower than 2.5s (a dead tailnet can hang), fall back to
+  // the cached shell — while STILL letting a late 200 refresh the cache in the background (never discarding it).
+  const net = fetch(req).then((res) => {
+    if (!res.ok) throw new Error('http ' + res.status);
+    const copy = res.clone();
+    caches.open(VERSION).then((c) => c.put(req, copy)).catch(() => {});
+    return res;
+  });
+  const cacheHit = () => caches.match(req).then((hit) => hit || (req.mode === 'navigate' ? caches.match('index.html') : null));
+  e.waitUntil(net.catch(() => {}));
   e.respondWith(
-    new Promise((resolve, reject) => {
-      const t = setTimeout(() => reject(new Error('slow')), 2500);
-      fetch(req).then((res) => { clearTimeout(t); resolve(res); }, (err) => { clearTimeout(t); reject(err); });
-    }).then((res) => {
-      if (res.ok) { const copy = res.clone(); caches.open(VERSION).then((c) => c.put(req, copy)); }
-      return res;
-    }).catch(() => caches.match(req).then((hit) => hit || (req.mode === 'navigate' ? caches.match('index.html') : Response.error())))
+    new Promise((resolve) => {
+      let done = false;
+      const finish = (r) => { if (!done) { done = true; clearTimeout(t); resolve(r); } };
+      const t = setTimeout(() => {
+        cacheHit().then((hit) => { if (hit) finish(hit); });
+      }, 2500);
+      net.then(finish, () => {
+        cacheHit().then((hit) => finish(hit || Response.error()));
+      });
+    })
   );
 });
 

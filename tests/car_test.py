@@ -260,7 +260,7 @@ try:
         finally:
             srv.need_host, srv.get_agent, srv.read_tail = orig_need, orig_get, orig_tail
 
-        # select_main_agents collapses multi-tab workspaces to one main pane while elevating blocked sub-tabs
+        # select_main_agents collapses multi-tab workspaces to one main pane while keeping all simultaneously blocked sub-tabs
         collapsed = srv.select_main_agents(
             [
                 {"pane_id": "wAN:p1", "workspace_id": "wAN", "tab_id": "wAN:t1", "agent_status": "done", "state_change_seq": 143},
@@ -274,6 +274,17 @@ try:
         check("select_main_agents collapses 5 sub-tab panes across 2 workspaces to 2 main panes",
               [a["pane_id"] for a in collapsed] == ["wAN:p3", "wAZ:p3"])
 
+        multi_blocked = srv.select_main_agents(
+            [
+                {"pane_id": "wB:p1", "workspace_id": "wB", "tab_id": "wB:t1", "agent_status": "blocked", "state_change_seq": 10},
+                {"pane_id": "wB:p2", "workspace_id": "wB", "tab_id": "wB:t2", "agent_status": "blocked", "state_change_seq": 20},
+                {"pane_id": "wB:p3", "workspace_id": "wB", "tab_id": "wB:t3", "agent_status": "idle", "state_change_seq": 30},
+            ],
+            {"wB": "wB:t3"},
+        )
+        check("select_main_agents keeps both simultaneously blocked sub-tabs while dropping idle sibling",
+              [a["pane_id"] for a in multi_blocked] == ["wB:p2", "wB:p1"])
+
         # Core dashboard screen detection, core_pulse, car_switch_screen, & car_core_command
         state["active"] = True
         state["car_online"] = True
@@ -283,13 +294,15 @@ try:
         state["blocked_count"] = 2
         state["core_pulse"] = {"score": 95, "red": 1, "amber": 0, "openFixes": 1}
         st_core = srv.car_status_view()
-        check("car_status_view surfaces screen=core, screen_label, core_view, core_pulse, and blocked_count",
+        rev0 = st_core.get("rev")
+        check("car_status_view surfaces screen=core, screen_label, core_view, core_pulse, blocked_count, and rev",
               st_core["screen"] == "core" and st_core["screen_label"] == "CoreDash" and st_core["core_view"] == "Status"
-              and st_core["blocked_count"] == 2 and (st_core["core_pulse"] or {}).get("score") == 95)
+              and st_core["blocked_count"] == 2 and (st_core["core_pulse"] or {}).get("score") == 95
+              and isinstance(rev0, int))
         sw_panes = srv.car_switch_screen("panes")
-        check("car_switch_screen switches car to panes", sw_panes["screen"] == "panes")
+        check("car_switch_screen switches car to panes and increments rev", sw_panes["screen"] == "panes" and sw_panes["rev"] > rev0)
         sw_core = srv.car_switch_screen("core")
-        check("car_switch_screen switches car back to core", sw_core["screen"] == "core")
+        check("car_switch_screen switches car back to core and increments rev", sw_core["screen"] == "core" and sw_core["rev"] > sw_panes["rev"])
         try:
             srv.car_switch_screen("bogus")
             bad_sc_rej = False
@@ -297,6 +310,11 @@ try:
             bad_sc_rej = e.code == "bad_request"
         check("car_switch_screen rejects invalid screen name", bad_sc_rej)
         srv.READONLY = True
+        try:
+            srv.car_select(direction=1)
+            ro_sel = False
+        except srv.HerdrError as e:
+            ro_sel = e.code == "read_only"
         try:
             srv.car_switch_screen("panes")
             ro_sw = False
@@ -308,6 +326,7 @@ try:
         except srv.HerdrError as e:
             ro_core = e.code == "read_only"
         srv.READONLY = False
+        check("READONLY refuses car_select", ro_sel)
         check("READONLY refuses car_switch_screen", ro_sw)
         check("READONLY refuses car_core_command", ro_core)
         cc_res = srv.car_core_command("why is storage yellow?", "Proxmox", "iPhone")
@@ -317,6 +336,33 @@ try:
               and state["last_core_command"]["approved_by"] == "iPhone")
         state["screen"] = "panes"
         state["active"] = False
+
+        # HTTPException (e.g. BadStatusLine) from car bridge degrades cleanly instead of raising 500
+        orig_unix_http = srv._UnixHTTP
+        try:
+            class _BadHttp:
+                def __init__(self, *a, **kw): pass
+                def request(self, *a, **kw): pass
+                def getresponse(self): raise srv.http.client.BadStatusLine("truncated")
+                def close(self): pass
+            srv._UnixHTTP = _BadHttp
+            st_bad = srv.car_status_view()
+            check("HTTPException on car bridge degrades cleanly without raising",
+                  st_bad["enabled"] is True and st_bad["relay_connected"] is False and st_bad["active"] is False)
+        finally:
+            srv._UnixHTTP = orig_unix_http
+
+        # Corrupt devices.json preserves last known devices in memory (never silently wipes on ValueError)
+        srv.DEVICES.clear()
+        srv.DEVICES["keepme"] = {"name": "Phone", "x": "AA", "y": "BB"}
+        srv._dev_stamp[0] = None
+        with open(srv.state_path("devices.json"), "w") as f:
+            f.write("{corrupt truncated")
+        kept = srv.devices()
+        check("corrupt devices.json keeps previous in-memory DEVICES instead of wiping", "keepme" in kept)
+        os.remove(srv.state_path("devices.json"))
+        srv.DEVICES.clear()
+        srv._dev_stamp[0] = None
 
         # Bridge down gracefully degrades car_status_view without raising
         srv.CAR_SOCK = os.path.join(tmp, "missing.sock")

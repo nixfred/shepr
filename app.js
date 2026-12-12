@@ -8,7 +8,7 @@
      3. No timer, retry or "auto" anything ever sends. A failed send is reported, never repeated.
      4. The private key never leaves the phone: it is generated non-extractable and only signs. */
 'use strict';
-const BUILD = 'v65';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
+const BUILD = 'v66';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
 
 // ---------------------------------------------------------------------------
 // 1. Service worker. Without this, a dead tailnet shows Safari's error page and
@@ -221,7 +221,7 @@ async function api(path, opts) {
       return api(path, Object.assign({}, opts, { retried: true }));
     }
     if (!opts.public && AUTH_CODES.indexOf(e.code) >= 0) {
-      if (method === 'GET' && !opts.rebound && S.hello && S.hello.can_rebind && await tryAutoRebind()) {
+      if (method === 'GET' && !opts.rebound && (e.code === 'unpaired' || e.code === 'unknown_device') && S.hello && S.hello.can_rebind && await tryAutoRebind()) {
         return api(path, Object.assign({}, opts, { rebound: true }));
       }
       showPair(e.code === 'unknown_device'
@@ -345,13 +345,18 @@ function appIsStale(serverBuild) {
 // One read at a time. A fresh read asked for while one is in flight (Send, pull to refresh) is not dropped: the read in flight
 // may have left before the change it needs to show, so it runs again once that one is back.
 let fetching = null, fetchAgain = false, carGen = 0;
+function carRevOf(c) { return c && typeof c.rev === 'number' ? c.rev : -1; }
 function fetchQueue(fresh) {
   if (!S.dev) return Promise.resolve();
   if (fetching) { if (fresh) fetchAgain = true; return fetching; }
   $('mini').classList.add('busy');
   const qGen = carGen;
+  const qStartedBusy = !!(S.talkStepBusy || S.talkScreenBusy);
+  const qRev = carRevOf(S.q && S.q.car);
   fetching = api('api/queue' + (fresh ? '?fresh=1' : '')).then((q) => {
-    const newerCar = (qGen !== carGen || S.talkStepBusy) && S.q && S.q.car ? S.q.car : null;
+    const incRev = carRevOf(q && q.car);
+    const keepLocalCar = (qStartedBusy || qGen !== carGen || S.talkStepBusy || S.talkScreenBusy || (incRev >= 0 && qRev >= 0 && incRev < qRev)) && S.q && S.q.car;
+    const newerCar = keepLocalCar ? S.q.car : null;
     S.q = q;
     if (newerCar && S.q) S.q.car = newerCar;
     setOnline(!q.cached); safeRender(); if (!q.cached) { appIsStale(q.build); updateBadge(); if (!S.ledgerAt || Date.now() - S.ledgerAt > 60000) loadLedger(); loadActivity(false); afterQueue(); }
@@ -3078,6 +3083,7 @@ function updateTalkChrome() {
   }
   if (modeBtn) {
     modeBtn.hidden = !(car && car.active);
+    modeBtn.disabled = !!(S.talkSending || S.talkKeyBusy || S.talkStepBusy || S.talkScreenBusy);
     if (isCore) {
       modeBtn.textContent = blockedCnt > 0 ? ('Herdr (' + blockedCnt + ')') : 'Herdr';
       modeBtn.classList.toggle('bad', blockedCnt > 0);
@@ -3089,14 +3095,15 @@ function updateTalkChrome() {
   if (box) {
     box.placeholder = isCore ? ('Dictate or type a command for ' + coreLbl + '\u2026') : 'Dictate or type your message\u2026';
   }
-  if (prevBtn) { prevBtn.hidden = !(car && car.active) || isCore; prevBtn.disabled = false; }
-  if (nextBtn) { nextBtn.hidden = !(car && car.active) || isCore; nextBtn.disabled = false; }
+  const navBusy = !!(S.talkSending || S.talkKeyBusy || S.talkScreenBusy);
+  if (prevBtn) { prevBtn.hidden = !(car && car.active) || isCore; prevBtn.disabled = navBusy; }
+  if (nextBtn) { nextBtn.hidden = !(car && car.active) || isCore; nextBtn.disabled = navBusy; }
   if (endBtn) endBtn.hidden = !(car && car.active);
   if (pairBar) pairBar.hidden = !!(car && car.active) || !(car && car.relay_connected);
   if (auq) {
     auq.hidden = !auqOn;
     if (auqH) auqH.textContent = (car && car.question) ? ('QUESTION: ' + car.question) : 'QUESTION WAITING \u00b7 ARROWS + SELECT';
-    auq.querySelectorAll('button').forEach((b) => { b.disabled = !!S.talkKeyBusy || !auqOn; });
+    auq.querySelectorAll('button').forEach((b) => { b.disabled = !!S.talkKeyBusy || !!S.talkStepBusy || !!S.talkScreenBusy || !auqOn; });
   }
   if (sendBtn) {
     const flashing = S.talkFlash && Date.now() < S.talkFlashUntil;
@@ -3111,11 +3118,11 @@ function updateTalkChrome() {
       sendBtn.disabled = false;
       setSendLabel(S.talkFlash, '');
     } else if (isCore) {
-      sendBtn.disabled = !!S.talkSending;
+      sendBtn.disabled = !!(S.talkSending || S.talkStepBusy || S.talkScreenBusy);
       setSendLabel(S.talkSending ? 'Sending\u2026' : ('SEND \u2192 ' + coreLbl),
                    S.talkSending ? '' : (coreLbl + ' active on car screen'));
     } else if (car && car.active && car.pane) {
-      sendBtn.disabled = !!S.talkSending;
+      sendBtn.disabled = !!(S.talkSending || S.talkStepBusy || S.talkScreenBusy);
       setSendLabel(S.talkSending ? 'Sending\u2026' : ('SEND \u2192 ' + (car.label || car.pane)),
                    S.talkSending ? '' : '\u2039 swipe to switch project \u203a');
     } else if (car && car.active) {
@@ -3246,7 +3253,7 @@ let talkStepQueue = [];
 let talkSwipeSuppressClickUntil = 0;
 async function stepCarPane(dir) {
   const car = S.q && S.q.car;
-  if (!car || !car.active || car.screen === 'core') return;
+  if (!car || !car.active || car.screen === 'core' || S.talkSending || S.talkKeyBusy || S.talkScreenBusy) return;
   const step = dir > 0 ? 1 : -1;
   if (S.talkStepBusy) {
     if (talkStepQueue.length < 5) talkStepQueue.push(step);
@@ -3254,12 +3261,14 @@ async function stepCarPane(dir) {
   }
   S.talkStepBusy = true;
   carGen += 1;
+  updateTalkChrome();
   try {
     let cur = step;
     while (cur !== 0) {
-      carGen += 1;
+      const stepGen = ++carGen;
       const next = await post('api/car/select', { dir: cur });
-      if (S.q && next) S.q.car = next;
+      if (stepGen !== carGen) break;
+      if (S.q && next) { S.q.car = next; carGen += 1; }
       S.talkFlash = ''; S.talkFlashUntil = 0;
       updateTalkChrome();
       const b = $('talksend');
@@ -3431,13 +3440,19 @@ async function stepCarPane(dir) {
 })();
 async function sendTalkKey(key, btnEl) {
   const car = S.q && S.q.car;
-  if (!car || !car.active || !car.pane || S.talkKeyBusy) return;
+  if (!car || !car.active || car.screen === 'core' || !car.pane || S.talkKeyBusy || S.talkStepBusy || S.talkScreenBusy) return;
   const host = car.host || localHost();
   const pane = car.pane;
+  const sendGen = carGen;
   S.talkKeyBusy = true;
   updateTalkChrome();
   try {
     const plan = await post('api/send/prepare', { host, pane, kind: 'keys', keys: [key] });
+    const nowCar = S.q && S.q.car;
+    if (carGen !== sendGen || !nowCar || !nowCar.active || nowCar.screen === 'core' || nowCar.pane !== pane) {
+      notify('Car target changed; key press cancelled.', true);
+      return;
+    }
     plan.kind = plan.kind || 'keys';
     // Safety floor: if Enter lands on an approval or risky command, open the confirm sheet instead of 1-tapping.
     if (plan.approves || plan.risk) {
@@ -3463,11 +3478,12 @@ async function sendTalkKey(key, btnEl) {
 }
 async function sendTalk() {
   const car = S.q && S.q.car;
-  if (!car || !car.active || S.talkSending) return;
+  if (!car || !car.active || S.talkSending || S.talkStepBusy || S.talkScreenBusy) return;
   const isCore = car.screen === 'core';
   if (!isCore && !car.pane) return;
   const text = S.talkDraft.trim();
   if (!text) { notify('Dictate or type a message first.', true); return; }
+  const sendGen = carGen;
   if (isCore) {
     const coreLbl = car.screen_label || 'Core';
     S.talkSending = true;
@@ -3494,6 +3510,11 @@ async function sendTalk() {
   updateTalkChrome();
   try {
     const plan = await post('api/send/prepare', { host, pane, kind: 'text', text });
+    const nowCar = S.q && S.q.car;
+    if (carGen !== sendGen || !nowCar || !nowCar.active || nowCar.screen === 'core' || nowCar.pane !== pane) {
+      notify('Car target changed while sending. Check the target and tap SEND again.', true);
+      return;
+    }
     plan.kind = plan.kind || 'text';
     plan.from_talk = true;
     plan.talk_label = lbl;
@@ -3523,26 +3544,32 @@ async function sendTalk() {
 }
 async function toggleCarScreenMode() {
   const car = S.q && S.q.car;
-  if (!car || !car.active) return;
+  if (!car || !car.active || S.talkSending || S.talkKeyBusy || S.talkStepBusy || S.talkScreenBusy) return;
   const nextScreen = car.screen === 'core' ? 'panes' : 'core';
-  carGen += 1;
+  S.talkScreenBusy = true;
+  const g = ++carGen;
+  updateTalkChrome();
   try {
     const r = await post('api/car/screen', { screen: nextScreen, view: nextScreen === 'core' ? 'Home' : '' });
-    if (S.q && r) S.q.car = r;
+    if (g === carGen && S.q && r) { S.q.car = r; carGen += 1; }
     updateTalkChrome();
   } catch (e) {
     notify(e.message, true);
+  } finally {
+    S.talkScreenBusy = false;
+    updateTalkChrome();
   }
 }
 function endCarSession() {
-  carGen += 1;
+  const g = ++carGen;
   return post('api/car/end', {}).then((r) => {
-    if (S.q && S.q.car) {
+    if (g === carGen && S.q && S.q.car) {
       S.q.car.active = false; S.q.car.car_online = false; S.q.car.expires = null;
       if (r && r.status) Object.assign(S.q.car, {
         active: !!r.status.active, car_online: !!r.status.car_online, expires: r.status.expires || null,
         pane: r.status.active_pane || null, label: r.status.active_label || null,
       });
+      carGen += 1;
     }
     updateTalkChrome();
     if (S.tab === 'settings') paintMain();
@@ -3552,11 +3579,14 @@ function endCarSession() {
 }
 let carPolling = false;
 function pollCarStatus() {
-  if (carPolling || S.talkStepBusy || !S.dev || !S.q || !S.q.car || !S.q.car.enabled) return;
+  if (carPolling || S.talkStepBusy || S.talkScreenBusy || !S.dev || !S.q || !S.q.car || !S.q.car.enabled) return;
   carPolling = true;
   const g = carGen;
+  const curRev = carRevOf(S.q.car);
   api('api/car/status').then((c) => {
-    if (g !== carGen || S.talkStepBusy) return;
+    if (g !== carGen || S.talkStepBusy || S.talkScreenBusy) return;
+    const incRev = carRevOf(c);
+    if (incRev >= 0 && curRev >= 0 && incRev < curRev) return;
     if (S.q && c) { S.q.car = c; updateTalkChrome(); }
   }).catch(() => {}).finally(() => { carPolling = false; });
 }

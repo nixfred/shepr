@@ -1,6 +1,18 @@
 Shepr change log. Newest first.
 Every outside contribution is listed with the contributor's GitHub profile and, when one could be verified, their X profile.
 
+2026-12-12  server+app  v66: Hardened Talk send/swipe locking, SW shell cache, & bridge fault isolation
+  - Serialized Talk send/key, swipe, and Herdr/Core screen switch actions in `app.js` with `carGen` + monotonic server `rev` (`CAR_LOCK` in
+    `server.py`) so an in-flight `sendTalk` never commits after a target change and background `fetchQueue` / `pollCarStatus` polls never
+    revert a freshly swiped pane or screen switch.
+  - Caught `http.client.HTTPException` in `_car_call()` so a dropped or truncated car bridge response degrades cleanly to offline instead of
+    returning HTTP 500 on `/api/queue`.
+  - Enforced `SHEPR_READONLY` on `car_select()`, kept all simultaneously blocked sub-tabs visible in `select_main_agents()`, and moved
+    blocked-pane question parsing after main-agent selection with a 16-pane cap so Talk AUQ headers show the real question text.
+  - Hardened `sw.js` shell fetch so 5xx restart blips fall back to cache and late 200 responses still update the cache instead of being dropped.
+  - Preserved last-known `DEVICES` on unreadable `devices.json`, avoided clearing locked `WHO_LOCKS` entries in `whois_cached()`, and stopped
+    auto-rebind from firing on `bad_signature`.
+
 2026-12-11  server+app  v65: Unified car screen sync, 1-tap Herdr/Core screen switch, and live Core pulse
   - `car_status_view()` now surfaces live `core_pulse` (dashboard score/RED/AMBER counts) and `blocked_count` from the local car bridge.
   - Added signed `POST /api/car/screen` (`car_switch_screen`) in `server.py` with `SHEPR_READONLY` enforcement.
