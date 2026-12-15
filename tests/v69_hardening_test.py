@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -238,8 +239,15 @@ try:
     # 13. Frontend & SW static checks + BUILD == sw.js VERSION
     app_js = open(os.path.join(root, "app.js"), encoding="utf-8").read()
     sw_js = open(os.path.join(root, "sw.js"), encoding="utf-8").read()
-    check("version sync: BUILD in app.js matches sw.js VERSION (v69)",
-          "const BUILD = 'v69';" in app_js and "const VERSION = 'shepr-v69';" in sw_js)
+    m_b = re.search(r"const BUILD = '([^']+)';", app_js)
+    m_v = re.search(r"const VERSION = 'shepr-([^']+)';", sw_js)
+    check("version sync: BUILD in app.js matches sw.js VERSION",
+          bool(m_b and m_v and m_b.group(1) == m_v.group(1)), (m_b and m_b.group(1), m_v and m_v.group(1)))
+    m_sp = re.search(r"function showPlan\(plan\)\s*\{(.*?)\n\}", app_js, re.S)
+    sp_body = m_sp.group(1) if m_sp else ""
+    check("app.js: showPlan arms sheetTimer AFTER openSheet so confirm Send button is never stuck disabled",
+          "openSheet(box);" in sp_body and "sheetTimer = setTimeout(" in sp_body
+          and sp_body.index("openSheet(box);") < sp_body.index("sheetTimer = setTimeout("))
     check("app.js: loadTail keeps rendered content on transient errors and resets S.tailText on initial error",
           "const hasLive = S.tailText !== null" in app_js and "const missingDom = !$('live')" in app_js)
     check("app.js: api() retries GET once on transient network drop and never retries POST",

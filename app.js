@@ -8,7 +8,7 @@
      3. No timer, retry or "auto" anything ever sends. A failed send is reported, never repeated.
      4. The private key never leaves the phone: it is generated non-extractable and only signs. */
 'use strict';
-const BUILD = 'v69';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
+const BUILD = 'v70';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
 
 // ---------------------------------------------------------------------------
 // 1. Service worker. Without this, a dead tailnet shows Safari's error page and
@@ -1988,11 +1988,11 @@ function showPlan(plan) {
   // WHY: the sheet appears under the thumb that just tapped Send in the dock. A short dead time
   // stops a double-tap or a late touch from confirming something nobody has read yet.
   go.disabled = true;
-  sheetTimer = setTimeout(() => { go.disabled = false; }, plan.risk ? 2500 : 700);   // a risky approval gets time to be read
   const row = el('div', 'btns');
   row.append(btn('Cancel', '', closeSheet), go);
   box.append(row);
   openSheet(box);
+  sheetTimer = setTimeout(() => { go.disabled = false; }, plan.risk ? 2500 : 700);   // a risky approval gets time to be read (armed AFTER openSheet clears prior timer)
 }
 
 function commit(plan, goBtn) {
