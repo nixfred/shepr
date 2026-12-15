@@ -261,7 +261,7 @@ check("multi + words: the whole sequence runs, and the row you typed in (now sho
 # ---- the poller reads each blocked agent's screen, so the phone can say WHAT it is waiting on (or that nothing is on screen)
 SCREENS = {"w1:p1": "Which approach?\n\n❯ 1. One\n  2. Two\n  3. Type something.\n──────\n  4. Chat about this", "w2:p1": "I am thinking about something.\nNo question here."}
 srv.read_tail = lambda host, pane, lines, max_bytes=None: SCREENS[pane]
-raw = lambda pane, st: {"pane_id": pane, "agent_status": st, "state_change_seq": 1, "cwd": "/x", "agent_session": {}, "workspace_id": "w"}
+raw = lambda pane, st: {"pane_id": pane, "agent_status": st, "state_change_seq": 1, "cwd": "/x", "agent_session": {}, "workspace_id": pane.split(":")[0]}
 srv.run_herdr = lambda machine, args, timeout=10, want_json=True: ({"result": {"agents": [raw("w1:p1", "blocked"), raw("w2:p1", "blocked"), raw("w3:p1", "working")]}} if args[:2] == ["agent", "list"] else {"result": {"workspaces": []}})
 hh, ags, _ws, err = srv.poll_host({"id": "gus", "machine": None, "kind": "local", "enabled": True})
 sh = {a["pane_id"]: srv.shape_agent({"id": "gus"}, a, {}) for a in ags}

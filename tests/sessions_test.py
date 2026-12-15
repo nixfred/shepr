@@ -103,9 +103,9 @@ check("a session goes through --session NAME, in front of the subcommand", seen_
 srv.bounded_run = real_bounded
 
 # ---- a whole poll: two sessions that both have a pane called w1:p1 stay two different agents
-def agent(pane, st, seq): return {"pane_id": pane, "agent_status": st, "state_change_seq": seq, "workspace_id": "w1", "agent": "claude", "cwd": "/home/pi/Projects/" + pane.replace(":", "_"),
+def agent(pane, st, seq): return {"pane_id": pane, "agent_status": st, "state_change_seq": seq, "workspace_id": pane.split(":")[0], "agent": "claude", "cwd": "/home/pi/Projects/" + pane.replace(":", "_"),
                                   "terminal_title_stripped": "t", "agent_session": {}}
-per = {None: [agent("w1:p1", "blocked", 3)], "work": [agent("w1:p1", "blocked", 3), agent("w1:p2", "working", 1)], "hrtest": [], "vic": [agent("w1:p1", "blocked", 8)]}
+per = {None: [agent("w1:p1", "blocked", 3)], "work": [agent("w1:p1", "blocked", 3), agent("w2:p1", "working", 1)], "hrtest": [], "vic": [agent("w1:p1", "blocked", 8)]}
 def fake_run2(machine, args, timeout=10, want_json=True):
     key = str(machine) if isinstance(machine, srv.Session) else machine
     if args[:2] == ["session", "list"]: return {"sessions": SESSIONS}
@@ -122,7 +122,7 @@ fresh(); srv.STATE["hosts"].clear(); srv.STATE["seen"].clear(); srv._absent.clea
 srv.poll_all(wait=10)
 q = srv.build_queue()
 by = {(a["host"], a["pane"]): a for a in q["agents"]}
-check("the queue holds the default session's agent and both of 'work's, each under its own host", set(by) == {(me, "w1:p1"), (f"{me}/work", "w1:p1"), (f"{me}/work", "w1:p2")})
+check("the queue holds the default session's agent and both of 'work's, each under its own host", set(by) == {(me, "w1:p1"), (f"{me}/work", "w1:p1"), (f"{me}/work", "w2:p1")})
 check("a session's agents are named after that session's own workspaces", by[(f"{me}/work", "w1:p1")]["workspace"] == "ws-work" and by[(me, "w1:p1")]["workspace"] == "ws-default")
 check("the host list shows the session next to the machine, all ok", [h["id"] for h in q["hosts"]] == [me, f"{me}/work", f"{me}/hrtest"] and all(h["status"] == "ok" for h in q["hosts"]))
 seen = srv.STATE["seen"]
@@ -131,7 +131,7 @@ h = srv.need_host(f"{me}/work")
 check("need_host finds a session host, and what is sent to it goes to that session", isinstance(h["machine"], srv.Session))
 got = []
 srv.run_herdr = lambda machine, args, **k: (got.append((machine, args)), fake_run2(machine, args, **k))[1]
-srv.get_agent(h, "w1:p2")
+srv.get_agent(h, "w2:p1")
 check("reading a pane of a session host reaches that session's herdr", got and got[0][0] == "work" and isinstance(got[0][0], srv.Session))
 
 # ---- the two lists vouch for different hosts
@@ -156,7 +156,7 @@ check("...and so are its ledger rows, after two real lists in a row", not [k for
 
 # ---- `shepr status` (the bar badge) counts the other sessions too
 SESSIONS[:] = [row("default", default=True), row("work")]
-per["work"] = [agent("w1:p1", "blocked", 4), agent("w1:p2", "working", 1)]
+per["work"] = [agent("w1:p1", "blocked", 4), agent("w2:p1", "working", 1)]
 fresh(); srv.run_herdr = fake_run2
 args = types.SimpleNamespace(json=True)
 buf = io.StringIO()

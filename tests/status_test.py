@@ -158,7 +158,7 @@ with tempfile.TemporaryDirectory() as td:
     for line in (f"ExecStart={sym_srv} 8742 --tailnet", f"ExecStart=-{sym_srv} 8742 --tailnet", f"ExecStart=+@{sym_srv} 8742 --tailnet"):
         check(f"SEC-10: _service_runs matches {line.split('=')[1].split()[0]}", srv._service_runs(line, os.path.realpath(SERVER)))
 
-    # 7. status collapses multi-tab herdr workspaces to one main pane per workspace (blocked sub-tab still wins)
+    # 7. status strictly collapses multi-tab herdr workspaces to one main pane per workspace (active main tab stays, sub-tab never steals)
     ag_mt = [
         {"pane_id": "w1:p1", "workspace_id": "w1", "tab_id": "w1:t1", "agent": "claude", "agent_status": "idle", "cwd": "/x/alpha", "terminal_title_stripped": ""},
         {"pane_id": "w1:p2", "workspace_id": "w1", "tab_id": "w1:t2", "agent": "claude", "agent_status": "working", "cwd": "/x/alpha", "terminal_title_stripped": ""},
@@ -171,7 +171,7 @@ with tempfile.TemporaryDirectory() as td:
     ]
     herdr_mt = os.path.join(td, "herdr-mt"); stub_herdr(herdr_mt, ag_mt, ws_mt)
     d = json.loads(status(home, state, herdr_mt, "--json").stdout)
-    check("status: collapses multi-tab workspaces to 1 main pane per workspace and elevates blocked sub-tab",
-          d.get("counts") == {"working": 1, "blocked": 1} and [w["pane"] for w in d.get("waiting", [])] == ["w2:p2"], d)
+    check("status: collapses multi-tab workspaces strictly to 1 active main pane per workspace",
+          d.get("counts") == {"working": 1, "idle": 1} and d.get("waiting") == [], d)
 
 sys.exit(1 if bad else 0)

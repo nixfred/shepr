@@ -1,6 +1,27 @@
 Shepr change log. Newest first.
 Every outside contribution is listed with the contributor's GitHub profile and, when one could be verified, their X profile.
 
+2026-12-15  server+app  v71: Strict one-main-session-per-project + Grok Build deep bug-hunt fixes + Talk hardening
+  - Enforced strictly ONE main session per project workspace in `select_main_agents()` (`active_tab_id > focused > natural pane_id`
+    ascending): blocked or working sub-agent tabs never duplicate or displace a project's main session, missing `tab_id` or omitted
+    `active_tab_id` never disable collapsing, cached `active_tab_id` merges cleanly across partial `workspace list` responses, and
+    herdr ssh/tmux tabs compete inside `select_main_agents()` instead of being dropped when a helper exists.
+  - Fixed `note_seen()` and `watch_local()` state tracking across collapsed tabs: tracks all live panes so hiding/unhiding a tab
+    never re-arms 15s `quiet` pushes or logs false `answered`/`done` events, migrates unchanged blocked dialogs across
+    `state_change_seq` bumps without duplicate pushes, and maps collapsed sub-agent risks to the workspace's published main pane.
+  - Fixed `whois_cached()` grace window using a fixed `grace_until` deadline so a prolonged `tailscale whois` outage fails closed
+    after 60s instead of refreshing indefinitely; disabled git `alias.*` overrides in `_git()` and `_git_filter_disables()`;
+    voted `_strip_tmux_splits()` over the bottom 45-line viewport window with 8-col tabs and skin-tone/flag widths; requested
+    `pane_active` in `tmux_panes()`; raised blocked `_ask` parse cap from 16 to 64.
+  - Fixed `watch.py` `_prune()` rebuilding `_msg_idx` across 60s watch passes for long streaming replies and checking `(st_dev, st_ino)`
+    for same-size atomic inode replacements.
+  - Hardened `app.js` and `sw.js`: added `publishedPane()` workspace fallback for boot hashes and push taps, keyed `paintMulti` on
+    question+options instead of `seq`, guarded `swDescribe()` fallback when `quiet`/`risk` has no visible matching row, added
+    confirm sheet on Talk `End car`, preserved Talk metadata across `openSkipSheet`, and refreshed car status on Talk resume.
+
+2026-12-15  app  v70: Hotfix confirm sheet Send button timer order
+  - Armed `sheetTimer` after `openSheet(box)` in `showPlan()` so `openSheet()`'s cleanup never cancels the 700ms unlock timer.
+
 2026-12-15  server+app  v69: Eliminate "Load failed" session lockups, harden keep-alive/multi-tab/SW edge cases
   - Fixed permanent "Could not read this session: Load failed" lockup in `app.js`: `loadTail()` now preserves already-rendered terminal
     output across transient network drops, resets `S.tailText`/`S.hist` on initial-load errors, checks missing `#live` DOM on recovery,

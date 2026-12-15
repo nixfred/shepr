@@ -260,7 +260,8 @@ try:
         finally:
             srv.need_host, srv.get_agent, srv.read_tail = orig_need, orig_get, orig_tail
 
-        # select_main_agents collapses multi-tab workspaces to one main pane while keeping all simultaneously blocked sub-tabs
+        # select_main_agents strictly keeps ONE main pane per workspace (active_tab_id > focused > oldest pane_id):
+        # never lets blocked or working sub-agents duplicate or steal the project's main session.
         collapsed = srv.select_main_agents(
             [
                 {"pane_id": "wAN:p1", "workspace_id": "wAN", "tab_id": "wAN:t1", "agent_status": "done", "state_change_seq": 143},
@@ -271,8 +272,8 @@ try:
             ],
             {"wAN": "wAN:t3", "wAZ": "wAZ:t1"},
         )
-        check("select_main_agents collapses 5 sub-tab panes across 2 workspaces to 2 main panes",
-              [a["pane_id"] for a in collapsed] == ["wAN:p3", "wAZ:p3"])
+        check("select_main_agents keeps active main tab per workspace even when a sub-tab is blocked",
+              [a["pane_id"] for a in collapsed] == ["wAN:p3", "wAZ:p1"] and collapsed[1].get("_hidden_blocked") == 1)
 
         multi_blocked = srv.select_main_agents(
             [
@@ -282,8 +283,8 @@ try:
             ],
             {"wB": "wB:t3"},
         )
-        check("select_main_agents keeps both simultaneously blocked sub-tabs while dropping idle sibling",
-              [a["pane_id"] for a in multi_blocked] == ["wB:p2", "wB:p1"])
+        check("select_main_agents strictly keeps only the active main tab even with two blocked sub-tabs",
+              [a["pane_id"] for a in multi_blocked] == ["wB:p3"] and multi_blocked[0].get("_hidden_blocked") == 2)
 
         # Core dashboard screen detection, core_pulse, car_switch_screen, & car_core_command
         state["active"] = True

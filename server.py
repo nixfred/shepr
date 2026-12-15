@@ -286,7 +286,7 @@ TMUX_CACHE_S = 2.0                                                       # one l
 TMUX_TARGET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]{0,99}$")       # never starts with "-": ssh would read it as an option
 TMUX_SESSION_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_ -]{0,63}$")
 TMUX_FMT = "\t".join("#{%s}" % k for k in ("session_name", "window_id", "window_name", "pane_id", "pane_current_path",
-                                            "pane_current_command", "window_activity"))
+                                            "pane_current_command", "window_activity", "pane_active"))
 _TMUX_SEEN = {}                                                          # (target, sessions) -> (time, (agents, ws))
 _TMUX_LOCK = threading.Lock()
 
@@ -367,7 +367,7 @@ def tmux_panes(machine, fresh=False):
         return hit[1]
     tail = ' && printf \'NOW %s\\n\' "$(date +%s)"'
     scopes = [["-s", "-t", "=" + s] for s in machine.sessions] or [["-a"]]
-    now, agents, ws, seen_win = None, [], {}, set()
+    now, agents, ws, win_idx = None, [], {}, {}
     for scope in scopes:
         out = tmux_ssh(machine, "tmux list-panes " + " ".join(shlex.quote(x) for x in scope) + " -F " + shlex.quote(TMUX_FMT) + tail)
         for line in out.splitlines():
@@ -378,23 +378,30 @@ def tmux_panes(machine, fresh=False):
                     pass
                 continue
             f = line.split("\t")
-            if len(f) != 7 or not re.fullmatch(r"@\d+", f[1]) or not re.fullmatch(r"%\d+", f[3]):
+            if len(f) < 7 or not re.fullmatch(r"@\d+", f[1]) or not re.fullmatch(r"%\d+", f[3]):
                 continue
-            ses, wid, wname, pid, path, cmd, act = f
-            # Keep only the main pane (first pane) per tmux window so split sub-agent panes do not clutter the phone.
+            ses, wid, wname, pid, path, cmd, act = f[:7]
+            pactive = len(f) >= 8 and f[7] == "1"
             win_key = (ses, wid)
-            if win_key in seen_win:
-                continue
-            seen_win.add(win_key)
+            if win_key in win_idx:
+                idx, had_active = win_idx[win_key]
+                if had_active or not pactive:
+                    continue
             try:
                 act = int(act)
             except ValueError:
                 act = 0
             w = "w" + wid[1:]
             ws[w] = clean_text(ses)[:64]
-            agents.append({"pane_id": f"{w}:p{pid[1:]}", "agent": "tmux", "agent_status": "idle", "state_change_seq": None,
-                           "terminal_title": clean_text(f"{wname} ({cmd})")[:120], "cwd": clean_text(path)[:300],
-                           "workspace_id": w, "focused": False, "_act": act})
+            row = {"pane_id": f"{w}:p{pid[1:]}", "agent": "tmux", "agent_status": "idle", "state_change_seq": None,
+                   "terminal_title": clean_text(f"{wname} ({cmd})")[:120], "cwd": clean_text(path)[:300],
+                   "workspace_id": w, "focused": pactive, "_act": act}
+            if win_key in win_idx:
+                agents[win_idx[win_key][0]] = row
+                win_idx[win_key] = (win_idx[win_key][0], True)
+            else:
+                win_idx[win_key] = (len(agents), pactive)
+                agents.append(row)
     now = now if now is not None else int(time.time())
     for a in agents:
         act = a.pop("_act")
@@ -508,18 +515,29 @@ _TMUX_CONT_BLOCK_RE = re.compile(r"^\s*(?:[●•◦◯❯>⎿─━╌╍│├
 def _line_display_cells(line):
     """Map each character in `line` to its terminal display column (start, end, idx, ch)."""
     out, col, n = [], 0, len(line)
+    in_flag_ri = False
     for i, ch in enumerate(line):
+        cp = ord(ch)
         nxt = line[i + 1] if i + 1 < n else ""
         if ch == "\t":
-            w = 4
-        elif (i > 0 and line[i - 1] == "\u200d") or unicodedata.category(ch) in ("Mn", "Me", "Cf"):
+            w = 8 - (col % 8)
+            in_flag_ri = False
+        elif ((i > 0 and line[i - 1] == "\u200d")
+              or 0xFE00 <= cp <= 0xFE0F
+              or 0x1F3FB <= cp <= 0x1F3FF
+              or unicodedata.category(ch) in ("Mn", "Me", "Cf")):
             w = 0
+        elif 0x1F1E6 <= cp <= 0x1F1FF:
+            w = 0 if in_flag_ri else 2
+            in_flag_ri = not in_flag_ri
         elif (unicodedata.east_asian_width(ch) in ("W", "F")
               or (nxt and ord(nxt) == 0xFE0F)
-              or 0x1F300 <= ord(ch) <= 0x1FAFF):
+              or 0x1F300 <= cp <= 0x1FAFF):
             w = 2
+            in_flag_ri = False
         else:
             w = 1
+            in_flag_ri = False
         out.append((col, col + w, i, ch))
         col += w
     return out, col
@@ -535,8 +553,10 @@ def _strip_tmux_splits(text):
     non_empty = [l for l in lines if l.strip()]
     if len(non_empty) < 6:
         return text
+    # Vote over the bottom viewport window (~45 lines) so 300-line full-width scrollback never dilutes the active split.
+    sample = non_empty[-45:]
     counts = {}
-    for l in non_empty:
+    for l in sample:
         cells, _ = _line_display_cells(l)
         seen = set()
         for sc, _ec, _idx, ch in cells:
@@ -547,11 +567,11 @@ def _strip_tmux_splits(text):
         return text
     split_col, _hits = max(counts.items(), key=lambda kv: kv[1])
     near_hits = sum(c for col, c in counts.items() if abs(col - split_col) <= 1)
-    if near_hits < max(5, int(len(non_empty) * 0.45)):
+    if near_hits < max(5, int(len(sample) * 0.6)):
         return text
     # A real vertical split has right-hand pane content or tee junctions; never crop a closed single-pane box/table.
     right_lines = 0
-    for l in non_empty:
+    for l in sample:
         cells, _ = _line_display_cells(l)
         for sc, _ec, idx, ch in cells:
             if abs(sc - split_col) <= 1 and ch in _TMUX_DIV_CHARS:
@@ -1030,15 +1050,32 @@ def history_page(path, before):
     return got, (oldest if oldest > 0 else None), size, note
 
 
-def note_seen(host, agents, now, ws=None):
-    """Record the first time each blocked/done agent was seen in its current state."""
+def _blocked_fp(a):
+    ask = a.get("_ask") if isinstance(a.get("_ask"), dict) else None
+    if not ask:
+        return None
+    return [ask.get("q") or "", int(ask.get("n") or 0), bool(ask.get("menu")), bool(ask.get("multi"))]
+
+
+def note_seen(host, agents, now, ws=None, published=None):
+    """Record the first time each blocked/done agent was seen in its current state.
+    Tracks all panes on the host so collapsing/switching tabs never loses state or fires
+    spurious done/answered events, while only logging/pushing transitions for published main panes."""
     hid = host["id"]
     hs = STATE["hosts"].setdefault(hid, {"watching_since": now, "last_ok": None})
     prev_ok = hs.get("last_ok")
     exact_ok = prev_ok is not None and now - prev_ok <= 3 * POLL_S
-    live, changed = set(), False
+    pub_ids = None if published is None else {a["pane_id"] for a in published}
+    prev_blocked = {}
+    for k, ent in list(STATE["seen"].items()):
+        if k.startswith(hid + "|") and k.endswith("|blocked"):
+            parts = k.split("|")
+            if len(parts) >= 4:
+                prev_blocked[parts[1]] = (k, ent)
+    live, migrated, changed = set(), set(), False
     live_w = set()
     for a in agents:
+        is_pub = pub_ids is None or a["pane_id"] in pub_ids
         if a["agent_status"] == "working":   # when a turn began, for "working 12m" and for "quiet since": kept in memory only
             wk = f"{hid}|{a['pane_id']}|{a.get('state_change_seq')}"
             live_w.add(wk)
@@ -1049,21 +1086,38 @@ def note_seen(host, agents, now, ws=None):
         live.add(key)
         if key in STATE["seen"]:
             continue
+        fp = _blocked_fp(a) if a["agent_status"] == "blocked" else None
+        # S8: if herdr bumped state_change_seq while the exact same blocked dialog stayed up,
+        # carry the original wait sighting forward instead of logging a fake "answered" + second push.
+        if a["agent_status"] == "blocked" and a["pane_id"] in prev_blocked:
+            old_k, old_ent = prev_blocked[a["pane_id"]]
+            old_fp = old_ent.get("fp")
+            if old_k != key and fp is not None and old_fp == fp:
+                migrated.add(old_k)
+                STATE["seen"].pop(old_k, None)
+                new_ent = dict(old_ent)
+                new_ent["pub"] = bool(old_ent.get("pub", True) or is_pub)
+                STATE["seen"][key] = new_ent
+                changed = True
+                continue
         t, basis = now, "observed" if exact_ok else "first-look"
         if not exact_ok and host["kind"] == "local":
             mt = transcript_mtime(a)
             if mt and mt < now:
                 t, basis = mt, "transcript"
         label = (ws or {}).get(a.get("workspace_id")) or os.path.basename((a.get("cwd") or a.get("foreground_cwd") or "").rstrip("/")) or a["pane_id"]
-        STATE["seen"][key] = {"t": t, "exact": exact_ok, "basis": basis, "label": label}
-        if exact_ok and not a.get("_auto_trusted"):   # a transition we watched happen (not what was already true when the host started, and not a folder-trust Shepr just auto-answered)
+        ent = {"t": t, "exact": exact_ok, "basis": basis, "label": label, "pub": is_pub}
+        if fp is not None:
+            ent["fp"] = fp
+        STATE["seen"][key] = ent
+        if exact_ok and is_pub and not a.get("_auto_trusted"):   # a transition we watched happen on a published main pane
             PUSH_EVENTS.append(a["agent_status"])
             ask = a.get("_ask") if isinstance(a.get("_ask"), dict) else {}
             log_event(a["agent_status"], hid, a["pane_id"], label, **({"q": str(ask["q"])[:160]} if a["agent_status"] == "blocked" and ask.get("q") else {}))
         changed = True
-    for key in [k for k in STATE["seen"] if k.startswith(hid + "|") and k not in live]:
+    for key in [k for k in STATE["seen"] if k.startswith(hid + "|") and k not in live and k not in migrated]:
         ent = STATE["seen"].pop(key); changed = True
-        if exact_ok and ent.get("exact") and key.endswith("|blocked"):   # a wait we watched from its first moment to its last
+        if exact_ok and ent.get("exact") and ent.get("pub", True) and key.endswith("|blocked"):   # a wait we watched from its first moment to its last
             record_wait(hid, ent.get("label") or key.split("|")[1], ent["t"], now)
             log_event("answered", hid, key.split("|")[1], ent.get("label") or key.split("|")[1], wait=int(max(0, now - ent["t"])))
     for wk in [k for k in WORKING if k.startswith(hid + "|") and k not in live_w]:
@@ -1176,21 +1230,32 @@ def session_written(agent):
         return None
 
 
-def watch_local(host, agents, ws, now):
+def watch_local(host, agents, ws, now, published=None):
     """For a host that is this machine: which Claude session each open terminal holds, when each working one last wrote, and
-    which have gone quiet. Called under LOCK from the poll. A remote host has no session files here, so it is never judged."""
+    which have gone quiet. Called under LOCK from the poll. Only published main panes emit quiet pushes so collapsed
+    sub-agents never spam notifications or deep-link to a hidden pane."""
     hid = host["id"]
+    pub_ids = None if published is None else {a["pane_id"] for a in published}
+    pub_by_ws = {}
+    for p in (published if published is not None else agents):
+        wid = p.get("workspace_id") or (p["pane_id"].split(":", 1)[0] if ":" in p["pane_id"] else "")
+        if wid:
+            pub_by_ws[wid] = p["pane_id"]
     for sid in [k for k, v in SID_AGENT.items() if v["host"] == hid]:
         del SID_AGENT[sid]
     for a in agents:
         sess = a.get("agent_session") or {}
+        wid = a.get("workspace_id") or (a["pane_id"].split(":", 1)[0] if ":" in a["pane_id"] else "")
         label = (ws or {}).get(a.get("workspace_id")) or os.path.basename((a.get("cwd") or "").rstrip("/")) or a["pane_id"]
         if sess.get("agent") == "claude" and sess.get("kind") == "id" and isinstance(sess.get("value"), str):
-            SID_AGENT[sess["value"]] = {"host": hid, "pane": a["pane_id"], "label": label, "status": a["agent_status"]}
+            mapped_pane = a["pane_id"] if (pub_ids is None or a["pane_id"] in pub_ids) else (pub_by_ws.get(wid) or a["pane_id"])
+            SID_AGENT[sess["value"]] = {"host": hid, "pane": mapped_pane, "label": label, "status": a["agent_status"]}
         if a["agent_status"] != "working":
             continue
         wrote = session_written(a)
         a["_active"] = wrote
+        if pub_ids is not None and a["pane_id"] not in pub_ids:
+            continue
         wk = f"{hid}|{a['pane_id']}|{a.get('state_change_seq')}"
         began = WORKING.get(wk) or {"t": now, "exact": False}
         if wrote is None:
@@ -1305,17 +1370,25 @@ def _poll_tmux(host, now):
 _MAIN_STATUS_ORDER = {"blocked": 0, "working": 1, "done": 2, "idle": 3, "unknown": 4}
 
 
+_PANE_NUM_RE = re.compile(r":p(\d+)$")
+
+
+def _pane_num_key(pane_id):
+    pid = str(pane_id or "")
+    m = _PANE_NUM_RE.search(pid)
+    return (0, int(m.group(1)), pid) if m else (1, 0, pid)
+
+
 def select_main_agents(agents, ws_active_tab):
-    """Collapse multi-tab/sub-pane herdr workspaces down to one main agent pane per workspace
-    while keeping every simultaneously blocked sub-tab visible so no AskUserQuestion is hidden
-    or falsely logged as answered. Only collapses workspaces present in ws_active_tab whose
-    agents carry tab_id. Priority: blocked > active_tab_id > focused > status > seq > pane_id."""
-    if not ws_active_tab:
-        return agents
+    """Collapse multi-tab/sub-pane herdr workspaces down to STRICTLY ONE main agent pane per workspace.
+    Priority: active_tab_id > focused > oldest/main pane_id (natural numeric order).
+    Never emits multiple rows for one project and never lets a sub-agent steal the project slot."""
+    ws_active_tab = ws_active_tab or {}
     by_ws, order = {}, []
     for a in agents:
-        wid = a.get("workspace_id")
-        if wid and wid in ws_active_tab and a.get("tab_id"):
+        pid = a.get("pane_id") or ""
+        wid = a.get("workspace_id") or (pid.split(":", 1)[0] if ":" in pid else "")
+        if wid:
             if wid not in by_ws:
                 by_ws[wid] = []
                 order.append(("_ws_", wid))
@@ -1330,18 +1403,15 @@ def select_main_agents(agents, ws_active_tab):
         active_tab = ws_active_tab.get(val)
         group = by_ws[val]
         group.sort(key=lambda a: (
-            0 if a.get("agent_status") == "blocked" else 1,
             0 if (active_tab and a.get("tab_id") == active_tab) else 1,
             0 if a.get("focused") else 1,
-            _MAIN_STATUS_ORDER.get(a.get("agent_status"), 4),
-            -(a.get("state_change_seq") or 0),
-            a.get("pane_id") or "",
+            _pane_num_key(a.get("pane_id")),
         ))
-        blocked = [a for a in group if a.get("agent_status") == "blocked"]
-        if len(blocked) > 1:
-            picked.extend(blocked)
-        else:
-            picked.append(group[0])
+        winner = group[0]
+        hb = sum(1 for x in group[1:] if x.get("agent_status") == "blocked")
+        if hb:
+            winner["_hidden_blocked"] = hb
+        picked.append(winner)
     return picked
 
 
@@ -1390,6 +1460,10 @@ def _poll_host(host):
         ws_active_tab = {w["workspace_id"]: w.get("active_tab_id") for w in wlist if isinstance(w, dict) and w.get("active_tab_id")}
         asleep_ws = {w["workspace_id"] for w in wlist if isinstance(w, dict) and w.get("agent_status") == "unknown"}
         with LOCK:
+            _prev_ws, prev_tabs = HOST_WS_CACHE.get(host["id"], ({}, {}))
+            for wid in ws:
+                if wid not in ws_active_tab and wid in prev_tabs:
+                    ws_active_tab[wid] = prev_tabs[wid]
             HOST_WS_CACHE[host["id"]] = (dict(ws), dict(ws_active_tab))
     except (HerdrError, KeyError, TypeError):
         with LOCK:
@@ -1397,13 +1471,15 @@ def _poll_host(host):
             ws, ws_active_tab = dict(prev_ws), dict(prev_tabs)
         asleep_ws = None
     # Surface herdr panes attached to remote/nested tmux sessions (e.g. ssh host tmux attach)
-    # that `herdr agent list` omits because the agent runs inside tmux on another machine.
+    # that `herdr agent list` omits; let them compete inside select_main_agents() so an active
+    # ssh/tmux tab is never hidden by a helper agent while still enforcing strictly 1 row per workspace.
     try:
         plist = run_herdr(host["machine"], ["pane", "list"], timeout=9)["result"]["panes"]
         if isinstance(plist, list):
-            covered_ws = {a.get("workspace_id") for a in agents if a.get("workspace_id")}
+            seen_pids = {a["pane_id"] for a in agents}
             for p in plist:
-                if _is_herdr_tmux_pane(p) and p.get("workspace_id") not in covered_ws:
+                if _is_herdr_tmux_pane(p) and p["pane_id"] not in seen_pids:
+                    seen_pids.add(p["pane_id"])
                     agents.append(_pane_to_tmux_agent(p))
                     if asleep_ws is not None and p.get("workspace_id"):
                         asleep_ws.discard(p["workspace_id"])
@@ -1413,7 +1489,7 @@ def _poll_host(host):
         ASLEEP_N[host["id"]] = len(asleep_ws)
     all_agents = list(agents)
     agents = select_main_agents(agents, ws_active_tab)
-    for a in [x for x in agents if x["agent_status"] == "blocked"][:16]:
+    for a in [x for x in agents if x["agent_status"] == "blocked"][:64]:
         if a.get("_ask"):
             continue
         try:   # what is it waiting on? the question on screen, or "nothing", which is itself worth knowing
@@ -1430,9 +1506,9 @@ def _poll_host(host):
             if auto_trust(host, a, tm, os.path.basename((a.get("cwd") or a.get("foreground_cwd") or "").rstrip("/")) or a["pane_id"]):
                 a["_auto_trusted"] = True
     with LOCK:
-        note_seen(host, agents, now, ws)
+        note_seen(host, all_agents, now, ws, published=agents)
         if host["kind"] == "local":
-            watch_local(host, all_agents, ws, now)
+            watch_local(host, all_agents, ws, now, published=agents)
     _prune_runtime_caches(now)
     return host, agents, ws, None
 
@@ -4217,10 +4293,13 @@ GIT_ENV = {"GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "GIT_PAGER": "
 GIT_EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 
+_GIT_NO_ALIAS = ["-c", "alias.status=", "-c", "alias.diff=", "-c", "alias.log=", "-c", "alias.rev-parse=", "-c", "alias.config="]
+
+
 def _git_filter_disables(cwd, env):
     """Find any filter.*.(clean|smudge|process) configured for this repo so read-only status/diff never execute repo filters."""
     try:
-        r = subprocess.run(["git", "-C", cwd, "config", "--name-only", "--get-regexp", r"^filter\..*\.(clean|smudge|process)$"],
+        r = subprocess.run(["git", "-C", cwd] + _GIT_NO_ALIAS + ["config", "--name-only", "--get-regexp", r"^filter\..*\.(clean|smudge|process)$"],
                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3, env=env)
     except (OSError, subprocess.TimeoutExpired):
         return []
@@ -4234,11 +4313,11 @@ def _git_filter_disables(cwd, env):
 
 def _git(cwd, args, timeout=8, cap=600_000, want_cut=False):
     """One read-only git command in `cwd`. (code, stdout text) or (code, stdout text, cut). GIT_OPTIONAL_LOCKS=0 keeps it from
-    touching the index, so it can never collide with the agent's own git; fsmonitor, external diff, textconv and repo filters are
-    switched off, so reading runs nobody's code. Stdout is streamed with a hard byte cap so huge diffs cannot exhaust memory."""
+    touching the index, so it can never collide with the agent's own git; fsmonitor, external diff, textconv, aliases and repo filters
+    are switched off, so reading runs nobody's code. Stdout is streamed with a hard byte cap so huge diffs cannot exhaust memory."""
     env = dict(os.environ, **GIT_ENV)
     extra = _git_filter_disables(cwd, env) if args and args[0] in ("status", "diff") else []
-    cmd = ["git", "-C", cwd, "-c", "core.fsmonitor=false", "-c", "core.quotepath=false", "-c", "color.ui=false",
+    cmd = ["git", "-C", cwd] + _GIT_NO_ALIAS + ["-c", "core.fsmonitor=false", "-c", "core.quotepath=false", "-c", "color.ui=false",
            "-c", "diff.relative=false"] + extra + ["--no-pager"] + list(args)
     try:
         p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
@@ -4940,19 +5019,26 @@ def whois_cached(ip):
             now2 = time.monotonic()
             if hit and hit[0] > now2:
                 return hit[1]
-            prev_exp, prev_who = hit if hit else (0.0, None)
+            if hit:
+                prev_exp, prev_who = hit[0], hit[1]
+                prev_grace = hit[2] if len(hit) >= 3 else (prev_exp + 60.0)
+            else:
+                prev_exp, prev_who, prev_grace = 0.0, None, 0.0
         try:
             who = ts_whois(ip)
             ttl = WHO_ERR_S if who is None else (WHO_OK_S if is_owner(who) else WHO_NO_S)
+            now_end = time.monotonic()
+            grace_until = (now_end + ttl + 60.0) if (who and is_owner(who)) else 0.0
         except (OSError, ValueError, subprocess.TimeoutExpired):
-            # Transient whois timeout/error: briefly preserve a recently valid owner entry so an active keep-alive
-            # connection is not dropped with TCP RST (Safari "Load failed"), while unknown/new peers still fail closed.
-            if prev_who and is_owner(prev_who) and now2 - prev_exp < 60.0:
-                who, ttl = prev_who, WHO_ERR_S
+            now_end = time.monotonic()
+            # Transient whois timeout/error: preserve a recently valid owner only up to its FIXED grace_until
+            # (never extending grace_until on repeated errors, so a prolonged outage still fails closed).
+            if prev_who and is_owner(prev_who) and now2 < prev_grace:
+                who, ttl, grace_until = prev_who, WHO_ERR_S, prev_grace
             else:
-                who, ttl = None, WHO_ERR_S
+                who, ttl, grace_until = None, WHO_ERR_S, 0.0
         with WHO_LOCK:
-            WHO[ip] = (time.monotonic() + ttl, who)
+            WHO[ip] = (now_end + ttl, who, grace_until)
         return who
 
 

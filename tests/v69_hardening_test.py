@@ -104,7 +104,7 @@ try:
         srv.run_herdr = fake_poll_herdr
         srv.read_tail = lambda h, p, n, **k: "idle\n> "
         srv.note_seen = lambda *a, **k: None
-        srv.watch_local = lambda host, ags, ws, now: watch_seen.append(len(ags))
+        srv.watch_local = lambda host, ags, ws, now, **k: watch_seen.append(len(ags))
         h = {"id": "hub", "machine": None, "kind": "local", "enabled": True}
         _, ag1, ws1, _ = srv._poll_host(h)
         ws_fail["on"] = True
@@ -297,6 +297,107 @@ Promise.resolve(responded).then(async (res) => {
 """
     r_sw_vm = subprocess.run(["node", "-e", sw_probe, os.path.join(root, "sw.js")], capture_output=True, text=True)
     check("sw.js vm: swDescribe + /api/queue offline fallback work cleanly", r_sw_vm.returncode == 0 and "SW_VM_OK" in r_sw_vm.stdout, r_sw_vm.stdout + r_sw_vm.stderr)
+
+    # 15. v71 Grok Build hunt regressions (S1-S16 + Talk)
+    # S1/S2/S3: strict 1-main-session-per-project even with bare-bash active_tab, missing tab_id, or empty ws_active_tab
+    bare_active = srv.select_main_agents([
+        {"pane_id": "wX:p1", "workspace_id": "wX", "tab_id": "wX:t1", "agent_status": "idle", "state_change_seq": 1},
+        {"pane_id": "wX:p2", "workspace_id": "wX", "tab_id": "wX:t2", "agent_status": "working", "state_change_seq": 99},
+        {"pane_id": "wX:p10", "workspace_id": "wX", "agent_status": "blocked", "state_change_seq": 100},
+    ], {"wX": "wX:t9"})   # t9 is bare bash (no agent): oldest main p1 must win, not working p2 or blocked p10 without tab_id
+    check("S1/S2/S3: bare-bash active_tab + missing tab_id still collapses strictly to oldest main pane p1",
+          [a["pane_id"] for a in bare_active] == ["wX:p1"] and bare_active[0].get("_hidden_blocked") == 1, bare_active)
+    no_tabs_map = srv.select_main_agents([
+        {"pane_id": "wY:p10", "workspace_id": "wY", "agent_status": "blocked"},
+        {"pane_id": "wY:p2", "workspace_id": "wY", "agent_status": "idle"},
+    ], {})
+    check("S3: empty ws_active_tab still collapses per workspace by natural pane_id (p2 < p10)",
+          [a["pane_id"] for a in no_tabs_map] == ["wY:p2"], no_tabs_map)
+
+    # S5/S6/S8: note_seen + watch_local do not re-arm quiet push for hidden panes or false-answer on seq-only bump
+    srv.STATE["seen"].clear(); srv.STATE["hosts"].clear(); srv.WORKING.clear(); srv.QUIET_TOLD.clear(); srv.PUSH_EVENTS.clear()
+    lh = {"id": "loc", "kind": "local", "machine": None}
+    t_now = 1_900_000_000.0
+    srv.STATE["hosts"]["loc"] = {"watching_since": t_now - 60, "last_ok": t_now - 10}
+    pub_a = {"pane_id": "w1:p1", "workspace_id": "w1", "agent_status": "blocked", "state_change_seq": 10,
+             "_ask": {"q": "Deploy?", "n": 2, "menu": True}}
+    hid_w = {"pane_id": "w1:p2", "workspace_id": "w1", "agent_status": "working", "state_change_seq": 5}
+    srv.note_seen(lh, [pub_a, hid_w], t_now, {"w1": "Proj"}, published=[pub_a])
+    check("S8: initial blocked sighting pushes once", srv.PUSH_EVENTS.count("blocked") == 1)
+    srv.PUSH_EVENTS.clear()
+    pub_a_bump = dict(pub_a, state_change_seq=11)
+    srv.note_seen(lh, [pub_a_bump, hid_w], t_now + 5, {"w1": "Proj"}, published=[pub_a_bump])
+    check("S8: seq-only bump on unchanged blocked dialog migrates sighting with zero duplicate push",
+          srv.PUSH_EVENTS == [] and "loc|w1:p1|11|blocked" in srv.STATE["seen"] and "loc|w1:p1|10|blocked" not in srv.STATE["seen"],
+          (srv.PUSH_EVENTS, list(srv.STATE["seen"])))
+    check("S5: hidden working pane stays in WORKING so quiet state is not repeatedly wiped",
+          "loc|w1:p2|5" in srv.WORKING)
+
+    # S9: whois_cached grace_until is fixed and fails closed once expired
+    orig_whois2 = srv.ts_whois
+    try:
+        srv.OWNER["login"] = "owner@example.com"
+        srv.WHO.clear()
+        good2 = {"login": "owner@example.com", "node": "phone", "tagged": False}
+        now_m = time.monotonic()
+        srv.WHO["100.64.0.2"] = (now_m - 1.0, good2, now_m - 0.1)   # grace_until already expired
+        srv.ts_whois = lambda ip: (_ for _ in ()).throw(subprocess.TimeoutExpired(["tailscale"], 4))
+        check("S9: whois_cached fails closed once fixed grace_until expires", srv.whois_cached("100.64.0.2") is None)
+        srv.WHO["100.64.0.3"] = (now_m - 1.0, good2, now_m + 30.0)   # inside grace
+        check("S9: whois_cached admits inside grace without extending grace_until",
+              srv.whois_cached("100.64.0.3") == good2 and abs(srv.WHO["100.64.0.3"][2] - (now_m + 30.0)) < 0.01)
+    finally:
+        srv.ts_whois = orig_whois2
+        srv.WHO.clear()
+
+    # S10: _GIT_NO_ALIAS disables alias.status/diff/log/rev-parse/config
+    check("S10: _GIT_NO_ALIAS blocks all read-path git aliases",
+          all(f"alias.{k}=" in srv._GIT_NO_ALIAS for k in ("status", "diff", "log", "rev-parse", "config")))
+
+    # S11/S12: watch.py rebuilds _msg_idx across _prune and detects same-size inode replacement
+    wdir2 = tempfile.mkdtemp(prefix="shepr-w71-")
+    try:
+        pdir2 = os.path.join(wdir2, "projects", "-tmp-y")
+        os.makedirs(pdir2, exist_ok=True)
+        now2 = 1_900_000_000.0
+        iso2 = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(now2 - 30))
+        fp2 = os.path.join(pdir2, "sess2.jsonl")
+        with open(fp2, "w") as f:
+            f.write(json.dumps({"type": "assistant", "timestamp": iso2, "cwd": "/tmp/y",
+                                "message": {"id": "msg_cross_pass", "model": "claude-sonnet-5-5",
+                                            "usage": {"output_tokens": 10, "input_tokens": 50}, "content": []}}) + "\n")
+        os.utime(fp2, (now2, now2))
+        wt2 = wmod.Watch(wdir2, clock=lambda: now2)
+        wt2.refresh()   # calls _prune()
+        with open(fp2, "a") as f:
+            f.write(json.dumps({"type": "assistant", "timestamp": iso2, "cwd": "/tmp/y",
+                                "message": {"id": "msg_cross_pass", "model": "claude-sonnet-5-5",
+                                            "usage": {"output_tokens": 999, "input_tokens": 50}, "content": []}}) + "\n")
+        os.utime(fp2, (now2 + 1, now2 + 1))
+        wt2.refresh()
+        check("S11: watch.py streaming reply crossing _prune() pass updates to 999 tokens",
+              len(wt2.msgs) == 1 and wt2.msgs[0][3] == 999, wt2.msgs)
+        # Atomic same-size inode replacement
+        fp2_tmp = fp2 + ".new"
+        with open(fp2_tmp, "w") as f:
+            f.write(json.dumps({"type": "assistant", "timestamp": iso2, "cwd": "/tmp/y",
+                                "message": {"id": "msg_new_inode", "model": "claude-sonnet-5-5",
+                                            "usage": {"output_tokens": 777, "input_tokens": 50}, "content": []}}) + "\n" * 400)
+        os.replace(fp2_tmp, fp2)
+        os.utime(fp2, (now2 + 2, now2 + 2))
+        wt2.refresh()
+        check("S12: watch.py detects larger/same-size inode replacement and parses new message",
+              any(m[3] == 777 for m in wt2.msgs), wt2.msgs)
+    finally:
+        shutil.rmtree(wdir2, ignore_errors=True)
+
+    # S14/S15/S16 + Talk checks
+    check("S15: app.js has publishedPane workspace resolver", "function publishedPane(host, pane)" in app_js)
+    check("S16: paintMulti keys on question+options rather than seq", "const sig = JSON.stringify([m.question || ''" in app_js)
+    check("Talk: End car uses confirmEndCarSession sheet and visibilitychange polls car status",
+          "function confirmEndCarSession()" in app_js and "if (S.tab === 'talk') pollCarStatus();" in app_js)
+    check("S14: sw.js quiet push without visible match returns generic notice instead of wrong target",
+          "An agent has gone quiet" in sw_js)
 
 finally:
     shutil.rmtree(tmp_state, ignore_errors=True)

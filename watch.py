@@ -307,13 +307,14 @@ class Watch:
             return lo + nl + 1 if nl >= 0 else size
 
     def _read(self, path, sid, sub, st, cutoff):
+        ino = (st.st_dev, st.st_ino)
         f = self.files.get(path)
         if f is None:
-            f = self.files[path] = {"sid": sid, "sub": sub, "pos": self._start(path, st.st_size, cutoff), "carry": b"", "skip": False, "mtime": st.st_mtime}
+            f = self.files[path] = {"sid": sid, "sub": sub, "pos": self._start(path, st.st_size, cutoff), "carry": b"", "skip": False, "mtime": st.st_mtime, "ino": ino}
         else:
             f["mtime"] = st.st_mtime
-            if st.st_size < f["pos"]:      # replaced by a shorter file: start it again
-                f.update(pos=0, carry=b"", skip=False)
+            if st.st_size < f["pos"] or f.get("ino") != ino:      # truncated or atomically replaced inode: start from beginning
+                f.update(pos=0, carry=b"", skip=False, ino=ino)
         if st.st_size <= f["pos"]:
             return
         with open(path, "rb") as fh:
@@ -366,7 +367,7 @@ class Watch:
             det = u.get("output_tokens_details") if isinstance(u.get("output_tokens_details"), dict) else {}
             think = max(0, det.get("thinking_tokens") if isinstance(det.get("thinking_tokens"), int) else 0)
             rec = (ts, sid, family(m.get("model")), n("output_tokens"), n("input_tokens"),
-                   n("cache_creation_input_tokens"), n("cache_read_input_tokens"), think, bool(f["sub"]))
+                   n("cache_creation_input_tokens"), n("cache_read_input_tokens"), think, bool(f["sub"]), mid)
             if mid not in self.ids:
                 self.ids[mid] = ts
                 self._msg_idx = getattr(self, "_msg_idx", {})
@@ -379,7 +380,7 @@ class Watch:
                     # Streaming chunks of one reply share message.id: keep the final/largest usage counts.
                     if rec[3] > prev[3] or rec[7] > prev[7]:
                         self.msgs[idx] = (prev[0], prev[1], prev[2], max(prev[3], rec[3]), max(prev[4], rec[4]),
-                                          max(prev[5], rec[5]), max(prev[6], rec[6]), max(prev[7], rec[7]), prev[8])
+                                          max(prev[5], rec[5]), max(prev[6], rec[6]), max(prev[7], rec[7]), prev[8], prev[9])
         content = m.get("content")
         for b in content if isinstance(content, list) else []:
             if not isinstance(b, dict) or b.get("type") != "tool_use":
@@ -401,7 +402,7 @@ class Watch:
     def _prune(self, cutoff):
         # Files are read one after another, so what was just added is in file order, not time order: put it in time order.
         self.msgs = sorted(m for m in self.msgs if m[0] >= cutoff)
-        self._msg_idx = {}
+        self._msg_idx = {m[9]: i for i, m in enumerate(self.msgs) if len(m) >= 10}
         if len(self.ids) > 4 * max(1, len(self.msgs)) + 2000:
             self.ids = {k: t for k, t in self.ids.items() if t >= cutoff}
         self.cmds = sorted((c for c in self.cmds if c["t"] >= cutoff), key=lambda c: c["t"])[-CMD_KEEP:]
@@ -423,7 +424,7 @@ class Watch:
         now = self.clock()
         start = now - span_s
         rows, series, total = {}, [0.0] * buckets, 0.0
-        for ts, sid, fam, out, inp, cw, cr, think, sub in msgs:
+        for ts, sid, fam, out, inp, cw, cr, think, sub, *_ in msgs:
             if ts < start or ts > now + 60:
                 continue
             w = self.weight(fam, out, inp, cw, cr)

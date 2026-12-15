@@ -8,7 +8,7 @@
      3. No timer, retry or "auto" anything ever sends. A failed send is reported, never repeated.
      4. The private key never leaves the phone: it is generated non-extractable and only signs. */
 'use strict';
-const BUILD = 'v70';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
+const BUILD = 'v71';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
 
 // ---------------------------------------------------------------------------
 // 1. Service worker. Without this, a dead tailnet shows Safari's error page and
@@ -1439,7 +1439,20 @@ function updateBadge() {
   const n = agents().filter((a) => a.status === 'blocked').length;   // every host: a filter on the Queue must not shrink the badge
   (n ? navigator.setAppBadge(n) : navigator.clearAppBadge()).catch(() => { /* needs notification permission */ });
 }
-if ('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message', (e) => { if (e.data && e.data.type === 'open' && e.data.host && S.dev) { if (S.sheetOpen) closeSheet(); openDetail(e.data.host, e.data.pane, 'all'); } });
+function publishedPane(host, pane) {
+  const exact = byKey(host + '|' + pane);
+  if (exact) return exact;
+  const wsPrefix = pane && pane.indexOf(':') > 0 ? pane.slice(0, pane.indexOf(':') + 1) : '';
+  if (!wsPrefix) return null;
+  return agents().find((a) => a.host === host && a.pane && a.pane.indexOf(wsPrefix) === 0) || null;
+}
+if ('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message', (e) => {
+  if (e.data && e.data.type === 'open' && e.data.host && S.dev) {
+    if (S.sheetOpen) closeSheet();
+    const hit = publishedPane(e.data.host, e.data.pane);
+    openDetail(e.data.host, hit ? hit.pane : e.data.pane, 'all');
+  }
+});
 
 // ---------------------------------------------------------------------------
 // 8. Hosts and keys views
@@ -2054,7 +2067,7 @@ function prepare(body) {
   if (!isHost && !(body.host && body.pane) && !S.cur) return;
   const b = isHost ? body : Object.assign(S.cur ? { host: S.cur.host, pane: S.cur.pane } : {}, body);
   const target = isHost ? null : { host: b.host, pane: b.pane };
-  post('api/send/prepare', b).then((p) => { p.kind = p.kind || body.kind; showPlan(p); })
+  post('api/send/prepare', b).then((p) => { p.kind = p.kind || body.kind; if (body.from_talk) p.from_talk = true; if (body.talk_label) p.talk_label = body.talk_label; showPlan(p); })
     .catch((e) => {
       // Words a numbered question would read as keystrokes can never be typed into it. Do not just refuse: keep them, and offer the way forward.
       if (body.kind === 'text' && !body.skip && SKIPPABLE.indexOf(e.code) >= 0) {
@@ -2064,14 +2077,14 @@ function prepare(body) {
     });
 }
 const SKIPPABLE = ['menu_text', 'blocked_text'];
-function openSkipSheet(text, target) {
+function openSkipSheet(text, target, opts) {
   const box = el('div', 'skipsheet'), mid = el('div', 'skipmid');   // the words scroll on a short screen; the buttons stay on screen
   mid.append(el('h3', null, 'A question is waiting'),
              el('div', 'sub', 'Your words cannot be typed into it: a numbered question reads typed characters as keystrokes. Your message stays in the box either way.'));
   const quote = el('div', 'skipmsg selectable'); quote.textContent = text;   // your own words, as text
   mid.append(quote, el('div', 'sub', 'Or skip the question. Shepr presses Esc, which closes the whole question without answering anything. If it is one of several questions in a form, every answer you already gave to it is thrown away. Then it sends your message as a normal prompt. You review it first.'));
   const row = el('div', 'btns');
-  row.append(btn('Answer it first', '', closeSheet), btn('Skip and send\u2026', 'go appr', () => { closeSheet(); prepare(Object.assign({ kind: 'text', text, skip: true }, target || {})); }));
+  row.append(btn('Answer it first', '', closeSheet), btn('Skip and send\u2026', 'go appr', () => { closeSheet(); prepare(Object.assign({ kind: 'text', text, skip: true }, target || {}, opts || {})); }));
   box.append(mid, row);
   openSheet(box);
 }
@@ -2621,7 +2634,8 @@ function paintDock() {
 // Submit / Next, which shows exactly what will be ticked and pressed and waits for you to confirm.
 function paintMulti(opt, m, curTarget) {
   const tog = m.options.filter((o) => o.checked !== null && !o.free && o.n <= 9);
-  const sig = JSON.stringify([S.agent && S.agent.seq, m.options.map((o) => [o.n, o.label, o.checked])]);
+  // Key on the question + option labels/state rather than state_change_seq so a seq-only bump never wipes local ticks.
+  const sig = JSON.stringify([m.question || '', m.options.map((o) => [o.n, o.label, o.checked])]);
   if (S.selSig !== sig) { S.selSig = sig; S.freeText = ''; S.sel = new Set(tog.filter((o) => o.checked).map((o) => o.n)); }
   tog.forEach((o) => {
     const on = S.sel.has(o.n);
@@ -3327,7 +3341,7 @@ function paintTalk(m) {
   const st = el('span', 'tstat'); st.id = 'talkstat';
   const nextBtn = btn('\u203a', 'mini-btn tstep', () => stepCarPane(1)); nextBtn.id = 'talknext'; nextBtn.setAttribute('aria-label', 'Next project');
   const modeBtn = btn('Core', 'mini-btn', toggleCarScreenMode); modeBtn.id = 'talkmode'; modeBtn.setAttribute('aria-label', 'Switch car screen between Herdr and Core dashboard');
-  const endBtn = btn('End car', 'mini-btn bad', endCarSession); endBtn.id = 'talkend';
+  const endBtn = btn('End car', 'mini-btn bad', confirmEndCarSession); endBtn.id = 'talkend';
   head.append(prevBtn, st, nextBtn, modeBtn, endBtn);
   const pairBar = el('form', 'talkpair'); pairBar.id = 'talkpair';
   const cin = el('input', 'carcodein'); cin.id = 'carcodein'; cin.maxLength = 4;
@@ -3664,7 +3678,7 @@ async function sendTalk() {
     fetchQueue(true);
   } catch (e) {
     if (SKIPPABLE.indexOf(e.code) >= 0) {
-      openSkipSheet(text, { host, pane });
+      openSkipSheet(text, { host, pane }, { from_talk: true, talk_label: lbl });
     } else {
       notify(e.message, true);
     }
@@ -3690,6 +3704,15 @@ async function toggleCarScreenMode() {
     S.talkScreenBusy = false;
     updateTalkChrome();
   }
+}
+function confirmEndCarSession() {
+  const box = el('div');
+  box.append(el('h3', null, 'End car screen session?'),
+             el('div', 'sub', 'Signs out the Tesla browser immediately. You will need to scan or enter a new 4-letter code to reconnect it.'));
+  const row = el('div', 'btns');
+  row.append(btn('Cancel', '', closeSheet), btn('End car session', 'go appr', () => { closeSheet(); endCarSession(); }));
+  box.append(row);
+  openSheet(box);
 }
 function endCarSession() {
   const g = ++carGen;
@@ -3804,7 +3827,7 @@ function hideSplash(force) {
 }
 splash.addEventListener('pointerdown', () => { splashGone = false; hideSplash(true); });
 
-document.addEventListener('visibilitychange', () => { if (!document.hidden && S.dev && $('pair').hidden) { checkNet(); fetchQueue(true); loadTail(); } });
+document.addEventListener('visibilitychange', () => { if (!document.hidden && S.dev && $('pair').hidden) { checkNet(); fetchQueue(true); loadTail(); if (S.tab === 'talk') pollCarStatus(); } });
 let queueTimer = null, tailTimer = null, carTimer = null;
 function startPolls() {   // Settings > Refresh sets how often the queue and an open session are re-read
   clearInterval(queueTimer); clearInterval(tailTimer); clearInterval(carTimer);
@@ -3838,10 +3861,11 @@ async function boot() {
       try { history.replaceState(null, '', location.pathname + location.search); } catch (e) { /* ignore */ }
       openCarApprove(cm[1]);
     } else {
-      // A link like #gus/w4E:p1 opens that session directly, only when reachable and not stale-gone.
+      // A link like #gus/w4E:p1 opens that session directly (or its workspace's published main pane), only when reachable.
       const m = hash.match(/^(.+)\/(w[0-9A-Za-z]+:p[0-9A-Za-z]+)$/);
       if (m && S.hello) {
-        if (!S.q || S.q.cached || byKey(m[1] + '|' + m[2])) openDetail(m[1], m[2], 'all');
+        const hit = publishedPane(m[1], m[2]);
+        if (!S.q || S.q.cached || hit) openDetail(m[1], hit ? hit.pane : m[2], 'all');
         else try { history.replaceState(null, '', location.pathname + location.search); } catch (e) { /* ignore */ }
       }
     }

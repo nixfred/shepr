@@ -2,7 +2,7 @@
    Goal: when the tailnet is unreachable, the user sees YOUR app with YOUR message,
    not Safari's error page. It is NOT a general offline database. */
 
-const VERSION = 'shepr-v70';
+const VERSION = 'shepr-v71';
 // The app shell: everything needed to paint a useful screen with no network.
 const SHELL = ['./', 'index.html', 'app.css', 'app.js', 'manifest.webmanifest', 'icons/icon-180.png', 'icons/icon-192.png'];
 
@@ -161,6 +161,7 @@ function swDescribe(q, seen) {
   if (/quiet/.test(why)) {
     const lim = (q.quiet_min || 15) * 60, qs = q.agents.filter((a) => a.status === 'working' && a.quiet_s >= lim);
     if (qs.length) return { title: qs.length === 1 ? name(qs[0]) + ' has gone quiet' : qs.length + ' agents have gone quiet', body: qs.length === 1 ? 'No output for ' + Math.round(qs[0].quiet_s / 60) + ' minutes.' : list(qs), target: qs[0], count: badge };
+    return { title: 'An agent has gone quiet', body: 'Open Shepr, then Activity, to see which.', target: null, count: badge };
   }
   if (blocked.length) return { title: blocked.length === 1 ? name(blocked[0]) + ' is waiting on you' : blocked.length + ' agents are waiting on you', body: list(blocked), target: blocked[0], count: blocked.length };
   if (done.length) return { title: done.length === 1 ? name(done[0]) + ' finished' : done.length + ' agents finished', body: list(done), target: done[0], count: 0 };
