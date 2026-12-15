@@ -156,7 +156,13 @@ def https_get(url, headers, timeout=10):
         with urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout) as r:
             return r.status, r.read(HTTP_CAP), dict(r.headers)
     except urllib.error.HTTPError as e:
-        return e.code, e.read(4096), dict(e.headers or {})
+        try:
+            return e.code, e.read(4096), dict(e.headers or {})
+        finally:
+            try:
+                e.close()
+            except Exception:
+                pass
 
 
 def _json(body):
@@ -713,7 +719,9 @@ class Meter:
         try:
             now = self.now_ms()
             for pid, _name, ttl in PROVIDERS:
-                if pid not in self.tracked or (not force and now < self.state[pid]["next"]):
+                with self.lock:
+                    skip = pid not in self.tracked or (not force and now < self.state[pid]["next"])
+                if skip:
                     continue
                 r = self._probe(pid, now)
                 with self.lock:

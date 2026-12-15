@@ -1,6 +1,28 @@
 Shepr change log. Newest first.
 Every outside contribution is listed with the contributor's GitHub profile and, when one could be verified, their X profile.
 
+2026-12-15  server+app  v69: Eliminate "Load failed" session lockups, harden keep-alive/multi-tab/SW edge cases
+  - Fixed permanent "Could not read this session: Load failed" lockup in `app.js`: `loadTail()` now preserves already-rendered terminal
+    output across transient network drops, resets `S.tailText`/`S.hist` on initial-load errors, checks missing `#live` DOM on recovery,
+    aborts superseded GETs via `AbortController`, and adds `'no_pane'`/`'not_found'` to `sessionMissing()`.
+  - Hardened `api()` in `app.js`: retries read-only `GET` once (250ms) on transient Safari keep-alive transport drops (never writes),
+    keeps the timeout armed through `r.json()`, prevents concurrent `tryAutoRebind()` races, and avoids clobbering active QR scans or
+    the pairing form while revoked.
+  - Hardened Tailnet HTTP/1.1 keep-alive in `server.py`: raised `IDLE_SECS` (135s) / `FIRST_SECS` (30s) / `KEEP_HINT_S` (120s) past
+    iOS Safari's connection pool lifetime, sends TLS `close_notify` on clean teardown, added lock + generation guard in `arm()`/`disarm()`,
+    added transient `whois_cached()` grace for active owner sessions, locked `OWNER["names"]`, encoded `json_out()` surrogate-safely,
+    and freed `CappedServer` slots on thread-start errors.
+  - Fixed multi-tab and pane edge cases in `server.py`: cached per-host workspace maps on transient `workspace list` failures so
+    `select_main_agents()` never explodes sub-tabs, populated `wlabel` and eliminated double `read_tail()` calls in `pane_view()`,
+    avoided uncached `machine list` spawns in `need_host()`, ran `watch_local()` across all tabs before collapse, parsed multi-line
+    stderr JSON errors in `run_herdr()`, added proper 404/403/502/503 mappings, guarded `_strip_tmux_splits()` against closed boxes
+    and unreachable divider branches, excluded remote tmux workspaces from `_asleep_host()`/`plan_wake()`/`changes_view()`, and added
+    locks/guards across caches, `watch.py`, `live.py`, and `usage.py`.
+  - Fixed frontend and service worker edge cases: stopped background `/api/history` runaway loops after `closeDetail()`, stopped
+    infinite `/api/budget` retries in `Settings > Subs`, added 5s cache fallback + `waitUntil` safety to `sw.js`, fixed `.navrow .nb.fs`
+    width overflow on narrow phones, preserved detail drafts on Talk sends, made Talk sends and AUQ keys mutually exclusive, bound
+    explicit `{host, pane}` targets on confirm sheets, and guarded `openChanges()`, `loadCmds()`, `openSheet()`, and `boot()` hashes.
+
 2026-12-12  server+app  v68: Crop split-screen tmux panes to main screen only and reflow text cleanly
   - Added display-width-accurate `_strip_tmux_splits()` in `server.py` (handles wide emojis & `U+FE0F` selectors) for herdr remote-tmux panes:
     crops out right-hand sub-agent split panes (`│`/`├`/`┬`), strips tmux border/status chrome and collapsed sub-agent roster drawers, and

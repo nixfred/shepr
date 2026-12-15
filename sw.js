@@ -2,7 +2,7 @@
    Goal: when the tailnet is unreachable, the user sees YOUR app with YOUR message,
    not Safari's error page. It is NOT a general offline database. */
 
-const VERSION = 'shepr-v68';
+const VERSION = 'shepr-v69';
 // The app shell: everything needed to paint a useful screen with no network.
 const SHELL = ['./', 'index.html', 'app.css', 'app.js', 'manifest.webmanifest', 'icons/icon-180.png', 'icons/icon-192.png'];
 
@@ -28,27 +28,41 @@ self.addEventListener('fetch', (e) => {
   if (url.pathname.endsWith('/ping')) return;   // the reachability probe must be real
 
   // The queue: network first, so you get fresh data when home is reachable and the last known
-  // answer (labelled with its time by app.js) when it is not.
+  // answer (labelled with its time by app.js) when it is not. If the tunnel stalls past 5s,
+  // serve the cached queue while still letting a late 200 refresh the cache in the background.
   if (url.pathname === '/api/queue') {
     const qKey = '/api/queue';   // normalize /api/queue and /api/queue?fresh=1 to one cache slot so offline fallback always hits
+    const net = fetch(req).then((res) => {
+      // Only a good answer is worth keeping: a cached 401 would hide the pairing screen.
+      if (res.ok) {
+        const copy = res.clone();
+        e.waitUntil(caches.open(VERSION).then((c) => c.put(qKey, copy)).catch(() => {}));
+      }
+      return res;
+    });
+    const cachedQueue = () => caches.match(qKey).then(async (hit) => {
+      // Offline or stalled: the last queue, but LABELLED as old. Its own age_s was true when it was cached, so
+      // recompute it from when it was built, or the app would show frozen statuses as current.
+      if (!hit) return null;
+      try {
+        const q = await hit.clone().json();
+        q.cached = true;
+        q.age_s = Math.max(0, Math.round(Date.now() / 1000 - (q.now || 0)));
+        return new Response(JSON.stringify(q), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      } catch (err) { return hit; }
+    }).catch(() => null);
+    e.waitUntil(net.catch(() => {}));
     e.respondWith(
-      fetch(req)
-        .then((res) => {
-          // Only a good answer is worth keeping: a cached 401 would hide the pairing screen.
-          if (res.ok) { const copy = res.clone(); caches.open(VERSION).then((c) => c.put(qKey, copy)); }
-          return res;
-        })
-        .catch(() => caches.match(qKey).then(async (hit) => {
-          // Offline: the last queue, but LABELLED as old. Its own age_s was true when it was cached, so
-          // recompute it from when it was built, or the app would show frozen statuses as current.
-          if (!hit) return Response.error();
-          try {
-            const q = await hit.clone().json();
-            q.cached = true;
-            q.age_s = Math.max(0, Math.round(Date.now() / 1000 - (q.now || 0)));
-            return new Response(JSON.stringify(q), { status: 200, headers: { 'Content-Type': 'application/json' } });
-          } catch (e) { return hit; }
-        }))
+      new Promise((resolve) => {
+        let done = false;
+        const finish = (r) => { if (!done) { done = true; clearTimeout(t); resolve(r); } };
+        const t = setTimeout(() => {
+          cachedQueue().then((hit) => { if (hit) finish(hit); });
+        }, 5000);
+        net.then(finish, () => {
+          cachedQueue().then((hit) => finish(hit || Response.error()));
+        });
+      })
     );
     return;
   }
@@ -63,10 +77,10 @@ self.addEventListener('fetch', (e) => {
   const net = fetch(req).then((res) => {
     if (!res.ok) throw new Error('http ' + res.status);
     const copy = res.clone();
-    caches.open(VERSION).then((c) => c.put(req, copy)).catch(() => {});
+    e.waitUntil(caches.open(VERSION).then((c) => c.put(req, copy)).catch(() => {}));
     return res;
   });
-  const cacheHit = () => caches.match(req).then((hit) => hit || (req.mode === 'navigate' ? caches.match('index.html') : null));
+  const cacheHit = () => caches.match(req).then((hit) => hit || (req.mode === 'navigate' ? caches.match('index.html') : null)).catch(() => null);
   e.waitUntil(net.catch(() => {}));
   e.respondWith(
     new Promise((resolve) => {
@@ -166,7 +180,11 @@ self.addEventListener('notificationclick', (e) => {
   const d = e.notification.data || {};
   e.waitUntil((async () => {
     const list = await clients.matchAll({ type: 'window', includeUncontrolled: true });
-    if (list.length) { await list[0].focus(); if (d.host) list[0].postMessage({ type: 'open', host: d.host, pane: d.pane }); return; }
+    if (list.length) {
+      try { await list[0].focus(); } catch (err) { /* iOS may reject focus while transitioning */ }
+      if (d.host) list[0].postMessage({ type: 'open', host: d.host, pane: d.pane });
+      return;
+    }
     await clients.openWindow(d.host ? '/#' + encodeURIComponent(d.host) + '/' + encodeURIComponent(d.pane) : '/');
   })());
 });

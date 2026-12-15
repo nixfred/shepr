@@ -492,8 +492,8 @@ button{font:inherit;color:inherit}
 .htag{margin-left:8px;font-size:13px;font-weight:700;color:var(--dim);letter-spacing:.3px}
 
 /* ---- session text size (A- / A+) ---- */
-.navrow .nb.fs{width:40px;font-weight:800;font-size:15px;color:var(--txt)}
-.navrow .nb.fs.bigger{font-size:19px}
+.navrow .nb.fs{font-weight:800;font-size:14px;color:var(--txt)}
+.navrow .nb.fs.bigger{font-size:18px}
 .peek{font-size:16px !important;white-space:normal !important;line-height:1.45;font-family:-apple-system,BlinkMacSystemFont,Helvetica,Arial,sans-serif !important}
 
 /* ---- queue sections with an action, and the wake list ---- */

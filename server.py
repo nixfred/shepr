@@ -128,27 +128,38 @@ def bounded_run(cmd, timeout):
     bufs, over = {"out": bytearray(), "err": bytearray()}, threading.Event()
 
     def pump(name, f):
-        while True:
-            chunk = f.read(65536)
-            if not chunk:
-                return
-            room = MAX_OUT - len(bufs[name])
-            bufs[name] += chunk[:max(room, 0)]
-            if len(chunk) > room:
-                over.set()
-                p.kill()
-                return
+        try:
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    return
+                room = MAX_OUT - len(bufs[name])
+                bufs[name] += chunk[:max(room, 0)]
+                if len(chunk) > room:
+                    over.set()
+                    with contextlib.suppress(ProcessLookupError, OSError):
+                        p.kill()
+                    return
+        except (OSError, ValueError):
+            return
     ts = [threading.Thread(target=pump, args=(n, f), daemon=True) for n, f in (("out", p.stdout), ("err", p.stderr))]
     for t in ts:
         t.start()
     try:
-        p.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        p.kill()
-        p.wait()
-        raise
-    for t in ts:
-        t.join(2)
+        try:
+            p.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                p.kill()
+            p.wait()
+            raise
+    finally:
+        for t in ts:
+            t.join(2)
+        for f in (p.stdout, p.stderr):
+            with contextlib.suppress(OSError):
+                if f:
+                    f.close()
     if over.is_set():
         raise HerdrError("too_big", f"herdr answered with more than {MAX_OUT >> 20} MB, so it was cut off")
     dec = lambda b: bytes(b).decode("utf-8", "replace")
@@ -185,11 +196,17 @@ def run_herdr(machine, args, timeout=10, want_json=True):
         raise HerdrError("no_herdr", f"{HERDR} not found")
     if rc != 0:
         msg = (err or out).strip()
-        try:
-            e = json.loads(msg)["error"]
-            raise HerdrError(e.get("code", "error"), e.get("message", msg))
-        except (ValueError, KeyError, TypeError):
-            raise HerdrError("error", msg.splitlines()[-1] if msg else f"exit {rc}")
+        for cand in (msg, *reversed([l.strip() for l in (err + "\n" + out).splitlines() if l.strip().startswith("{")])):
+            if not cand:
+                continue
+            try:
+                parsed = json.loads(cand)
+                e = parsed.get("error") if isinstance(parsed, dict) else None
+                if isinstance(e, dict) and isinstance(e.get("code"), str):
+                    raise HerdrError(e.get("code", "error"), str(e.get("message") or msg))
+            except (ValueError, KeyError, TypeError):
+                continue
+        raise HerdrError("error", msg.splitlines()[-1] if msg else f"exit {rc}")
     if not want_json:
         return out
     try:
@@ -204,6 +221,7 @@ _tls = threading.local()   # per thread: did THIS thread's last discover_hosts()
 SESSION_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")   # it becomes a command-line argument: never a leading dash
 SESSIONS_TTL_S = 5.0
 _sessions = {"at": 0.0, "found": [], "read": False}
+_SESSIONS_LOCK = threading.Lock()
 
 
 def _same_socket(a, b):
@@ -218,8 +236,10 @@ def local_sessions():
     kept for SESSIONS_TTL_S because discover_hosts runs on every request. SHEPR_SESSIONS limits it: unset means every running
     session, a comma list means only those names ("default" is LOCAL's own and adds nothing)."""
     now = time.time()
-    if now - _sessions["at"] < SESSIONS_TTL_S:
-        return _sessions["found"], _sessions["read"]
+    with _SESSIONS_LOCK:
+        if now - _sessions["at"] < SESSIONS_TTL_S:
+            return list(_sessions["found"]), _sessions["read"]
+        prev_found, prev_at = list(_sessions["found"]), _sessions["at"]
     found, read = [], False
     only = os.environ.get("SHEPR_SESSIONS")
     only = None if only is None or only.strip().lower() in ("", "all") else {n.strip() for n in only.split(",") if n.strip()}
@@ -244,8 +264,11 @@ def local_sessions():
                     found.append((name, Session(name)))
                 read = True
         except HerdrError:
-            pass   # an older herdr without `session list`, or herdr down: the plain host is all there is
-    _sessions.update(at=now, found=found, read=read)
+            if prev_found and time.time() - prev_at < 30.0:
+                found = prev_found
+    done_at = time.time()
+    with _SESSIONS_LOCK:
+        _sessions.update(at=done_at, found=list(found), read=read)
     return found, read
 
 
@@ -489,7 +512,7 @@ def _line_display_cells(line):
         nxt = line[i + 1] if i + 1 < n else ""
         if ch == "\t":
             w = 4
-        elif unicodedata.category(ch) in ("Mn", "Me", "Cf"):
+        elif (i > 0 and line[i - 1] == "\u200d") or unicodedata.category(ch) in ("Mn", "Me", "Cf"):
             w = 0
         elif (unicodedata.east_asian_width(ch) in ("W", "F")
               or (nxt and ord(nxt) == 0xFE0F)
@@ -526,19 +549,33 @@ def _strip_tmux_splits(text):
     near_hits = sum(c for col, c in counts.items() if abs(col - split_col) <= 1)
     if near_hits < max(5, int(len(non_empty) * 0.45)):
         return text
+    # A real vertical split has right-hand pane content or tee junctions; never crop a closed single-pane box/table.
+    right_lines = 0
+    for l in non_empty:
+        cells, _ = _line_display_cells(l)
+        for sc, _ec, idx, ch in cells:
+            if abs(sc - split_col) <= 1 and ch in _TMUX_DIV_CHARS:
+                if l[idx + 1:].strip():
+                    right_lines += 1
+                break
+    if right_lines < 2:
+        return text
     if lines and re.search(r"\[tmux\]", lines[-1], re.I):
         lines = lines[:-1]
     cropped = []
     for l in lines:
         cells, _ = _line_display_cells(l)
-        cut = None
+        cut, fallback_cut = None, None
         for sc, ec, idx, ch in cells:
             if abs(sc - split_col) <= 1 and ch in _TMUX_DIV_CHARS:
                 cut = idx
                 break
-            if ec > split_col:
-                cut = idx
+            if fallback_cut is None and ec > split_col:
+                fallback_cut = idx
+            if sc > split_col + 1:
                 break
+        if cut is None:
+            cut = fallback_cut
         cropped.append((l[:cut] if cut is not None else l).rstrip())
     if cropped and _TMUX_BORDER_RE.match(cropped[0]):
         cropped = cropped[1:]
@@ -613,27 +650,33 @@ def _pane_to_tmux_agent(p):
     }
 
 
-def read_tail(host, pane, lines, max_bytes=TAIL_MAX_BYTES):
+def read_tail(host, pane, lines, max_bytes=TAIL_MAX_BYTES, pane_only=False):
     if isinstance(host["machine"], TmuxTarget):
         return tmux_tail(host["machine"], pane, lines, max_bytes)
-    src_cmd = "agent"
-    read_n = lines
-    try:
-        out = run_herdr(host["machine"], ["agent", "read", pane, "--source", "recent-unwrapped",
-                                          "--lines", str(read_n)], timeout=10 if lines <= 200 else 20, want_json=False)
-    except HerdrError as e:
-        if e.code not in ("agent_not_found", "not_found"):
-            raise
-        src_cmd = "pane"
-        read_n = max(lines, 80)   # read full tmux viewport before stripping right-hand splits & bottom agent drawer
+    src_cmd = "pane" if pane_only else "agent"
+    read_n = max(lines, 80) if pane_only else lines
+    if pane_only:
         out = run_herdr(host["machine"], ["pane", "read", pane, "--source", "recent-unwrapped",
                                           "--lines", str(read_n)], timeout=10 if lines <= 200 else 20, want_json=False)
+    else:
+        try:
+            out = run_herdr(host["machine"], ["agent", "read", pane, "--source", "recent-unwrapped",
+                                              "--lines", str(read_n)], timeout=10 if lines <= 200 else 20, want_json=False)
+        except HerdrError as e:
+            if e.code not in ("agent_not_found", "not_found"):
+                raise
+            src_cmd = "pane"
+            read_n = max(lines, 80)   # read full tmux viewport before stripping right-hand splits & bottom agent drawer
+            out = run_herdr(host["machine"], ["pane", "read", pane, "--source", "recent-unwrapped",
+                                              "--lines", str(read_n)], timeout=10 if lines <= 200 else 20, want_json=False)
     if src_cmd == "pane":
         raw = clean_text(out).rstrip()
         if not raw.strip():
             out = run_herdr(host["machine"], ["pane", "read", pane, "--source", "visible", "--lines", str(read_n)], timeout=10, want_json=False)
             raw = clean_text(out).rstrip()
-        return _tail_text(_strip_tmux_splits(raw), lines, max_bytes)
+        if pane_only or re.search(r"\[tmux\]", raw, re.I):
+            raw = _strip_tmux_splits(raw)
+        return _tail_text(raw, lines, max_bytes)
     text = _tail_text(out, lines, max_bytes)
     if not text.strip():
         # A full-screen (alternate screen) view keeps nothing in scrollback: Antigravity draws its folder-trust dialog that way
@@ -767,24 +810,24 @@ def apply_trust(host, a, fresh=False):
     a["agent_status"] = "blocked"
     if kind == "trust":
         a["_trust"] = True
-    a["_ask"] = {"q": m.get("question"), "n": len(m["options"]), "menu": True}
+    a["_ask"] = {"q": m.get("question"), "n": len(m["options"]), "menu": True, **({"multi": True} if m.get("multi") else {})}
     return m if kind == "trust" else None
 
 
 def auto_trust(host, a, menu, label):
-    """Press the trust option, once. Only ever called with the menu trust_dialog found."""
+    """Press the trust option, once. Only ever called with the menu trust_dialog found. Returns True if pressed."""
     if not AUTOTRUST:
-        return
+        return False
     key = (host["id"], a["pane_id"])
     with pane_lock(host["id"], a["pane_id"]):
         now = time.time()
         with LOCK:
             if now - TRUST_SENT.get(key, 0) < TRUST_RETRY_S:
-                return
+                return False
             TRUST_SENT[key] = now   # recorded before the press: a failed press is reported, not retried
         opt = next((o for o in menu["options"] if TRUST_OPT_RE.match(o["label"])), None)
         if not opt:
-            return
+            return False
         keys = _nav(menu["cur_idx"], opt["idx"]) + ["enter"]
         try:
             run_herdr(host["machine"], ["pane", "send-keys", a["pane_id"]] + keys, timeout=10, want_json=False)
@@ -793,11 +836,13 @@ def auto_trust(host, a, menu, label):
                 for k in [k for k, p in PLANS.items() if (p.get("host"), p.get("pane")) == key]:
                     del PLANS[k]
             log_event("trust_auto", host["id"], a["pane_id"], label, what=f"trusted the folder ({opt['label'][:60]})")
+            return True
         except HerdrError as e:
             log_event("trust_auto_failed", host["id"], a["pane_id"], label, why=f"{e.code}: {e.message}"[:160])
+            return False
 
 
-def get_agent(host, pane):
+def get_agent(host, pane, check_trust=True):
     if isinstance(host["machine"], TmuxTarget):
         for a in tmux_panes(host["machine"])[0]:
             if a["pane_id"] == pane:
@@ -814,7 +859,7 @@ def get_agent(host, pane):
         if not _is_herdr_tmux_pane(p):
             raise
         return _pane_to_tmux_agent(p)
-    if isinstance(a, dict) and isinstance(a.get("pane_id"), str):
+    if check_trust and isinstance(a, dict) and isinstance(a.get("pane_id"), str):
         apply_trust(host, a, fresh=True)
     return a
 
@@ -1011,7 +1056,7 @@ def note_seen(host, agents, now, ws=None):
                 t, basis = mt, "transcript"
         label = (ws or {}).get(a.get("workspace_id")) or os.path.basename((a.get("cwd") or a.get("foreground_cwd") or "").rstrip("/")) or a["pane_id"]
         STATE["seen"][key] = {"t": t, "exact": exact_ok, "basis": basis, "label": label}
-        if exact_ok:   # a transition we watched happen (not what was already true when the host started)
+        if exact_ok and not a.get("_auto_trusted"):   # a transition we watched happen (not what was already true when the host started, and not a folder-trust Shepr just auto-answered)
             PUSH_EVENTS.append(a["agent_status"])
             ask = a.get("_ask") if isinstance(a.get("_ask"), dict) else {}
             log_event(a["agent_status"], hid, a["pane_id"], label, **({"q": str(ask["q"])[:160]} if a["agent_status"] == "blocked" and ask.get("q") else {}))
@@ -1300,6 +1345,23 @@ def select_main_agents(agents, ws_active_tab):
     return picked
 
 
+HOST_WS_CACHE = {}   # host id -> (ws dict, ws_active_tab dict): last-known workspace map so a transient workspace-list blip never disables tab collapse or blanks wlabel
+
+
+def _prune_runtime_caches(now):
+    """Bound per-pane caches so long-running servers do not grow without limit."""
+    with LOCK:
+        for d, ttl in ((TRUST_CACHE, 3600.0), (TRUST_SENT, max(TRUST_RETRY_S * 2, 3600.0)), (LAST_SENT, 86400.0)):
+            if len(d) > 256:
+                for k in [k for k, v in d.items() if now - (v[0] if isinstance(v, tuple) else v) > ttl]:
+                    d.pop(k, None)
+        if len(PANE_LOCKS) > 512:
+            live_keys = {(a["host"], a["pane"]) for a in SNAP.get("agents") or []}
+            for k, lk in list(PANE_LOCKS.items()):
+                if k not in live_keys and not lk.locked():
+                    PANE_LOCKS.pop(k, None)
+
+
 def _poll_host(host):
     now = time.time()
     if isinstance(host["machine"], TmuxTarget):
@@ -1318,14 +1380,22 @@ def _poll_host(host):
         if a["agent_status"] in ("idle", "unknown", "done"):
             m = apply_trust(host, a)
             if m:
-                auto_trust(host, a, m, os.path.basename((a.get("cwd") or a.get("foreground_cwd") or "").rstrip("/")) or a["pane_id"])
+                if auto_trust(host, a, m, os.path.basename((a.get("cwd") or a.get("foreground_cwd") or "").rstrip("/")) or a["pane_id"]):
+                    a["_auto_trusted"] = True
     try:
         wlist = run_herdr(host["machine"], ["workspace", "list"], timeout=9)["result"]["workspaces"]
-        ws = {w["workspace_id"]: w.get("label") for w in wlist}
+        if not isinstance(wlist, list):
+            raise TypeError("workspaces is not a list")
+        ws = {w["workspace_id"]: w.get("label") for w in wlist if isinstance(w, dict) and w.get("workspace_id")}
         ws_active_tab = {w["workspace_id"]: w.get("active_tab_id") for w in wlist if isinstance(w, dict) and w.get("active_tab_id")}
         asleep_ws = {w["workspace_id"] for w in wlist if isinstance(w, dict) and w.get("agent_status") == "unknown"}
+        with LOCK:
+            HOST_WS_CACHE[host["id"]] = (dict(ws), dict(ws_active_tab))
     except (HerdrError, KeyError, TypeError):
-        ws, ws_active_tab, asleep_ws = {}, {}, set()
+        with LOCK:
+            prev_ws, prev_tabs = HOST_WS_CACHE.get(host["id"], ({}, {}))
+            ws, ws_active_tab = dict(prev_ws), dict(prev_tabs)
+        asleep_ws = None
     # Surface herdr panes attached to remote/nested tmux sessions (e.g. ssh host tmux attach)
     # that `herdr agent list` omits because the agent runs inside tmux on another machine.
     try:
@@ -1335,19 +1405,21 @@ def _poll_host(host):
             for p in plist:
                 if _is_herdr_tmux_pane(p) and p.get("workspace_id") not in covered_ws:
                     agents.append(_pane_to_tmux_agent(p))
-                    if p.get("workspace_id"):
+                    if asleep_ws is not None and p.get("workspace_id"):
                         asleep_ws.discard(p["workspace_id"])
     except (HerdrError, KeyError, TypeError):
         pass
-    ASLEEP_N[host["id"]] = len(asleep_ws)
+    if asleep_ws is not None:
+        ASLEEP_N[host["id"]] = len(asleep_ws)
+    all_agents = list(agents)
     agents = select_main_agents(agents, ws_active_tab)
     for a in [x for x in agents if x["agent_status"] == "blocked"][:16]:
         if a.get("_ask"):
             continue
         try:   # what is it waiting on? the question on screen, or "nothing", which is itself worth knowing
-            scr = read_tail(host, a["pane_id"], 40)
+            scr = read_tail(host, a["pane_id"], 40, pane_only=True) if a.get("_pane_only") else read_tail(host, a["pane_id"], 40)
             m = parse_menu(scr)
-            a["_ask"] = {"q": (m or {}).get("question"), "n": len((m or {}).get("options") or []), "menu": bool(m)}
+            a["_ask"] = {"q": (m or {}).get("question"), "n": len((m or {}).get("options") or []), "menu": bool(m), **({"multi": True} if (m or {}).get("multi") else {})}
         except Exception:
             a["_ask"] = None
             continue
@@ -1355,11 +1427,13 @@ def _poll_host(host):
         tm = a.get("agent") in TRUST_AGENTS and host.get("kind") != "tmux" and m and trust_menu_in(scr, m)
         if tm:
             a["_trust"] = True
-            auto_trust(host, a, tm, os.path.basename((a.get("cwd") or a.get("foreground_cwd") or "").rstrip("/")) or a["pane_id"])
+            if auto_trust(host, a, tm, os.path.basename((a.get("cwd") or a.get("foreground_cwd") or "").rstrip("/")) or a["pane_id"]):
+                a["_auto_trusted"] = True
     with LOCK:
         note_seen(host, agents, now, ws)
         if host["kind"] == "local":
-            watch_local(host, agents, ws, now)
+            watch_local(host, all_agents, ws, now)
+    _prune_runtime_caches(now)
     return host, agents, ws, None
 
 
@@ -1404,7 +1478,7 @@ def _poll_and_publish(h):
         was = ((HOST_SNAP.get(h["id"]) or {}).get("entry") or {}).get("status")
         if was in ("ok", "down") and was != entry["status"]:   # seen to change: the first look at a host is not news
             log_event("host_down" if entry["status"] == "down" else "host_up", h["id"], label=h["id"], why=(entry["error"] or "")[:120] or None)
-        HOST_SNAP[h["id"]] = {"entry": entry, "agents": shaped}
+        HOST_SNAP[h["id"]] = {"entry": entry, "agents": shaped, "host": h}
     _publish()
 
 
@@ -1467,14 +1541,17 @@ _build_cache = [None, None]
 
 def shell_build():
     """The app version a phone should be running: sw.js VERSION without the "shepr-" prefix. Re-read when sw.js changes."""
+    path = os.path.join(HERE, "sw.js")
     try:
-        mt = os.path.getmtime(os.path.join(HERE, "sw.js"))
-        if _build_cache[0] != mt:
-            m = re.search(r"VERSION = '([^']+)'", open(os.path.join(HERE, "sw.js")).read())
-            _build_cache[:] = [mt, m.group(1).removeprefix("shepr-") if m else None]
+        mt = os.path.getmtime(path)
+        with LOCK:
+            if _build_cache[0] != mt:
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    m = re.search(r"VERSION = '([^']+)'", f.read())
+                _build_cache[:] = [mt, m.group(1).removeprefix("shepr-") if m else None]
+            return _build_cache[1]
     except OSError:
         return None
-    return _build_cache[1]
 
 
 BOOT_BUILD = shell_build()   # the app version this server process started with (the live shell_build() follows the files on disk)
@@ -1638,14 +1715,35 @@ def pane_view(host, pane, n):
     """What an open session shows: the last n lines, the question on screen when it is blocked, and the agent's state.
     One read of the pane, not two: the menu needs the last 80 lines, the phone asked for n, and on another machine every
     read is an ssh."""
-    a = get_agent(host, pane)
+    a = get_agent(host, pane, check_trust=False)
+    is_idle_trust = (host.get("kind") != "tmux" and a.get("agent") in TRUST_AGENTS
+                     and a.get("agent_status") in ("idle", "unknown", "done"))
     blocked = a["agent_status"] == "blocked"
-    got = read_tail(host, pane, max(n, 80) if blocked else n)
+    read_n = max(n, 80) if blocked else (max(n, 40) if is_idle_trust else n)
+    got = read_tail(host, pane, read_n, pane_only=True) if a.get("_pane_only") else read_tail(host, pane, read_n)
+    menu = None
+    if is_idle_trust:
+        tm = trust_menu_in(got)
+        am = None if tm or a.get("agent") != "agy" else agy_menu_in(got)
+        hit = ("trust", tm) if tm else (("ask", am) if am else None)
+        with LOCK:
+            TRUST_CACHE[(host["id"], a["pane_id"])] = (time.time(), hit)
+        if hit:
+            kind, m = hit
+            a["agent_status"] = "blocked"
+            blocked = True
+            if kind == "trust":
+                a["_trust"] = True
+            a["_ask"] = {"q": m.get("question"), "n": len(m["options"]), "menu": True, **({"multi": True} if m.get("multi") else {})}
+            menu = m
     text, queued = clean_tail("\n".join(got.split("\n")[-n:]))
-    menu = parse_menu(got) if blocked else None
+    if blocked and menu is None:
+        menu = parse_menu(got)
     if menu:
         menu["risk"] = dialog_risk(got, menu)
-    return {"text": text, "queued": queued, "lines": n, "menu": menu, "agent": shape_agent(host, a, {}), "at": time.time()}
+    with LOCK:
+        ws = dict(HOST_WS_CACHE.get(host["id"], ({}, {}))[0])
+    return {"text": text, "queued": queued, "lines": n, "menu": menu, "agent": shape_agent(host, a, ws), "at": time.time()}
 
 
 def human_keys(keys):
@@ -1686,6 +1784,10 @@ def _menu_fp(menu, text=None):
 def need_host(hid):
     with LOCK:
         known = {h["id"] for h in SNAP["hosts"] if h["status"] == "ok"}
+        snap_ent = HOST_SNAP.get(hid)
+        cached_h = snap_ent.get("host") if snap_ent and (snap_ent.get("entry") or {}).get("status") == "ok" else None
+    if hid in known and cached_h and cached_h.get("enabled") and cached_h.get("kind") != "tmux":
+        return cached_h
     for h in discover_hosts():
         if h["id"] == hid and h["enabled"] and hid in known:
             return h
@@ -1784,8 +1886,8 @@ def build_plan(body):
             lines = [("Types into the dialog", text), ("Then presses", "⏎")]
             bare_text = True
         elif a.get("_pane_only"):
-            if CTRL_RE.search(text.replace("\n", "")):
-                raise HerdrError("bad_text", "text cannot contain control characters")
+            if CTRL_RE.search(text) or "\n" in text or "\r" in text or "\t" in text:
+                raise HerdrError("bad_text", "text sent to a remote tmux pane must be one line with no control characters")
             steps = [{"op": "text", "text": text}, {"op": "keys", "keys": ["enter"]}]
             lines = [("Types into the tmux pane", text), ("Then presses", "⏎")]
         else:
@@ -2065,13 +2167,14 @@ def _commit_pane_plan(host, plan):
         # For an answer to a blocked dialog the counter is not what keeps it safe: the screen is. So the counter alone may differ when the
         # agent is still blocked, in the same session, and the EXACT dialog on screen (body, question, cursor and all options) matches the
         # preview. A different command that happens to reuse "Do you want to proceed?" / "1. Yes" is refused.
-        tail_now = _tail80() if snap["status"] == "blocked" and plan["kind"] in ("choose", "keys") else None
+        tail_now = _tail80() if snap["status"] == "blocked" and plan["kind"] in ("choose", "keys", "multi") else None
         menu_now = parse_menu(tail_now) if tail_now is not None else None
         has_context = bool(menu_now and (menu_now.get("question") or any(_dialog_body_lines(tail_now, menu_now))))
         same_dialog = bool(menu_now) and has_context and a["agent_status"] == "blocked" and \
             (a.get("agent_session") or {}).get("value") == snap["session"] and \
             ((plan["kind"] == "keys" and "menu_at" in snap and _menu_fp(menu_now, tail_now) == snap["menu_at"]) or
-             (plan["kind"] == "choose" and "pick" in snap and "dialog_fp" in snap and _menu_fp(menu_now, tail_now) == snap["dialog_fp"]))
+             (plan["kind"] == "choose" and "pick" in snap and "dialog_fp" in snap and _menu_fp(menu_now, tail_now) == snap["dialog_fp"]) or
+             (plan["kind"] == "multi" and "dialog_fp" in snap and _menu_fp(menu_now, tail_now) == snap["dialog_fp"]))
         if not same_dialog:
             raise HerdrError("moved_on", "the agent changed state since you looked, so nothing was sent. Read it again.")
     # A preview made BEFORE the last answer to this terminal is dead: its screen is gone. A preview made AFTER it is fine,
@@ -2246,9 +2349,10 @@ REBIND_MAX_PER_HOUR = 12
 REBIND_KEEP_PER_NODE = 3
 AUTH_ERR = {"unpaired": 401, "unknown_device": 401, "bad_signature": 401, "stale": 401, "replay": 401,
             "bad_code": 403, "rebind_refused": 403, "slow_down": 429}
-HTTP_STATUS = {"moved_on": 409, "expired": 410, "read_only": 403, "bad_host": 404,
-               "agent_not_found": 404, "pane_not_found": 404}   # a pane herdr no longer has is gone, not a bad request
-UPSTREAM_ERR = {"timeout", "error", "bad_json", "no_herdr", "agent_blocked", "agent_not_ready"}
+HTTP_STATUS = {"moved_on": 409, "expired": 410, "read_only": 403, "tmux_read_only": 403, "bad_host": 404,
+               "agent_not_found": 404, "pane_not_found": 404, "no_pane": 404, "not_found": 404, "busy": 503}   # a pane herdr no longer has is gone, not a bad request
+UPSTREAM_ERR = {"timeout", "error", "bad_json", "no_herdr", "agent_blocked", "agent_not_ready",
+                "tmux", "no_ssh", "bad_response", "car_offline", "too_big", "no_git"}
 
 
 def http_status(code):
@@ -2875,6 +2979,15 @@ BUILTIN_CMDS = [("clear", "Clear the conversation"), ("compact", "Summarise the 
                 ("exit", "Ends the session"), ("quit", "Ends the session")]
 NEVER_RECENT = {"exit", "quit", "logout", "login"}   # a chip that ends the session is a trap on a phone
 _cmd_cache = {"at": 0.0, "all": []}
+_CMD_LOCK = threading.Lock()
+_IDX_LOCK = threading.Lock()
+
+
+def _safe_mtime(path):
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return 0.0
 
 
 def read_frontmatter(path):
@@ -2918,7 +3031,7 @@ def scan_commands():
     # plugins: cache/<marketplace>/<plugin>/<version>/{skills/*/SKILL.md, commands/*.md}; newest version of each plugin
     base = os.path.join(CLAUDE_HOME, "plugins", "cache")
     for plug_dir in sorted(glob.glob(os.path.join(base, "*", "*"))):
-        vers = sorted(glob.glob(os.path.join(plug_dir, "*")), key=os.path.getmtime)
+        vers = sorted(glob.glob(os.path.join(plug_dir, "*")), key=_safe_mtime)
         if not vers:
             continue
         v, plug = vers[-1], os.path.basename(plug_dir)
@@ -2962,9 +3075,14 @@ def recent_commands(limit=6, scan=6000):
 def commands_view(host):
     local = host["kind"] == "local"
     now = time.time()
-    if now - _cmd_cache["at"] > 60:
-        _cmd_cache.update(at=now, all=scan_commands())
-    allc = _cmd_cache["all"]
+    with _CMD_LOCK:
+        stale = now - _cmd_cache["at"] > 60
+        allc = list(_cmd_cache["all"])
+    if stale:
+        fresh = scan_commands()
+        with _CMD_LOCK:
+            _cmd_cache.update(at=time.time(), all=fresh)
+            allc = list(fresh)
     if not local:      # a remote host's skills are not read from here: built-ins only, and say so
         allc = [c for c in allc if c["kind"] == "builtin"]
     by = {c["name"]: c for c in allc}
@@ -3084,34 +3202,38 @@ def agy_last(cwd):
     per conversation in conversation_summaries.db, with the folder(s) it ran in as file:// URIs. Read read-only, top-level
     conversations only (a subagent's row names its parent), and the index is rebuilt at most once a minute."""
     ix = _agy_idx
-    if time.time() - ix["t"] > 60:
-        m, rows = {}, []
-        db = os.path.join(AGY_HOME, "conversation_summaries.db")
-        if os.path.exists(db):
-            try:
-                con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
+    with _IDX_LOCK:
+        if time.time() - ix["t"] > 60:
+            m, rows, ok_db = {}, [], True
+            db = os.path.join(AGY_HOME, "conversation_summaries.db")
+            if os.path.exists(db):
                 try:
-                    rows = con.execute("SELECT conversation_id, workspace_uris, last_modified_time FROM conversation_summaries "
-                                       "WHERE parent_conversation_id = '' AND killed = 0").fetchall()
-                finally:
-                    con.close()
-            except sqlite3.Error:
-                rows = []
-        for cid, uris, lm in rows:
-            t = _agy_time(lm)
-            if not t or not isinstance(cid, str) or not UUID_RE.match(cid):
-                continue
-            try:
-                us = json.loads(uris or "[]")
-            except ValueError:
-                continue
-            for u in us if isinstance(us, list) else []:
-                if isinstance(u, str) and u.startswith("file://"):
-                    d = os.path.normpath(unquote(u[len("file://"):]))
-                    if d not in m or t > m[d][0]:
-                        m[d] = (t, cid)
-        ix["map"], ix["t"] = m, time.time()
-    return ix["map"].get(os.path.normpath(cwd)) if cwd else None
+                    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
+                    try:
+                        rows = con.execute("SELECT conversation_id, workspace_uris, last_modified_time FROM conversation_summaries "
+                                           "WHERE parent_conversation_id = '' AND killed = 0").fetchall()
+                    finally:
+                        con.close()
+                except sqlite3.Error:
+                    ok_db = False
+            if ok_db:
+                for cid, uris, lm in rows:
+                    t = _agy_time(lm)
+                    if not t or not isinstance(cid, str) or not UUID_RE.match(cid):
+                        continue
+                    try:
+                        us = json.loads(uris or "[]")
+                    except ValueError:
+                        continue
+                    for u in us if isinstance(us, list) else []:
+                        if isinstance(u, str) and u.startswith("file://"):
+                            d = os.path.normpath(unquote(u[len("file://"):]))
+                            if d not in m or t > m[d][0]:
+                                m[d] = (t, cid)
+                ix["map"], ix["t"] = m, time.time()
+            else:
+                ix["t"] = time.time() - 50.0   # transient SQLite lock/busy: keep last-known map and retry soon
+        return ix["map"].get(os.path.normpath(cwd)) if cwd else None
 
 
 def agy_last_active(cwd):
@@ -3144,27 +3266,28 @@ def codex_last_active(cwd):
     """Local only: when the newest Codex session that ran in this directory was last written, or None. Codex records the
     directory in the first line of every session file; the index is rebuilt at most once a minute."""
     ix = _codex_idx
-    if time.time() - ix["t"] > 60:
-        m = {}
-        for root, _dirs, files in os.walk(os.path.join(CODEX_HOME, "sessions")):
-            for fn in files:
-                if not fn.endswith(".jsonl"):
-                    continue
-                path = os.path.join(root, fn)
-                try:
-                    mt = os.path.getmtime(path)
-                    if path not in ix["cwd_of"]:
-                        with open(path, "rb") as f:
-                            first = json.loads(f.readline(400_000))
-                        ix["cwd_of"][path] = ((first.get("payload") or {}).get("cwd") or "") if first.get("type") == "session_meta" else ""
-                    c = ix["cwd_of"][path]
-                    if c:
-                        m[c] = max(m.get(c, 0), mt)
-                except (OSError, ValueError, AttributeError, TypeError):   # a first line that is JSON but not the object Codex writes
-                    ix["cwd_of"].setdefault(path, "")
-                    continue
-        ix["map"], ix["t"] = m, time.time()
-    return ix["map"].get(cwd)
+    with _IDX_LOCK:
+        if time.time() - ix["t"] > 60:
+            m = {}
+            for root, _dirs, files in os.walk(os.path.join(CODEX_HOME, "sessions")):
+                for fn in files:
+                    if not fn.endswith(".jsonl"):
+                        continue
+                    path = os.path.join(root, fn)
+                    try:
+                        mt = os.path.getmtime(path)
+                        if path not in ix["cwd_of"]:
+                            with open(path, "rb") as f:
+                                first = json.loads(f.readline(400_000))
+                            ix["cwd_of"][path] = ((first.get("payload") or {}).get("cwd") or "") if first.get("type") == "session_meta" else ""
+                        c = ix["cwd_of"][path]
+                        if c:
+                            m[c] = max(m.get(c, 0), mt)
+                    except (OSError, ValueError, AttributeError, TypeError):   # a first line that is JSON but not the object Codex writes
+                        ix["cwd_of"].setdefault(path, "")
+                        continue
+            ix["map"], ix["t"] = m, time.time()
+        return ix["map"].get(cwd)
 
 
 def project_last_active(cwd):
@@ -3188,15 +3311,21 @@ def ago(ts):
 def _asleep_host(h):
     """The sleeping projects on one host; raises HerdrError/KeyError/TypeError when the host cannot be read."""
     items = []
-    wl = {w["workspace_id"]: w for w in run_herdr(h["machine"], ["workspace", "list"], timeout=9)["result"]["workspaces"]}
+    wl = {w["workspace_id"]: w for w in run_herdr(h["machine"], ["workspace", "list"], timeout=9)["result"]["workspaces"] if isinstance(w, dict) and w.get("workspace_id")}
     panes = run_herdr(h["machine"], ["pane", "list"], timeout=9)["result"]["panes"]
+    tmux_ws = {p.get("workspace_id") for p in panes if _is_herdr_tmux_pane(p) and p.get("workspace_id")}
+    # Prefer the workspace's active tab pane over inactive tabs when picking the shell to wake.
+    ordered = sorted([p for p in panes if isinstance(p, dict)],
+                     key=lambda p: (0 if (wl.get(p.get("workspace_id")) or {}).get("active_tab_id") and p.get("tab_id") == (wl.get(p.get("workspace_id")) or {}).get("active_tab_id") else 1,
+                                    0 if p.get("focused") else 1,
+                                    p.get("pane_id") or ""))
     done = set()
-    for p in panes:
-        if not isinstance(p, dict) or p.get("agent_status") != "unknown" or p.get("agent") or not isinstance(p.get("pane_id"), str):
+    for p in ordered:
+        if p.get("agent_status") != "unknown" or p.get("agent") or not isinstance(p.get("pane_id"), str):
             continue
         wsid = p.get("workspace_id")
         w = wl.get(wsid) or {}
-        if wsid in done or w.get("agent_status") != "unknown":   # a workspace with an agent anywhere is not asleep
+        if wsid in done or wsid in tmux_ws or w.get("agent_status") != "unknown":   # a workspace with an agent or live tmux session is not asleep
             continue
         done.add(wsid)
         cwd = p.get("foreground_cwd") or p.get("cwd") or ""
@@ -3543,6 +3672,8 @@ def plan_wake(body):
         host = need_write_host(hid)
         a = get_agent(host, pane)
         name = os.path.basename((a.get("cwd") or "").rstrip("/")) or pane
+        if a.get("_pane_only"):
+            raise HerdrError("not_sleeping", f"{name} on {hid} is a remote tmux session and cannot be bulk-woken")
         if a["agent_status"] not in ("idle", "done"):
             raise HerdrError("not_sleeping", f"{name} on {hid} is {a['agent_status']}, not sleeping: only idle or "
                                              "finished sessions can be woken. Reopen the list and look again.")
@@ -3824,9 +3955,10 @@ def push_config(dev_id):
     _d, pub = vapid_keys()
     with LOCK:
         ent = PUSH.get(dev_id)
+        last = PUSH_STATUS.get(dev_id)
     prefs = dict(PUSH_PREF_DEFAULTS, **((ent or {}).get("prefs") if isinstance((ent or {}).get("prefs"), dict) else {}))
     return {"key": b64u(pub), "subscribed": bool(ent), "prefs": {k: bool(prefs[k]) for k in PUSH_PREF_DEFAULTS},
-            "last": PUSH_STATUS.get(dev_id)}
+            "last": last}
 
 
 def push_subscribe(dev_id, body):
@@ -4114,29 +4246,36 @@ def _git(cwd, args, timeout=8, cap=600_000, want_cut=False):
         raise HerdrError("no_git", "git is not installed on this host")
     buf, over = bytearray(), threading.Event()
     def pump():
-        while True:
-            chunk = p.stdout.read(65536)
-            if not chunk:
-                return
-            room = cap - len(buf)
-            if room > 0:
-                buf.extend(chunk[:room])
-            if len(chunk) > room:
-                over.set()
-                with contextlib.suppress(OSError):
-                    p.kill()
-                return
+        try:
+            while True:
+                chunk = p.stdout.read(65536)
+                if not chunk:
+                    return
+                room = cap - len(buf)
+                if room > 0:
+                    buf.extend(chunk[:room])
+                if len(chunk) > room:
+                    over.set()
+                    with contextlib.suppress(ProcessLookupError, OSError):
+                        p.kill()
+                    return
+        except (OSError, ValueError):
+            return
     t = threading.Thread(target=pump, daemon=True)
     t.start()
     try:
-        p.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        with contextlib.suppress(OSError):
-            p.kill()
-        p.wait()
+        try:
+            p.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                p.kill()
+            p.wait()
+            raise HerdrError("timeout", f"git took longer than {timeout}s in that folder")
+    finally:
         t.join(2)
-        raise HerdrError("timeout", f"git took longer than {timeout}s in that folder")
-    t.join(2)
+        with contextlib.suppress(OSError):
+            if p.stdout:
+                p.stdout.close()
     text = bytes(buf).decode("utf-8", "replace")
     rc = 0 if over.is_set() else p.returncode
     return (rc, text, over.is_set()) if want_cut else (rc, text)
@@ -4148,6 +4287,8 @@ def _agent_dir(host, pane):
     if not PANE_RE.match(pane):
         raise HerdrError("bad_pane", "not a pane id")
     a = get_agent(host, pane)
+    if a.get("_pane_only"):
+        raise HerdrError("local_only", "changes cannot be read for a remote tmux session")
     cwd = a.get("cwd") or a.get("foreground_cwd") or ""
     if not isinstance(cwd, str) or not os.path.isabs(cwd) or not os.path.isdir(cwd):
         raise HerdrError("no_folder", "that session's folder is not on this machine")
@@ -4234,14 +4375,19 @@ def changes_diff(host, pane, path):
     row = next((r for r in rows if r["path"] == path), None)
     if not row:
         raise HerdrError("not_changed", "git does not list that file as changed any more")
-    _code, top = _git(cwd, ["rev-parse", "--show-toplevel"])
+    code_top, top = _git(cwd, ["rev-parse", "--show-toplevel"])
     top = top.strip()
+    if code_top != 0 or not top:
+        raise HerdrError("not_changed", "that folder is not a git repository any more")
     if row["x"] == "?":   # untracked: there is nothing to compare with, so show the file itself (text only, from inside the project)
         full = os.path.realpath(os.path.join(top, path))
         if not (full == os.path.realpath(top) or full.startswith(os.path.realpath(top) + os.sep)) or not os.path.isfile(full):
             raise HerdrError("not_changed", "that file is not a plain file inside the project")
-        with open(full, "rb") as f:
-            data = f.read(DIFF_MAX + 1)
+        try:
+            with open(full, "rb") as f:
+                data = f.read(DIFF_MAX + 1)
+        except OSError:
+            raise HerdrError("not_changed", "that file could not be read any more")
         if b"\x00" in data[:8000]:
             return {"path": path, "new": True, "binary": True, "text": "", "truncated": False}
         return {"path": path, "new": True, "binary": False, "truncated": len(data) > DIFF_MAX,
@@ -4423,8 +4569,7 @@ def car_status_view():
     """Lightweight status for the phone's Talk section. Never raises when the bridge is down."""
     if not CAR_SOCK:
         return None
-    with CAR_LOCK:
-        return _car_status_view_locked()
+    return _car_status_view_locked()
 
 
 def car_challenge_view(cid):
@@ -4573,16 +4718,19 @@ def learn_tailnet(quiet=False):
         login = d["User"][str(me["UserID"])]["LoginName"].lower()
         if not dns or not login:
             raise ValueError("this node has no tailnet name yet")
-        OWNER["dns"] = dns
-        OWNER["login"] = OWNER["login"] or login   # a login already known (SHEPR_OWNER, an earlier answer) is never replaced
-        OWNER["names"].add(dns)
-        OWNER["ips"] = [ip for ip in (norm_ip(x) for x in (me.get("TailscaleIPs") or [])) if ip]   # what --tailnet listens on
+        with LOCK:
+            OWNER["dns"] = dns
+            OWNER["login"] = OWNER["login"] or login   # a login already known (SHEPR_OWNER, an earlier answer) is never replaced
+            OWNER["names"] = set(OWNER["names"]) | {dns}
+            OWNER["ips"] = [ip for ip in (norm_ip(x) for x in (me.get("TailscaleIPs") or [])) if ip]   # what --tailnet listens on
     except Exception as e:
         if not quiet:
             print(f"shepr: tailscale identity unavailable ({e!r}); tailnet requests are refused until it is known (it is asked again every few seconds)", file=sys.stderr, flush=True)
-    OWNER["login"] = (os.environ.get("SHEPR_OWNER") or OWNER["login"] or "").lower() or None
-    for n in filter(None, os.environ.get("SHEPR_ALLOW_HOSTS", "").lower().split(",")):
-        OWNER["names"].add(n.strip())
+    with LOCK:
+        OWNER["login"] = (os.environ.get("SHEPR_OWNER") or OWNER["login"] or "").lower() or None
+        extra = {n.strip() for n in os.environ.get("SHEPR_ALLOW_HOSTS", "").lower().split(",") if n.strip()}
+        if extra:
+            OWNER["names"] = set(OWNER["names"]) | extra
     return tailnet_known()
 
 
@@ -4673,9 +4821,9 @@ TAILNET = {"on": False, "listening": [], "dev": None, "error": None, "tls_until"
 KEEPALIVE = os.environ.get("SHEPR_KEEPALIVE", "1") != "0"   # a phone keeps its TLS connection between requests; 0: one request per connection
 TAILNET_DEV = os.environ.get("SHEPR_TAILNET_DEV") or None   # name the interface instead of finding the one that holds the address
 HANDSHAKE_SECS = 10      # the whole TLS handshake, however the bytes trickle
-FIRST_SECS = 10          # a new connection must begin its first request within this
-IDLE_SECS = 45           # a kept connection that stays silent this long is closed
-KEEP_HINT_S = 30         # what the phone is told (Keep-Alive: timeout=): less than IDLE_SECS, so it lets go first and never sends into a closing connection
+FIRST_SECS = 30          # a new connection must begin its first request within this
+IDLE_SECS = 135          # a kept connection that stays silent this long is closed (exceeds iOS Safari/NSURLSession pool lifetime)
+KEEP_HINT_S = 120        # what the phone is told (Keep-Alive: timeout=): less than IDLE_SECS, so it lets go first and never sends into a closing connection
 LINGER_SECS = 30         # an answer that went out before the request's body was read: the rest of that body is taken in for this long,
 LINGER_IDLE = 5          # for this long without a byte of it,
 LINGER_MAX = 2 * UPLOAD_MAX   # and for this many bytes at most. Then the connection is closed, whatever is still coming.
@@ -4789,13 +4937,20 @@ def whois_cached(ip):
     with one:
         with WHO_LOCK:
             hit = WHO.get(ip)
-            if hit and hit[0] > time.monotonic():
+            now2 = time.monotonic()
+            if hit and hit[0] > now2:
                 return hit[1]
+            prev_exp, prev_who = hit if hit else (0.0, None)
         try:
             who = ts_whois(ip)
             ttl = WHO_ERR_S if who is None else (WHO_OK_S if is_owner(who) else WHO_NO_S)
         except (OSError, ValueError, subprocess.TimeoutExpired):
-            who, ttl = None, WHO_ERR_S
+            # Transient whois timeout/error: briefly preserve a recently valid owner entry so an active keep-alive
+            # connection is not dropped with TCP RST (Safari "Load failed"), while unknown/new peers still fail closed.
+            if prev_who and is_owner(prev_who) and now2 - prev_exp < 60.0:
+                who, ttl = prev_who, WHO_ERR_S
+            else:
+                who, ttl = None, WHO_ERR_S
         with WHO_LOCK:
             WHO[ip] = (time.monotonic() + ttl, who)
         return who
@@ -4992,7 +5147,8 @@ class Handler(SimpleHTTPRequestHandler):
     disable_nagle_algorithm = True
 
     def setup(self):
-        self._dog, self._cut, self._unread, self._took, self._parsed, self._n, self._slot = None, False, 0, 0, False, 0, False
+        self._dog, self._dog_lock, self._dog_gen = None, threading.Lock(), 0
+        self._cut, self._unread, self._took, self._parsed, self._n, self._slot = False, 0, 0, False, 0, False
         self._who = self._ip = None
         self._tailnet = bool(getattr(self.server, "tailnet", False))
         if self._tailnet:
@@ -5014,23 +5170,32 @@ class Handler(SimpleHTTPRequestHandler):
 
     def arm(self, secs):
         """Close this connection if the current phase has not finished in `secs` seconds, however the bytes trickle."""
-        self.disarm()
         sock = self.connection
+        with self._dog_lock:
+            if self._dog:
+                self._dog.cancel()
+            self._dog_gen += 1
+            gen = self._dog_gen
 
-        def fire():
-            self._cut = True
-            try:
-                tcp_shutdown(sock, socket.SHUT_RDWR)   # wakes a read that is blocked in recv
-            except OSError:
-                pass
-        self._dog = threading.Timer(secs, fire)
-        self._dog.daemon = True
-        self._dog.start()
+            def fire():
+                with self._dog_lock:
+                    if self._dog_gen != gen:
+                        return
+                    self._cut = True
+                try:
+                    tcp_shutdown(sock, socket.SHUT_RDWR)   # wakes a read that is blocked in recv
+                except OSError:
+                    pass
+            self._dog = threading.Timer(secs, fire)
+            self._dog.daemon = True
+            self._dog.start()
 
     def disarm(self):
-        if self._dog:
-            self._dog.cancel()
-            self._dog = None
+        with self._dog_lock:
+            self._dog_gen += 1
+            if self._dog:
+                self._dog.cancel()
+                self._dog = None
 
     def finish(self):
         self.disarm()
@@ -5054,6 +5219,10 @@ class Handler(SimpleHTTPRequestHandler):
             IDLE_SLOTS.release()
         super().finish()
         if self._tailnet:   # the TLS socket is this handler's: the server only holds the plain one it accepted
+            if not self._cut and self._unread == 0 and isinstance(self.connection, ssl.SSLSocket):
+                with contextlib.suppress(OSError, ValueError):
+                    self.connection.settimeout(0.05)   # send TLS close_notify so Safari does not see an unclean EOF on pooled sockets
+                    self.connection.unwrap()
             with contextlib.suppress(OSError):
                 self.connection.close()
 
@@ -5126,6 +5295,7 @@ class Handler(SimpleHTTPRequestHandler):
                 note_refused(self._ip, why)
                 self.close_connection = True
                 return
+            self._who = who
         self._unread, self._took, self._parsed = 0, 0, False
         self.arm(HEADER_SECS)
         try:
@@ -5169,7 +5339,7 @@ class Handler(SimpleHTTPRequestHandler):
             self._headers_buffer = []
 
     def json_out(self, code, obj):
-        body = json.dumps(obj, ensure_ascii=False).encode()
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8", "replace")
         try:
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -5208,7 +5378,9 @@ class Handler(SimpleHTTPRequestHandler):
         # was read, that it is the owner on one of their own devices. It is addressed by the tailnet name, never by a
         # loopback one.
         direct = getattr(self, "_who", None)
-        if host not in (OWNER["names"] - LOOPBACK_NAMES if direct else OWNER["names"]):
+        with LOCK:
+            allowed_names = frozenset(OWNER["names"])
+        if host not in (allowed_names - LOOPBACK_NAMES if direct else allowed_names):
             self.json_out(421, {"error": "bad_host", "message": "unexpected Host header" if tailnet_known() else
                                 "this host does not know its tailnet name yet (is Tailscale connected on it?)"}); return None
         if any(str(v).strip() for v in _hdr_all(self.headers, "Tailscale-Funnel-Request")):
@@ -5249,14 +5421,14 @@ class Handler(SimpleHTTPRequestHandler):
         return login or "local"
 
     def api(self, post):
-        net = self.network_gate(post)
-        if net is None:
-            return
         u = self._safe_url()
         if u is None:
             return self.json_out(400, {"error": "bad_request", "message": "malformed request URL"})
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         try:
+            net = self.network_gate(post)
+            if net is None:
+                return
             raw = b""
             if post:
                 if u.path not in ("/api/pair", "/api/pair/rebind"):   # pairing/rebind are the writes a not-yet-paired browser container may make
@@ -5278,7 +5450,10 @@ class Handler(SimpleHTTPRequestHandler):
                     self.close_connection = True
                     return
                 self._unread, self._took = 0, n
-            body = json.loads(raw) if post and u.path != "/api/upload" else {}
+            try:
+                body = json.loads(raw) if post and u.path != "/api/upload" else {}
+            except ValueError as e:
+                raise HerdrError("bad_request", str(e))
             if post and not isinstance(body, dict):
                 raise HerdrError("bad_request", "body must be an object")
 
@@ -5303,11 +5478,11 @@ class Handler(SimpleHTTPRequestHandler):
                     poll_all()
                 out = build_queue()
                 out["viewer"], out["host"] = vname, LOCAL
-                last = PUSH_STATUS.get(viewer)
+                with LOCK:
+                    last = PUSH_STATUS.get(viewer)
+                    out["push_on"] = viewer in PUSH
                 if last and time.time() * 1000 - last["at"] < 120_000:   # the notification worker asks right after a push: tell it what the push was for
                     out["pushed"] = {"why": last["why"], "at": last["at"]}
-                with LOCK:
-                    out["push_on"] = viewer in PUSH
                 car = car_status_view()
                 if car is not None:
                     out["car"] = car
@@ -5336,7 +5511,11 @@ class Handler(SimpleHTTPRequestHandler):
                 pane = q.get("pane", "")
                 if not PANE_RE.match(pane):
                     raise HerdrError("bad_pane", "not a pane id")
-                return self.json_out(200, pane_view(host, pane, max(5, min(200, int(q.get("lines", "40"))))))
+                try:
+                    lines_n = int(q.get("lines", "40"))
+                except ValueError:
+                    raise HerdrError("bad_request", "lines must be a number")
+                return self.json_out(200, pane_view(host, pane, max(5, min(200, lines_n))))
             if not post and u.path == "/api/history":
                 host = need_host(q.get("host", ""))
                 pane = q.get("pane", "")
@@ -5349,11 +5528,14 @@ class Handler(SimpleHTTPRequestHandler):
                         before = int(q["before"]) if q.get("before") not in (None, "") else None
                     except ValueError:
                         raise HerdrError("bad_request", "before must be a number")
-                    entries, nxt, size, note = history_page(tf, before)
-                    return self.json_out(200, {"source": "transcript", "entries": entries, "before": nxt, "size": size,
-                                               "note": note, "at": time.time()})
+                    try:
+                        entries, nxt, size, note = history_page(tf, before)
+                        return self.json_out(200, {"source": "transcript", "entries": entries, "before": nxt, "size": size,
+                                                   "note": note, "at": time.time()})
+                    except OSError:
+                        pass   # transcript vanished or became unreadable mid-request: fall back to pane tail
                 # No transcript to read (another host, or an agent that is not Claude): the most herdr keeps.
-                text = read_tail(host, pane, 1000, max_bytes=600 * 1024)
+                text = read_tail(host, pane, 1000, max_bytes=600 * 1024, pane_only=True) if a.get("_pane_only") else read_tail(host, pane, 1000, max_bytes=600 * 1024)
                 return self.json_out(200, {"source": "pane", "text": text, "entries": [], "before": None, "at": time.time(),
                                            "note": "the full history is only available for Claude sessions on this host; "
                                                    "this is the most herdr keeps (about 1,000 lines)"})
@@ -5405,7 +5587,11 @@ class Handler(SimpleHTTPRequestHandler):
                 threading.Thread(target=lambda: METER.refresh(), daemon=True).start()
                 return self.json_out(200, budget_view())
             if not post and u.path == "/api/activity":
-                return self.json_out(200, activity_view(q.get("since"), int(q.get("limit", ACTIVITY_MAX))))
+                try:
+                    lim = int(q.get("limit", ACTIVITY_MAX))
+                except ValueError:
+                    raise HerdrError("bad_request", "limit must be a number")
+                return self.json_out(200, activity_view(q.get("since"), lim))
             if not post and u.path == "/api/burn":
                 return self.json_out(200, burn_view(q.get("span", "5h")))
             if not post and u.path == "/api/changes":
@@ -5441,8 +5627,6 @@ class Handler(SimpleHTTPRequestHandler):
             committing = post and u.path == "/api/send/commit"
             if isinstance(e, RecursionError):   # a body nested thousands deep: bad input, and not worth a traceback
                 return self.json_out(400, {"error": "bad_request", "message": "that body is nested too deeply"})
-            if isinstance(e, (ValueError, KeyError)) and not committing:
-                return self.json_out(400, {"error": "bad_request", "message": str(e)})
             print(f"shepr: internal error on {'POST' if post else 'GET'} {u.path}: {e!r}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
             msg = "Shepr hit an internal error on the host (the details are in its journal)."
@@ -6120,7 +6304,12 @@ class CappedServer(ThreadingHTTPServer):
         if not self._slots.acquire(blocking=False):
             self.shutdown_request(request)
             return
-        super().process_request(request, client_address)
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._slots.release()
+            self.shutdown_request(request)
+            raise
 
     def process_request_thread(self, request, client_address):
         try:

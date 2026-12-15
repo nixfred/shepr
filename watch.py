@@ -309,9 +309,11 @@ class Watch:
     def _read(self, path, sid, sub, st, cutoff):
         f = self.files.get(path)
         if f is None:
-            f = self.files[path] = {"sid": sid, "sub": sub, "pos": self._start(path, st.st_size, cutoff), "carry": b"", "skip": False}
-        elif st.st_size < f["pos"]:      # replaced by a shorter file: start it again
-            f.update(pos=0, carry=b"", skip=False)
+            f = self.files[path] = {"sid": sid, "sub": sub, "pos": self._start(path, st.st_size, cutoff), "carry": b"", "skip": False, "mtime": st.st_mtime}
+        else:
+            f["mtime"] = st.st_mtime
+            if st.st_size < f["pos"]:      # replaced by a shorter file: start it again
+                f.update(pos=0, carry=b"", skip=False)
         if st.st_size <= f["pos"]:
             return
         with open(path, "rb") as fh:
@@ -359,13 +361,25 @@ class Watch:
         if not f["sub"] and isinstance(d.get("cwd"), str) and d["cwd"]:
             s["cwd"] = d["cwd"][:400]
         u, mid = m.get("usage"), m.get("id")
-        if isinstance(u, dict) and isinstance(mid, str) and mid and mid not in self.ids:
-            self.ids[mid] = ts
+        if isinstance(u, dict) and isinstance(mid, str) and mid:
             n = lambda k: max(0, int(u.get(k) or 0)) if isinstance(u.get(k), (int, float)) and not isinstance(u.get(k), bool) else 0
             det = u.get("output_tokens_details") if isinstance(u.get("output_tokens_details"), dict) else {}
-            think = det.get("thinking_tokens") if isinstance(det.get("thinking_tokens"), int) else 0
-            self.msgs.append((ts, sid, family(m.get("model")), n("output_tokens"), n("input_tokens"),
-                              n("cache_creation_input_tokens"), n("cache_read_input_tokens"), max(0, think), bool(f["sub"])))
+            think = max(0, det.get("thinking_tokens") if isinstance(det.get("thinking_tokens"), int) else 0)
+            rec = (ts, sid, family(m.get("model")), n("output_tokens"), n("input_tokens"),
+                   n("cache_creation_input_tokens"), n("cache_read_input_tokens"), think, bool(f["sub"]))
+            if mid not in self.ids:
+                self.ids[mid] = ts
+                self._msg_idx = getattr(self, "_msg_idx", {})
+                self._msg_idx[mid] = len(self.msgs)
+                self.msgs.append(rec)
+            else:
+                idx = getattr(self, "_msg_idx", {}).get(mid)
+                if idx is not None and idx < len(self.msgs):
+                    prev = self.msgs[idx]
+                    # Streaming chunks of one reply share message.id: keep the final/largest usage counts.
+                    if rec[3] > prev[3] or rec[7] > prev[7]:
+                        self.msgs[idx] = (prev[0], prev[1], prev[2], max(prev[3], rec[3]), max(prev[4], rec[4]),
+                                          max(prev[5], rec[5]), max(prev[6], rec[6]), max(prev[7], rec[7]), prev[8])
         content = m.get("content")
         for b in content if isinstance(content, list) else []:
             if not isinstance(b, dict) or b.get("type") != "tool_use":
@@ -387,13 +401,14 @@ class Watch:
     def _prune(self, cutoff):
         # Files are read one after another, so what was just added is in file order, not time order: put it in time order.
         self.msgs = sorted(m for m in self.msgs if m[0] >= cutoff)
+        self._msg_idx = {}
         if len(self.ids) > 4 * max(1, len(self.msgs)) + 2000:
             self.ids = {k: t for k, t in self.ids.items() if t >= cutoff}
         self.cmds = sorted((c for c in self.cmds if c["t"] >= cutoff), key=lambda c: c["t"])[-CMD_KEEP:]
         self.cmd_ids = {c["id"] for c in self.cmds if c["id"]}
         for sid in [k for k, s in self.sess.items() if s["last"] < cutoff]:
             del self.sess[sid]
-        for path in [p for p, f in self.files.items() if f["sid"] not in self.sess]:
+        for path in [p for p, f in self.files.items() if f.get("mtime", 0.0) < cutoff]:
             del self.files[path]
 
     # ---- what the phone is shown

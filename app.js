@@ -8,7 +8,7 @@
      3. No timer, retry or "auto" anything ever sends. A failed send is reported, never repeated.
      4. The private key never leaves the phone: it is generated non-extractable and only signs. */
 'use strict';
-const BUILD = 'v68';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
+const BUILD = 'v69';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
 
 // ---------------------------------------------------------------------------
 // 1. Service worker. Without this, a dead tailnet shows Safari's error page and
@@ -82,7 +82,7 @@ const localHost = () => (S.q && S.q.host) || (S.hello && S.hello.name) || '';
 // What a session is CALLED everywhere: the name Fred gave its herdr workspace (the sidebar name, "Shepr"), or its
 // project directory when the workspace has no name. Never herdr's session title, which is a summary of the last
 // conversation and changes under you. Two sessions with one name on one host get their pane id added.
-const nm = (a) => a.wlabel || a.project;
+const nm = (a) => a.wlabel || a.project || a.pane || '?';
 function label(a) {
   const same = (S.q ? S.q.agents : []).filter((x) => x.host === a.host && nm(x) === nm(a));
   return same.length > 1 ? nm(a) + ' · ' + a.pane : nm(a);
@@ -205,24 +205,49 @@ async function api(path, opts) {
   // A READ gives up after a while: when the tunnel to the host is down (Tailscale stuck on the phone), iOS lets a fetch
   // hang for a minute or more, and the app sat on the splash and then a blank page. A write never times out here: one that
   // timed out may still have landed, and writes are never retried.
+  const extSig = opts.signal || null;
+  if (extSig && extSig.aborted) { const a = new Error('Request cancelled.'); a.code = 'aborted'; throw a; }
   const ctl = method === 'GET' && typeof AbortController === 'function' ? new AbortController() : null;
-  const tmo = ctl ? setTimeout(() => ctl.abort(), opts.public ? 8000 : 25000) : null;
-  let r;
-  try { r = await fetch(path, { method, headers, body: body || undefined, cache: 'no-store', signal: ctl ? ctl.signal : undefined }); }
-  catch (e) { if (ctl && ctl.signal.aborted) { const t = new Error('The host did not answer in time.'); t.code = 'timeout'; throw t; } throw e; }
-  finally { if (tmo) clearTimeout(tmo); }
-  const j = await r.json().catch(() => ({ error: 'bad_response', message: 'HTTP ' + r.status }));
-  if (!r.ok || j.error) {
-    const e = new Error(j.message || ('HTTP ' + r.status));
-    e.code = j.error; e.status = r.status;
+  let timedOut = false, extAborted = false;
+  const onExtAbort = () => { extAborted = true; if (ctl) ctl.abort(); };
+  if (extSig && ctl) extSig.addEventListener('abort', onExtAbort, { once: true });
+  const tmo = ctl ? setTimeout(() => { timedOut = true; ctl.abort(); }, opts.public ? 8000 : 25000) : null;
+  let r, j;
+  try {
+    r = await fetch(path, { method, headers, body: body || undefined, cache: 'no-store', signal: ctl ? ctl.signal : (extSig || undefined) });
+    if (r.ok) {
+      j = await r.json();
+    } else {
+      j = await r.json().catch(() => ({ error: 'bad_response', message: 'HTTP ' + r.status }));
+    }
+  } catch (e) {
+    if (extAborted || (extSig && extSig.aborted)) { const a = new Error('Request cancelled.'); a.code = 'aborted'; throw a; }
+    if (timedOut || (ctl && ctl.signal.aborted)) { const t = new Error('The host did not answer in time.'); t.code = 'timeout'; throw t; }
+    // Safari drops pooled keep-alive TLS sockets with TypeError("Load failed"). Retry read-only GET once with fresh headers; never retry writes.
+    if (method === 'GET' && !opts.netRetried) {
+      await new Promise((res) => setTimeout(res, 250));
+      if (extSig && extSig.aborted) { const a = new Error('Request cancelled.'); a.code = 'aborted'; throw a; }
+      return api(path, Object.assign({}, opts, { netRetried: true }));
+    }
+    throw e;
+  } finally {
+    if (tmo) clearTimeout(tmo);
+    if (extSig && ctl) extSig.removeEventListener('abort', onExtAbort);
+  }
+  if (!r.ok || (j && j.error)) {
+    const e = new Error((j && j.message) || ('HTTP ' + r.status));
+    e.code = j && j.error; e.status = r.status;
     // The phone clock drifted: learn the host's time and try a READ once more. Never a write.
     if (e.code === 'stale' && method === 'GET' && !opts.retried) {
       await syncClock();
       return api(path, Object.assign({}, opts, { retried: true }));
     }
     if (!opts.public && AUTH_CODES.indexOf(e.code) >= 0) {
-      if (method === 'GET' && !opts.rebound && (e.code === 'unpaired' || e.code === 'unknown_device') && S.hello && S.hello.can_rebind && await tryAutoRebind()) {
-        return api(path, Object.assign({}, opts, { rebound: true }));
+      if (method === 'GET' && !opts.rebound && (e.code === 'unpaired' || e.code === 'unknown_device')) {
+        if (!S.hello) { try { await syncClock(); } catch (err) { /* offline */ } }
+        if (S.hello && S.hello.can_rebind && await tryAutoRebind()) {
+          return api(path, Object.assign({}, opts, { rebound: true }));
+        }
       }
       showPair(e.code === 'unknown_device'
         ? 'This phone is not authorised on the host any more. Pair it again.' : null);
@@ -254,9 +279,11 @@ function ping() {
     .finally(() => { if (tmo) clearTimeout(tmo); });
 }
 function setOnline(up) {
+  const was = online;
   online = up;
   netDot.classList.toggle('off', !up);
   paintBanner();
+  if (up && !was && !S.hello) syncClock().catch(() => {});
 }
 function paintBanner() {
   const q = S.q;
@@ -269,7 +296,7 @@ function paintBanner() {
   else banner.append("Can't reach ", el('b', null, location.hostname || 'home'), '. Showing what I knew at ', at, '.');
 }
 function checkNet() { ping().then(setOnline); }
-setInterval(checkNet, 20000);
+setInterval(() => { if (!document.hidden) checkNet(); }, 20000);
 window.addEventListener('online', checkNet);
 window.addEventListener('offline', () => setOnline(false));
 const standalone = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
@@ -288,8 +315,9 @@ function gesture(node, h) {
     if (e.button > 0) return;
     down = true; moved = false; fired = false; x0 = e.clientX; y0 = e.clientY;
     if (h.long) {
-      pressT = setTimeout(() => node.classList.add('pressing'), 140);
+      pressT = setTimeout(() => { if (node.isConnected) node.classList.add('pressing'); }, 140);
       longT = setTimeout(() => {
+        if (!node.isConnected || !down) return;
         fired = true; clear();
         node.classList.add('pressed'); setTimeout(() => node.classList.remove('pressed'), 250);
         h.long();
@@ -299,11 +327,11 @@ function gesture(node, h) {
   node.addEventListener('pointermove', (e) => {
     if (down && Math.hypot(e.clientX - x0, e.clientY - y0) > SLOP) { moved = true; clear(); }
   });
-  node.addEventListener('pointercancel', () => { down = false; moved = true; clear(); });
+  node.addEventListener('pointercancel', () => { down = false; moved = true; clear(); clearTimeout(tapT); tapT = null; });
   node.addEventListener('pointerup', (e) => {
     if (!down) return;
     down = false; clear();
-    if (fired || moved) return;
+    if (fired || moved || !node.isConnected) return;
     const now = performance.now(), near = Math.hypot(e.clientX - lastX, e.clientY - lastY) < 30;
     const second = h.dbl && now - lastUp < DBL_MS && near;
     lastX = e.clientX; lastY = e.clientY;
@@ -315,7 +343,7 @@ function gesture(node, h) {
     }
     if (second) { clearTimeout(tapT); tapT = null; lastUp = 0; h.dbl(e); return; }
     lastUp = now;
-    tapT = setTimeout(() => { tapT = null; h.tap && h.tap(e); }, DBL_MS);
+    tapT = setTimeout(() => { tapT = null; if (node.isConnected && h.tap) h.tap(e); }, DBL_MS);
   });
   // WHY: a long-press on iOS raises its own context menu; ours is the navigation gesture.
   node.addEventListener('contextmenu', (e) => e.preventDefault());
@@ -340,6 +368,8 @@ function appIsStale(serverBuild) {
     try { sessionStorage.setItem('shepr.reloadedFor', serverBuild); } catch (e) { /* ignore */ }
     location.reload(); return;
   }
+  if (S.staleNotified === serverBuild) return;
+  S.staleNotified = serverBuild;
   notify('A new version of Shepr (' + serverBuild + ') is ready.', false, ['Update', () => location.reload()], true);
 }
 // One read at a time. A fresh read asked for while one is in flight (Send, pull to refresh) is not dropped: the read in flight
@@ -399,7 +429,7 @@ seenStore.mirror();   // once at start, so what was opened before this build rea
 const isSeen = (a) => a.status === 'done' && (seenStore.all()[keyOf(a)] || {}).seq === a.seq;
 const finished = () => agents().filter((a) => a.status === 'done' && !isSeen(a) && inHost(a));
 const finishedSeen = () => agents().filter((a) => a.status === 'done' && isSeen(a) && inHost(a));
-const byName = (a, b) => a.host.localeCompare(b.host) || nm(a).localeCompare(nm(b));
+const byName = (a, b) => a.host.localeCompare(b.host) || nm(a).localeCompare(nm(b)) || (a.pane || '').localeCompare(b.pane || '');
 const sleeping = () => agents().filter((a) => a.status === 'idle' && inHost(a)).sort(byName);
 const working = () => agents().filter((a) => a.status === 'working' && inHost(a)).sort((a, b) => (isQuiet(b) - isQuiet(a)) || byName(a, b));   // the quiet ones first: they are the ones to look at
 // The Queue, in the order that matters: needs you, finished, working, and sleeping last.
@@ -449,7 +479,7 @@ function buildTabs() {
   });
 }
 function switchTab(id) {
-  if (id !== S.tab) S.shown.clear();
+  if (id !== S.tab) { S.shown.clear(); $('main').scrollTop = 0; }
   S.tab = id; store.set('shepr.tab', id);
   const b = document.querySelector('.tab[data-view="' + id + '"]');
   if (b) { b.classList.remove('bump'); void b.offsetWidth; b.classList.add('bump'); }
@@ -551,8 +581,8 @@ function render() {
   }
   document.title = (totalWaiting ? '(' + totalWaiting + ') ' : '') + 'Shepr';
   const carOn = !!(q.car && q.car.enabled);
+  if (!carOn && S.tab === 'talk') { S.tab = 'waiting'; store.set('shepr.tab', 'waiting'); }
   if (carOn !== S.carTabsOn) {
-    if (!carOn && S.tab === 'talk') { S.tab = 'waiting'; store.set('shepr.tab', 'waiting'); }
     buildTabs();
   }
   paintBanner();
@@ -591,15 +621,19 @@ function paintHostbar() {
     if (S.host === h.id) {
       // Taking a host off the bar: pick its chip, then the x on it. (Tap, double-tap and hold keep their meanings.) The pointer events stop
       // here so the chip underneath never sees them as a tap.
-      const x = el('s', 'hx', '\u00d7'); x.setAttribute('role', 'button'); x.setAttribute('aria-label', 'Remove ' + h.id + ' from this bar');
+      const x = el('s', 'hx', '\u00d7'); x.setAttribute('role', 'button'); x.tabIndex = 0; x.setAttribute('aria-label', 'Remove ' + h.id + ' from this bar');
+      let hxDown = false;
       const eat = (e) => e.stopPropagation();
-      ['pointerdown', 'pointermove', 'pointercancel', 'click', 'contextmenu'].forEach((t) => x.addEventListener(t, eat));
-      x.addEventListener('pointerup', (e) => {
-        e.stopPropagation();
+      const doHide = () => {
         hiddenHosts.set(h.id, true); S.host = null; store.set('shepr.host', null); S.shown.clear();
         notify(h.id + ' is off the top bar. The Hosts tab still lists it: tap Show there to bring it back.');
         render();
-      });
+      };
+      x.addEventListener('pointerdown', (e) => { e.stopPropagation(); hxDown = true; });
+      ['pointermove', 'contextmenu'].forEach((t) => x.addEventListener(t, eat));
+      x.addEventListener('pointercancel', (e) => { e.stopPropagation(); hxDown = false; });
+      x.addEventListener('pointerup', (e) => { e.stopPropagation(); if (!hxDown) return; hxDown = false; doHide(); });
+      x.addEventListener('click', (e) => { e.stopPropagation(); if (e.detail === 0) doHide(); });
       c.append(x);
     }
     hb.append(c);
@@ -857,6 +891,7 @@ async function toggleTracked(id) {
   const d = BUD.data; if (!d || !d.providers || BUD.saving) return;
   const ids = d.providers.filter((p) => (p.id === id ? !p.tracked : p.tracked)).map((p) => p.id);
   BUD.saving = true;
+  BUD.gen = (BUD.gen || 0) + 1;
   try { BUD.data = await post('api/usage/tracked', { ids }); BUD.at = Date.now(); BUD.err = ''; }
   catch (e) { notify('Could not save: ' + (e && e.message || 'failed'), true); }
   finally { BUD.saving = false; }
@@ -890,12 +925,21 @@ function paintBudget() {
   host.append(trackFoot());
 }
 async function fetchBudget(force) {
-  if (BUD.busy || !S.dev || (!force && Date.now() - BUD.at < (BUD.data && BUD.data.available ? 20000 : 3000))) return;
+  if (BUD.busy || BUD.saving || !S.dev || (!force && Date.now() - BUD.at < (BUD.data && BUD.data.available ? 20000 : 3000))) return;
   BUD.busy = true;
-  try { BUD.data = await api('api/budget'); BUD.at = Date.now(); BUD.err = ''; } catch (e) { BUD.err = e.message || 'failed'; } finally { BUD.busy = false; }
+  const gen = BUD.gen || 0;
+  try {
+    const d = await api('api/budget');
+    if (gen === (BUD.gen || 0)) { BUD.data = d; BUD.err = ''; }
+  } catch (e) {
+    if (gen === (BUD.gen || 0)) BUD.err = e.message || 'failed';
+  } finally {
+    BUD.at = Date.now();
+    BUD.busy = false;
+  }
   paintBudget();
 }
-setInterval(() => { if (S.tab === 'subs' && !document.hidden && $('detail').hidden && !S.sheetOpen) fetchBudget(true); }, 30000);
+setInterval(() => { if (S.tab === 'subs' && !document.hidden && $('detail').hidden && !S.sheetOpen && $('pair').hidden && S.dev) fetchBudget(true); }, 30000);
 setInterval(() => { if ($('burncard') && !document.hidden) fetchBurn(true); }, 30000);   // only while the sheet that shows it is open
 setInterval(() => { if (S.tab === 'subs' && !document.hidden && $('detail').hidden) BUD.ticks.forEach((f) => f()); }, 1000);
 
@@ -1224,7 +1268,8 @@ function burnSpark(series) {
   return svg;
 }
 function burnCard() {
-  const card = el('div', 'bn'); card.id = 'burncard';   // looks like a subscription card, but is not one: `.sc` means a plan card.style.setProperty('--tone', 'var(--accent)'); card.style.setProperty('--i', 7);
+  const card = el('div', 'bn'); card.id = 'burncard';   // looks like a subscription card, but is not one: `.sc` means a plan card
+  card.style.setProperty('--tone', 'var(--accent)'); card.style.setProperty('--i', 7);
   const head = el('div', 'sc-h'), chips = el('div', 'bn-spans');
   ['1h', '5h', '24h'].forEach((sp) => { const b = btn(sp, 'bn-span' + (BURN.span === sp ? ' on' : ''), () => { BURN.span = sp; store.set('shepr.burnspan', sp); BURN.data = null; paintBurn(); fetchBurn(true); }); b.dataset.span = sp; chips.append(b); });
   head.append(el('span', 'sc-n', SPAN_WORDS[BURN.span]), chips); card.append(head);
@@ -1278,9 +1323,10 @@ function openChanges() {
   const row = el('div', 'btns'); row.style.marginTop = '8px';
   const back = btn('‹ Files', '', () => list()), close = btn('Close', '', closeSheet); back.hidden = true; row.append(back, close);
   box.append(title, sub, body, row);
-  let data = null;
-  const fail = (e) => { body.textContent = ''; body.append(el('div', 'empty', e.message)); };
+  let data = null, viewSeq = 0;
+  const fail = (e, seq) => { if (seq !== undefined && seq !== viewSeq) return; body.textContent = ''; body.append(el('div', 'empty', e.message)); };
   const list = () => {
+    viewSeq += 1;
     back.hidden = true; body.textContent = ''; body.className = 'chg';
     const d = data; if (!d) { body.append(el('div', 'empty', 'Reading…')); return; }
     if (!d.git) { title.textContent = d.folder; sub.textContent = 'This folder is not a git project, so there is nothing to compare.'; return; }
@@ -1312,20 +1358,23 @@ function openChanges() {
     }
   };
   const diff = (path) => {
+    const seq = ++viewSeq;
     back.hidden = false; body.textContent = ''; body.className = 'chg diffing';
     sub.textContent = path;
     const pre = el('div', 'dview selectable'); pre.id = 'dview'; pre.append(el('div', 'empty', 'Reading…')); body.append(pre);
     api('api/changes/diff?' + q + '&path=' + encodeURIComponent(path)).then((r) => {
+      if (seq !== viewSeq) return;
       pre.textContent = '';
       if (r.binary) { pre.append(el('div', 'empty', 'A binary file: nothing to read.')); return; }
       if (!r.text) { pre.append(el('div', 'empty', 'No text changes to show.')); return; }
       // Each line is DATA from a file on the host: text only. The first character decides its colour, nothing else is read from it.
       r.text.split('\n').forEach((l) => { pre.append(el('div', 'dl ' + (l[0] === '+' ? 'add' : l[0] === '-' ? 'del' : l.slice(0, 2) === '@@' ? 'hunk' : ''), l || ' ')); });
       if (r.truncated) pre.append(el('div', 'dim fine', 'Cut here: the rest is too long for a phone.'));
-    }).catch(fail);
+    }).catch((e) => fail(e, seq));
   };
   openSheet(box); list();
-  api('api/changes?' + q).then((d) => { data = d; list(); }).catch(fail);
+  const initSeq = viewSeq;
+  api('api/changes?' + q).then((d) => { if (initSeq !== viewSeq) return; data = d; list(); }).catch((e) => fail(e, initSeq));
 }
 
 // ---- notifications: the host pushes "something changed", the service worker asks what and shows it
@@ -1360,7 +1409,7 @@ async function pushOff() {
   } catch (e) { notify(e.message, true); }
   paintMain();
 }
-function pushPref(k, v) { post('api/push/prefs', Object.assign({}, S.push.prefs, { [k]: v })).then((c) => { S.push = c; paintMain(); }).catch((e) => notify(e.message, true)); }
+function pushPref(k, v) { post('api/push/prefs', Object.assign({}, S.push.prefs, { [k]: v })).then((c) => { S.push = c; paintMain(); }).catch((e) => { notify(e.message, true); paintMain(); }); }
 function notifyCard() {
   const c = el('div', 'card'); c.id = 'notifycard';
   c.append(el('h2', null, 'Notifications'));
@@ -1390,7 +1439,7 @@ function updateBadge() {
   const n = agents().filter((a) => a.status === 'blocked').length;   // every host: a filter on the Queue must not shrink the badge
   (n ? navigator.setAppBadge(n) : navigator.clearAppBadge()).catch(() => { /* needs notification permission */ });
 }
-if ('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message', (e) => { if (e.data && e.data.type === 'open' && e.data.host && S.dev) openDetail(e.data.host, e.data.pane, 'all'); });
+if ('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message', (e) => { if (e.data && e.data.type === 'open' && e.data.host && S.dev) { if (S.sheetOpen) closeSheet(); openDetail(e.data.host, e.data.pane, 'all'); } });
 
 // ---------------------------------------------------------------------------
 // 8. Hosts and keys views
@@ -1547,9 +1596,13 @@ function setDisplay(b) {
 const SUB_NOTE = { claude: 'Claude Code plan: the 5-hour and weekly windows', codex: 'Codex plan limits, read from its own session files',
                    kimi: 'Needs a KIMI_API_KEY on the host', grok: 'Grok credit usage, read from its own log' };
 function setSubs(b) {
-  if (!BUD.data) fetchBudget(false).then(() => { if (S.tab === 'settings') render(); });   // the rows need the host's list of subscriptions
+  if (!BUD.data && !BUD.err) fetchBudget(false).then(() => { if (S.tab === 'settings' && (BUD.data || BUD.err)) render(); });   // the rows need the host's list of subscriptions
   const d = BUD.data;
-  if (!d || !d.providers) { b.append(el('div', 'bd-empty', BUD.err ? 'Unavailable: ' + BUD.err : 'Reading\u2026')); return; }
+  if (!d || !d.providers) {
+    b.append(el('div', 'bd-empty', BUD.err ? 'Unavailable: ' + BUD.err : 'Reading\u2026'));
+    if (BUD.err) b.append(btn('Retry', 'mini-btn', () => { BUD.err = ''; render(); fetchBudget(true).then(() => { if (S.tab === 'settings') render(); }); }));
+    return;
+  }
   if (d.meter_off) { b.append(el('div', 'bd-empty', 'The subscription meter is switched off on this host (SHEPR_USAGE=0).')); return; }
   d.providers.forEach((p) => {
     const bt = btn(p.tracked ? 'Tracked' : 'Off', 'mini-btn' + (p.tracked ? ' on' : ' dim'), () => toggleTracked(p.id));
@@ -1656,7 +1709,9 @@ function forgetThisPhone() {
 // ---------------------------------------------------------------------------
 let sheetTimer = null, sheetOnClose = null;
 function openSheet(node, onClose) {
-  sheetOnClose = onClose || null;
+  clearTimeout(sheetTimer);
+  const prev = sheetOnClose; sheetOnClose = onClose || null;
+  if (prev) prev();
   const sh = $('sheet');
   sh.textContent = ''; sh.append(node);
   $('shade').hidden = false; sh.hidden = false; S.sheetOpen = true;
@@ -1708,7 +1763,7 @@ function openGoTo(prefill) {
     const toks = inp.value.toLowerCase().split(/\s+/).filter(Boolean);
     const rank = (a) => (a.status === 'blocked' ? 0 : a.status === 'done' ? 1 : (recent.indexOf(keyOf(a)) >= 0 ? 2 : 3));
     const hits = agents().filter((a) => {
-      const hay = [a.host, a.project, a.title, a.workspace, a.agent, a.status, a.cwd].join(' ').toLowerCase();
+      const hay = [a.host, a.wlabel, a.project, a.title, a.workspace, a.pane, a.agent, a.status, a.cwd].join(' ').toLowerCase();
       return toks.every((t) => hay.indexOf(t) >= 0);
     }).sort((a, b) => rank(a) - rank(b) || ri(a) - ri(b));
     if (!hits.length) list.append(el('div', 'empty', 'Nothing matches.'));
@@ -1970,9 +2025,9 @@ function commit(plan, goBtn) {
     }
     S.selSig = null; S.freeText = '';   // the next tick-several question starts from what is on screen
     // The answer can arrive after you moved to another session: only clear the draft of the one it was for.
-    const fromBox = plan.kind === 'text' || plan.from_box === true;   // words typed in the box that went in as an answer are used up too
+    const fromBox = (plan.kind === 'text' && !plan.from_talk) || plan.from_box === true;   // words typed in the box that went in as an answer are used up too (never wipe detail draft on Talk sends)
     if (fromBox && sentTo) drafts.put(sentTo, '');   // sent: nothing left to keep, even if you have moved on since
-    if (S.cur && S.cur.host + '|' + S.cur.pane === sentTo) { S.keybuf = []; paintStage(); if (fromBox) { $('msg').value = ''; autosize(); } }   // a tapped option must not wipe the words you have not sent
+    if (S.cur && S.cur.host + '|' + S.cur.pane === sentTo) { S.keybuf = []; paintStage(); if (fromBox) { $('msg').value = ''; autosize(); paintSlash(); } }   // a tapped option must not wipe the words you have not sent
     if (plan.from_talk || (S.tab === 'talk' && plan.kind === 'text')) {
       S.talkDraft = '';
       const tb = $('talkbox'); if (tb) tb.value = '';
@@ -1984,7 +2039,11 @@ function commit(plan, goBtn) {
     fetchQueue(true);
   }).catch((e) => {
     closeSheet();
-    notify(e.message, true);   // includes "may still have landed" for transport failures
+    const rawMsg = (e && e.message) || 'Send failed.';
+    const msg = (!e || !e.status) && !/may still have landed/i.test(rawMsg)
+      ? rawMsg + ' A failed write may still have landed: read the pane before trying again.'
+      : rawMsg;
+    notify(msg, true);
     if (S.cur) loadTail();
   });
 }
@@ -2021,7 +2080,12 @@ function openSkipSheet(text, target) {
 // 10. Session view
 // ---------------------------------------------------------------------------
 function navList() {
-  if (S.ctx === 'waiting') return queueList();
+  if (S.ctx === 'waiting') {
+    const l = queueList();
+    if (S.cur && S.host && S.cur.host !== S.host) return agents();
+    return l;
+  }
+  if (S.cur && S.host && S.cur.host !== S.host) return agents();
   return agents().filter(inHost);
 }
 function position() {
@@ -2034,6 +2098,8 @@ function openDetail(host, pane, ctx) {
   const k = host + '|' + pane;
   if (S.cur) drafts.put(S.cur.host + '|' + S.cur.pane, $('msg').value);   // what you typed here and did not send waits for you
   if (S.cur && (S.cur.host + '|' + S.cur.pane) !== k) S.prevKey = S.cur.host + '|' + S.cur.pane;
+  if (tailCtl) { tailCtl.abort(); tailCtl = null; }
+  clearTimeout(syncTimer);
   S.cur = { host, pane }; S.ctx = ctx || S.ctx;
   S.tailText = null; S.menu = null; S.agent = null; S.keybuf = []; S.selSig = null; S.hist = null;
   const rec = store.get('shepr.recent', []).filter((x) => x !== k);
@@ -2053,7 +2119,10 @@ function openDetail(host, pane, ctx) {
 
 function closeDetail() {
   if (S.cur) drafts.put(S.cur.host + '|' + S.cur.pane, $('msg').value);
+  if (tailCtl) { tailCtl.abort(); tailCtl = null; }
+  clearTimeout(syncTimer);
   tailSeq += 1; tailBusy = false; tailWanted = false;
+  S.hist = null; S.keybuf = []; $('msg').value = ''; paintStage();
   $('detail').hidden = true; S.cur = null;
   try { history.replaceState(null, '', location.pathname + location.search); } catch (e) { /* ignore */ }
   fetchQueue(true);
@@ -2088,12 +2157,14 @@ function paintModelChip(a) {
   b.textContent = cur ? cur.model.charAt(0).toUpperCase() + cur.model.slice(1) + '·' + cur.effort : 'Model';
 }
 function openModelSheet() {
+  if (!S.cur) return;
+  const target = { host: S.cur.host, pane: S.cur.pane };
   const cur = currentModel(), box = el('div');
   box.append(el('h3', null, 'Model and effort'), el('div', 'sub', (cur ? 'Running ' + cur.model + ' at ' + cur.effort + ' effort. ' : '') + 'You see the exact line before it is sent. Claude Code also makes it the default for new sessions.'));
   const grp = (title, list, kind, now) => {
     box.append(el('div', 'mdl-t', title));
     const r = el('div', 'mdl-row'); r.style.gridTemplateColumns = 'repeat(' + list.length + ', 1fr)';
-    list.forEach(([v, t]) => { const b = btn(t, 'mdl-b' + (now === v ? ' on' : ''), () => { closeSheet(); prepare({ kind, value: v }); }); b.dataset.value = v; r.append(b); });
+    list.forEach(([v, t]) => { const b = btn(t, 'mdl-b' + (now === v ? ' on' : ''), () => { closeSheet(); prepare({ kind, value: v, host: target.host, pane: target.pane }); }); b.dataset.value = v; r.append(b); });
     box.append(r);
   };
   grp('Model', MODELS, 'model', cur && cur.model); grp('Effort', EFFORTS, 'effort', cur && cur.effort);
@@ -2105,7 +2176,8 @@ $('dchanges').addEventListener('click', openChanges);
 
 function paintDetailChrome() {
   if (!S.cur) return;
-  const a = byKey(S.cur.host + '|' + S.cur.pane) || S.agent;
+  const qA = byKey(S.cur.host + '|' + S.cur.pane);
+  const a = qA && S.agent ? Object.assign({}, qA, S.agent, { wlabel: S.agent.wlabel || qA.wlabel, for_s: S.agent.status === qA.status ? qA.for_s : null, exact: S.agent.status === qA.status ? qA.exact : null }) : (S.agent || qA);
   const { l, i } = position();
   if (a) {
     $('dtitle').textContent = '';
@@ -2117,7 +2189,11 @@ function paintDetailChrome() {
     if (a.for_s != null) txt += ' ' + fmtAge(a.for_s, a.exact).main + (fmtAge(a.for_s, a.exact).sub || '');
     st.textContent = txt; st.className = 'state ' + a.status;
   } else {
-    $('dstate').textContent = 'GONE'; $('dstate').className = 'state';
+    $('dtitle').textContent = '';
+    if (S.q && S.q.hosts.length > 1) $('dtitle').append(hostPill(S.cur.host));
+    $('dtitle').append(S.cur.pane);
+    $('dsub').textContent = '';
+    $('dstate').textContent = (tailBusy && S.tailText === null) ? 'LOADING' : 'GONE'; $('dstate').className = 'state';
   }
   if (a && a.status === 'done') seenStore.mark(S.cur.host + '|' + S.cur.pane, a.seq);   // you are looking at it
   paintModelChip(a); paintChangesBtn(a);
@@ -2127,6 +2203,7 @@ function paintDetailChrome() {
 }
 
 function stepTo(delta, edge) {
+  if (!S.cur) return false;
   const { l, i } = position();
   if (!l.length) return false;
   let j;
@@ -2296,9 +2373,9 @@ function renderTail(text) {
 }
 
 function sessionMissing(e) {
-  return e && (e.code === 'agent_not_found' || e.code === 'pane_not_found');
+  return e && (e.code === 'agent_not_found' || e.code === 'pane_not_found' || e.code === 'no_pane' || e.code === 'not_found');
 }
-let tailBusy = false, tailSeq = 0, tailWanted = false;
+let tailBusy = false, tailSeq = 0, tailWanted = false, tailCtl = null;
 // How old what you are reading is: "live" while the refresh is keeping up, amber once it has stopped (a stale screen must not look current).
 function paintTailAge() {
   const n = $('dtime'); if (!n || !S.cur) return;
@@ -2310,16 +2387,22 @@ function paintTailAge() {
 setInterval(() => { if (S.cur && !document.hidden) paintTailAge(); }, 1000);
 function loadTail(force) {
   if (!S.cur) return;
-  if (tailBusy) { if (force) tailWanted = true; return; }
+  if (tailBusy) {
+    if (force && tailCtl) { tailCtl.abort(); tailCtl = null; tailBusy = false; }
+    else { if (force) tailWanted = true; return; }
+  }
   const at = S.cur, seq = ++tailSeq;
+  const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+  tailCtl = ctl;
   tailBusy = true;
-  api('api/pane?host=' + encodeURIComponent(at.host) + '&pane=' + encodeURIComponent(at.pane) + '&lines=40')
+  api('api/pane?host=' + encodeURIComponent(at.host) + '&pane=' + encodeURIComponent(at.pane) + '&lines=40', { signal: ctl ? ctl.signal : undefined })
     .then((r) => {
       if (seq !== tailSeq || !S.cur || S.cur.host !== at.host || S.cur.pane !== at.pane) return;
       S.agent = r.agent; S.menu = r.menu; S.queued = !!r.queued;
+      const missingDom = !$('live') || $('live').parentNode !== $('tail');
       const changed = r.text !== S.tailText;
-      if (changed || force) {
-        const first = S.tailText === null;
+      if (changed || force || missingDom) {
+        const first = S.tailText === null || missingDom;
         const stick = renderTail(r.text);
         S.tailText = r.text;
         if (first || force || stick) $('tail').scrollTop = $('tail').scrollHeight;
@@ -2329,13 +2412,26 @@ function loadTail(force) {
       paintDock(); paintDetailChrome();
     })
     .catch((e) => {
+      if (e && e.code === 'aborted') return;
       if (seq === tailSeq && S.cur && S.cur.pane === at.pane && S.cur.host === at.host) {
         if (sessionMissing(e)) { closeDetail(); notify('That session is gone.', false); return; }
+        const hasLive = S.tailText !== null && $('live') && $('live').parentNode === $('tail');
+        if (hasLive) {
+          // Keep the last rendered screen intact on transient network/keep-alive drops so the next poll recovers cleanly.
+          paintTailAge();
+          if (force || e.code === 'bad_host') {
+            notify(e.code === 'bad_host' ? 'That host is not reachable right now.' : 'Refresh failed: ' + e.message, true);
+          }
+          return;
+        }
+        clearTimeout(syncTimer);
+        S.tailText = null; S.hist = null; S.agent = null;
         $('tail').textContent = e.code === 'bad_host' ? 'That host is not reachable.' : 'Could not read this session: ' + e.message;
-        S.agent = null; paintDock();
+        paintDock(); paintDetailChrome();
       }
     })
     .finally(() => {
+      if (tailCtl === ctl) tailCtl = null;
       if (seq !== tailSeq) return;
       tailBusy = false;
       if (tailWanted && S.cur) { tailWanted = false; loadTail(true); }
@@ -2369,7 +2465,7 @@ function tailDom() {
     const now = el('div', 'hnow', 'now'); now.id = 'hnow'; now.hidden = true;
     live = el('div'); live.id = 'live';
     t.append(mark, hist, now, live);
-    if (tailRO) { tailRO.disconnect(); tailRO.observe(hist); tailRO.observe(live); }
+    if (tailRO) { tailRO.disconnect(); tailRO.observe(t); tailRO.observe(hist); tailRO.observe(live); }
   }
   return live;
 }
@@ -2385,12 +2481,13 @@ function liveCut(entries) {
 }
 // Add nodes above or below the history without moving what you are looking at.
 function histInsert(nodes, atTop) {
-  const t = $('tail'), hist = $('hist');
+  const t = $('tail'), hist = $('hist'), hnow = $('hnow');
+  if (!t || !hist || !hnow) return;
   const prevH = t.scrollHeight, prevTop = t.scrollTop, histBottom = hist.offsetTop + hist.offsetHeight;
   const near = prevH - prevTop - t.clientHeight < 60;
   const frag = document.createDocumentFragment(); nodes.forEach((n) => frag.append(n));
   if (atTop) hist.prepend(frag); else hist.append(frag);
-  $('hnow').hidden = !hist.firstChild;
+  hnow.hidden = !hist.firstChild;
   if (atTop || prevTop >= histBottom - 5) t.scrollTop = prevTop + (t.scrollHeight - prevH);   // you were below the change: stay put
   if (!atTop && near) t.scrollTop = t.scrollHeight;
 }
@@ -2401,17 +2498,18 @@ function startHistory() {
 }
 function loadOlder(first) {
   const h = S.hist;
-  if (!h || h.loading || h.done) return;
+  if (!h || h.loading || h.done || !S.cur || $('detail').hidden) return;
   h.loading = true;
-  const at = h.at, mark = $('hmark');
+  const at = h.at;
   api('api/history?host=' + encodeURIComponent(at.host) + '&pane=' + encodeURIComponent(at.pane) + (h.before != null ? '&before=' + h.before : ''))
     .then((r) => {
-      if (S.hist !== h) return;   // you moved to another session
+      if (S.hist !== h || !S.cur || $('detail').hidden) return;   // you moved to another session or closed detail
       h.loading = false;
+      const mark = $('hmark');
       if (r.source === 'pane') {
         h.mode = 'pane'; h.done = true;
         paintPaneHistory(r.text);
-        mark.textContent = r.note || 'start of what herdr keeps';
+        if (mark) mark.textContent = r.note || 'start of what herdr keeps';
       } else {
         h.mode = 'transcript';
         let es = r.entries;
@@ -2419,28 +2517,31 @@ function loadOlder(first) {
         if (first && es.length) h.lastSig = sigOf(es[es.length - 1]);
         histInsert(es.map(histNode), !first);
         h.before = r.before; h.done = r.before == null;
-        mark.textContent = h.done ? 'start of this session' + (r.note ? ' (' + r.note + ')' : '') : '';
+        if (mark) mark.textContent = h.done ? 'start of this session' + (r.note ? ' (' + r.note + ')' : '') : '';
         if (first && !es.length && !h.done) { h.mode = 'transcript'; }
       }
       const t = $('tail');
-      if (!h.done && t.scrollHeight <= t.clientHeight + 300) loadOlder(false);   // a short page: fetch the next straight away
+      if (!h.done && S.cur && !$('detail').hidden && t.clientHeight > 0 && t.scrollHeight <= t.clientHeight + 300) loadOlder(false);   // a short page: fetch the next straight away
     })
     .catch((e) => {
       if (S.hist !== h) return;
       h.loading = false;
+      const mark = $('hmark');
+      if (!mark) return;
       mark.textContent = 'Could not load older history: ' + e.message + '. Tap here to retry.';
       mark.onclick = () => { mark.onclick = null; mark.textContent = ''; loadOlder(first); };
     });
 }
 // No transcript (another host, or an agent that is not Claude): the ~1,000 lines herdr keeps, minus the last 40 the live text shows.
 function paintPaneHistory(text) {
-  const t = $('tail'), hist = $('hist');
+  const t = $('tail'), hist = $('hist'), hnow = $('hnow');
+  if (!t || !hist || !hnow) return;
   const prevH = t.scrollHeight, prevTop = t.scrollTop, histBottom = hist.offsetTop + hist.offsetHeight;
   const lines = text.split('\n');
   const box = el('div', 'hpane');
   renderBlocks(box, lines.slice(0, Math.max(0, lines.length - 40)).join('\n'));
   hist.textContent = ''; hist.append(box);
-  $('hnow').hidden = !box.firstChild;
+  hnow.hidden = !box.firstChild;
   if (prevTop >= histBottom - 5 || prevH - prevTop - t.clientHeight < 60) t.scrollTop = prevTop + (t.scrollHeight - prevH);
 }
 // The session keeps growing while you read it: pull in what is new so there is never a gap above the live text.
@@ -2487,13 +2588,14 @@ function paintDock() {
   $('compose').hidden = ro;
   const m = S.menu;
   opt.hidden = ro || !(st === 'blocked' && m && m.options.length);
+  const curTarget = S.cur ? { host: S.cur.host, pane: S.cur.pane } : null;
   if (!opt.hidden) {
-    if (m.multi) paintMulti(opt, m);
+    if (m.multi) paintMulti(opt, m, curTarget);
     else m.options.forEach((o) => {
       // "Type something" is a text field: pressing Enter on it with nothing typed DECLINES the question, so it is never a plain pick.
       const b = o.free
-        ? btn('\u270e ' + o.n, (o.n === m.current ? 'cur ' : '') + 'free', () => openTypeSheet({ title: 'Type your own answer', sub: o.n + '. ' + o.label + ' (your words go into that row, then Enter)', cta: 'Review', onDone: (text) => prepare({ kind: 'choose', option: o.n, text }) }))
-        : btn(String(o.n), (o.n === m.current ? 'cur ' : '') + (o.approves ? 'appr' : ''), () => prepare({ kind: 'choose', option: o.n }));
+        ? btn('\u270e ' + o.n, (o.n === m.current ? 'cur ' : '') + 'free', () => openTypeSheet({ title: 'Type your own answer', sub: o.n + '. ' + o.label + ' (your words go into that row, then Enter)', cta: 'Review', onDone: (text) => prepare(Object.assign({ kind: 'choose', option: o.n, text }, curTarget || {})) }))
+        : btn(String(o.n), (o.n === m.current ? 'cur ' : '') + (o.approves ? 'appr' : ''), () => prepare(Object.assign({ kind: 'choose', option: o.n }, curTarget || {})));
       b.setAttribute('aria-label', o.free ? 'Type your own answer' : 'Pick option ' + o.n + ': ' + o.label);
       opt.append(b);
     });
@@ -2505,7 +2607,7 @@ function paintDock() {
   // A message waiting behind running work: Claude Code's own "ctrl+enter to send now", as a button (the hint line itself is hidden).
   const q = $('qrow'); q.textContent = '';
   q.hidden = ro || !(S.queued && S.agent && S.agent.agent === 'claude' && S.q && S.q.writes);
-  if (!q.hidden) q.append(el('span', 'qtxt', 'A message is queued behind the current work.'), btn('Send now', 'qgo', () => prepare({ kind: 'sendnow' })));
+  if (!q.hidden) q.append(el('span', 'qtxt', 'A message is queued behind the current work.'), btn('Send now', 'qgo', () => prepare(Object.assign({ kind: 'sendnow' }, curTarget || {}))));
   // Short on purpose: the box is narrow now (the / button), and a placeholder that wraps makes the box grow.
   const ph = st === 'blocked' ? (m && m.options.length ? (m.options.some((o) => o.free) ? 'Your own answer (goes in the \u270e row)' : (m.form ? 'Tap an option. Words here cancel the form' : 'Tap an option, or write to skip it')) : 'Answer, sent with \u23ce')
            : st === 'working' ? 'Queue a message'
@@ -2517,7 +2619,7 @@ function paintDock() {
 
 // A "tick all that apply" question. Tapping a number only changes the buttons on your phone; nothing is sent until
 // Submit / Next, which shows exactly what will be ticked and pressed and waits for you to confirm.
-function paintMulti(opt, m) {
+function paintMulti(opt, m, curTarget) {
   const tog = m.options.filter((o) => o.checked !== null && !o.free && o.n <= 9);
   const sig = JSON.stringify([S.agent && S.agent.seq, m.options.map((o) => [o.n, o.label, o.checked])]);
   if (S.selSig !== sig) { S.selSig = sig; S.freeText = ''; S.sel = new Set(tog.filter((o) => o.checked).map((o) => o.n)); }
@@ -2538,7 +2640,7 @@ function paintMulti(opt, m) {
     fb.setAttribute('aria-label', 'Type your own answer' + (S.freeText ? ' (written)' : ''));
     opt.append(fb);
   }
-  const go = btn(m.action.label + '\u2026', 'tog-go', () => prepare({ kind: 'multi', picks: Array.from(S.sel).sort((a, b) => a - b), advance: true, text: S.freeText || undefined }));
+  const go = btn(m.action.label + '\u2026', 'tog-go', () => prepare(Object.assign({ kind: 'multi', picks: Array.from(S.sel).sort((a, b) => a - b), advance: true, text: S.freeText || undefined }, curTarget || {})));
   go.setAttribute('aria-label', m.action.label + ' with ' + S.sel.size + ' ticked');
   opt.append(go);
 }
@@ -2564,15 +2666,20 @@ function openTypeSheet(o) {
 async function prepareUpload(file) {
   const isImg = /^image\//.test(file.type) || /\.(heic|heif|jpe?g|png|gif|webp)$/i.test(file.name);
   if (isImg) {
-    if (file.type === 'image/png' && file.size <= 4 * 1024 * 1024) return { bytes: new Uint8Array(await file.arrayBuffer()), ext: 'png' };   // keep screenshots crisp
+    if (file.type === 'image/png' && file.size > 0 && file.size <= 4 * 1024 * 1024) return { bytes: new Uint8Array(await file.arrayBuffer()), ext: 'png' };   // keep screenshots crisp
     const bmp = await createImageBitmap(file);   // Safari decodes HEIC here, so a camera photo becomes an ordinary JPEG
     const scale = Math.min(1, 2000 / Math.max(bmp.width, bmp.height));
     const c = document.createElement('canvas'); c.width = Math.max(1, Math.round(bmp.width * scale)); c.height = Math.max(1, Math.round(bmp.height * scale));
     try { c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height); } finally { if (bmp.close) bmp.close(); }
     const blob = await new Promise((res) => c.toBlob(res, 'image/jpeg', 0.85));
-    return { bytes: new Uint8Array(await blob.arrayBuffer()), ext: 'jpg' };
+    if (!blob) throw new Error('Could not convert photo.');
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    if (!bytes.length) throw new Error('That photo was empty.');
+    return { bytes, ext: 'jpg' };
   }
-  return { bytes: new Uint8Array(await file.arrayBuffer()), ext: (file.name.split('.').pop() || '').toLowerCase() };
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  if (!bytes.length) throw new Error('That file is empty.');
+  return { bytes, ext: (file.name.split('.').pop() || '').toLowerCase() };
 }
 // ---- attach: pick one or several photos or files, add a comment to each, and they go into the message box as paths. Nothing
 // reaches the agent until you press Send and confirm. Claude Code turns a path on its own line into an image and keeps the
@@ -2646,7 +2753,7 @@ async function pasteFromClipboard() {
 }
 // A thumbnail holds the whole photo in memory until its object URL is revoked, so every way the photos go (cancelled, replaced,
 // attached) revokes them; a few cancelled camera photos would otherwise stay in memory until the page reloads.
-function attDrop() { ATT.gen += 1; ATT.busy = false; ATT.items = []; ATT.urls.forEach((u) => { try { URL.revokeObjectURL(u); } catch (e) { /* ignore */ } }); ATT.urls = []; const b = $('attachbtn'); if (b) b.classList.remove('on'); }
+function attDrop() { ATT.gen += 1; ATT.busy = false; ATT.to = null; ATT.add = false; ATT.items = []; ATT.urls.forEach((u) => { try { URL.revokeObjectURL(u); } catch (e) { /* ignore */ } }); ATT.urls = []; const b = $('attachbtn'); if (b) b.classList.remove('on'); }
 function attName(f) { return (f.name || 'photo').replace(/^image\./, 'photo.'); }
 function attThumb(it) {
   const box = el('span', 'at-th');
@@ -2663,7 +2770,7 @@ function openAttachSheet() {
   box.append(el('h3', null, n === 1 ? 'Attach 1 photo' : 'Attach ' + n + ' photos'), el('div', 'sub', 'Add a comment to each if you like. They go into the message box; nothing is sent until you press Send.'));
   const list = el('div', 'at-list'), grows = [], cap = n === 1 ? 6 : 4;   // a lone photo gets a taller box
   ATT.items.forEach((it, i) => {
-    const row = el('div', 'at-row'), ci = el('textarea', 'at-c'), rm = btn('×', 'at-x', () => { const [gone] = ATT.items.splice(i, 1); if (gone && gone.url) { try { URL.revokeObjectURL(gone.url); } catch (e) { /* ignore */ } ATT.urls = ATT.urls.filter((u) => u !== gone.url); } if (!ATT.items.length) { closeSheet(); return; } openAttachSheet(); });
+    const row = el('div', 'at-row'), ci = el('textarea', 'at-c'), rm = btn('×', 'at-x', () => { const [gone] = ATT.items.splice(i, 1); if (gone && gone.url) { try { URL.revokeObjectURL(gone.url); } catch (e) { /* ignore */ } ATT.urls = ATT.urls.filter((u) => u !== gone.url); } if (!ATT.items.length) { closeSheet(); return; } sheetOnClose = null; openAttachSheet(); });
     ci.rows = 1; ci.maxLength = 300; ci.placeholder = 'Comment on this photo'; ci.value = it.comment; ci.autocomplete = 'off'; ci.enterKeyHint = 'done';
     ci.addEventListener('input', () => { it.comment = ci.value; fitBox(ci, cap); });   // grows to show everything you type, up to four lines
     ci.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); ci.blur(); } });   // one paragraph per photo; Done closes the keyboard
@@ -2677,6 +2784,7 @@ function openAttachSheet() {
   const go = btn(n === 1 ? 'Attach' : 'Attach ' + n, 'go', async () => { await attachAll(go, status); }); go.id = 'at-go'; go.disabled = ATT.busy;
   const row = el('div', 'btns'); row.append(btn('Cancel', '', closeSheet), go);
   box.append(list, more, status, row);
+  if (sheetOnClose === attDrop) sheetOnClose = null;   // refreshing the attach sheet in place must not clear ATT
   openSheet(box, attDrop);
   grows.forEach((t) => fitBox(t, cap)); setTimeout(() => grows.forEach((t) => fitBox(t, cap)), 90);   // once it is on screen to measure, and again after it has slid up
 }
@@ -2730,7 +2838,8 @@ function paintStage() {
   const lab = el('div', 'dim', 'Keys: ' + S.keybuf.map((k) => KEYNAME[k] || k).join(' '));
   lab.style.cssText = 'flex:1 1 auto;align-self:center;font-weight:700;color:#fff';
   const clear = btn('Clear', '', () => { S.keybuf = []; paintStage(); });
-  const send = btn('Send keys', '', () => prepare({ kind: 'keys', keys: S.keybuf.slice() }));
+  const target = S.cur ? { host: S.cur.host, pane: S.cur.pane } : null;
+  const send = btn('Send keys', '', () => prepare(Object.assign({ kind: 'keys', keys: S.keybuf.slice() }, target || {})));
   clear.style.flex = '0 0 auto';
   send.style.cssText = 'flex:0 0 auto;padding:0 14px;color:#04141a;background:var(--accent);border-color:var(--accent)';
   st.append(lab, clear, send);
@@ -2759,13 +2868,18 @@ $('compose').addEventListener('submit', (e) => {
 // ---- slash row: the last 6 skills/commands you used, tappable; MORE opens a searchable list of every one.
 // Tapping only FILLS the box with "/name ". Nothing is sent: it still goes through the preview sheet like any prompt.
 S.cmds = {};          // host -> {at, data}
+S.cmdsBusy = {};      // host -> in-flight promise
 S.slashOpen = false;
 const cmdKey = (h) => 'shepr.slash.' + h;
 function loadCmds(host) {
   const c = S.cmds[host];
   if (c && Date.now() - c.at < 5 * 60 * 1000) return Promise.resolve(c.data);
-  return api('api/commands?host=' + encodeURIComponent(host)).then((d) => { S.cmds[host] = { at: Date.now(), data: d }; paintSlash(); return d; })
-    .catch(() => null);
+  if (S.cmdsBusy[host]) return S.cmdsBusy[host];
+  const p = api('api/commands?host=' + encodeURIComponent(host)).then((d) => { S.cmds[host] = { at: Date.now(), data: d }; paintSlash(); return d; })
+    .catch(() => null)
+    .finally(() => { if (S.cmdsBusy[host] === p) delete S.cmdsBusy[host]; });
+  S.cmdsBusy[host] = p;
+  return p;
 }
 // What to show: this phone's own recent picks first (they are instant), then the host's history, no duplicates.
 function recentCmds(host, data) {
@@ -2781,7 +2895,9 @@ function noteSlashUse(host, text) {
   const l = store.get(cmdKey(host), []).filter((x) => x !== m[1]); l.unshift(m[1]); store.set(cmdKey(host), l.slice(0, 12));
 }
 function fillCmd(name) {
-  const t = $('msg'); t.value = '/' + name + ' '; autosize(); S.slashOpen = false; paintSlash();
+  const t = $('msg'); t.value = '/' + name + ' '; autosize();
+  if (S.cur) drafts.put(S.cur.host + '|' + S.cur.pane, t.value);
+  S.slashOpen = false; paintSlash();
   t.focus(); try { t.setSelectionRange(t.value.length, t.value.length); } catch (e) { /* ignore */ }
 }
 function paintSlash() {
@@ -2835,7 +2951,7 @@ function openSlashSheet(prefill) {
     });
     if (data.note) list.append(el('div', 'dim fine', data.note));
   };
-  inp.addEventListener('input', () => draw((S.cmds[host] || {}).data));
+  inp.addEventListener('input', () => { const c = S.cmds[host]; if (c) draw(c.data); });
   openSheet(box);
   list.append(el('div', 'empty', 'Loading…'));
   loadCmds(host).then(draw);
@@ -2847,7 +2963,7 @@ $('slashbtn').addEventListener('click', () => {
 $('msg').addEventListener('input', () => { paintSlash(); if (S.cur && /^\//.test($('msg').value)) loadCmds(S.cur.host); });
 
 // ---- toasts: inside the session view, or floating above the tab bar elsewhere
-let toastT = null;
+let toastDetailT = null, toastGlobalT = null;
 function notify(msg, isErr, action, sticky) {
   const inDetail = !$('detail').hidden && !S.sheetOpen;
   let t = inDetail ? $('toast') : $('gtoast');
@@ -2859,8 +2975,8 @@ function notify(msg, isErr, action, sticky) {
     if (nxt.length) t.append(btn('Next waiting (' + nxt.length + ')', '', nextWaiting));
   }
   if (action) t.append(btn(action[0], '', action[1]));
-  clearTimeout(toastT);
-  if (!sticky) toastT = setTimeout(() => { t.hidden = true; }, isErr ? 12000 : 7000);
+  if (inDetail) { clearTimeout(toastDetailT); toastDetailT = sticky ? null : setTimeout(() => { t.hidden = true; }, isErr ? 12000 : 7000); }
+  else { clearTimeout(toastGlobalT); toastGlobalT = sticky ? null : setTimeout(() => { t.hidden = true; }, isErr ? 12000 : 7000); }
   if (isErr) t.append(btn('✕', '', () => { t.hidden = true; }));
 }
 
@@ -2874,10 +2990,15 @@ function defaultName() {
   return store.get('shepr.name', /iPad/.test(ua) ? 'iPad' : /iPhone/.test(ua) ? 'iPhone' : 'Browser');
 }
 function showPair(reason, code) {
+  const alreadyOpen = !$('pair').hidden;
   $('pair').hidden = false;
-  stopScanner();
   const host = (S.hello && S.hello.name) || location.hostname;
   $('ptitle').textContent = 'Pair with ' + host;
+  if (alreadyOpen && !code && (pairState.scanning || !$('pscanner').hidden || !$('pform').hidden)) {
+    if (reason) pairErr(reason);
+    return;
+  }
+  stopScanner();
   pairErr(reason);
   $('pbtns').hidden = false; $('pform').hidden = true; $('pdone').hidden = true;
   if (code) showForm(code);
@@ -2953,7 +3074,7 @@ async function startScanner() {
   const cv = document.createElement('canvas'), cx = cv.getContext('2d', { willReadFrequently: true });
   pairState.scanning = true;
   const tick = async () => {
-    if (!pairState.scanning) return;
+    if (!pairState.scanning || gen !== pairState.gen) return;
     if (v.readyState >= 2 && v.videoWidth) {
       const w = Math.min(640, v.videoWidth), h = Math.round(w * v.videoHeight / v.videoWidth);
       cv.width = w; cv.height = h; cx.drawImage(v, 0, 0, w, h);
@@ -2962,17 +3083,19 @@ async function startScanner() {
         if (det) { const r = await det.detect(cv); text = r[0] && r[0].rawValue; }
         else { const r = window.jsQR(cx.getImageData(0, 0, w, h).data, w, h, { inversionAttempts: 'dontInvert' }); text = r && r.data; }
       } catch (e) { /* a bad frame: try the next */ }
+      if (!pairState.scanning || gen !== pairState.gen) return;
       if (text) {
         const p = parsePair(text);
         if (p.err) { $('pscanmsg').textContent = p.err; }
         else {
           pairState.scanning = false;
           $('pscanner').classList.add('hit'); $('pscanmsg').textContent = 'Got it';
-          setTimeout(() => { stopScanner(); showForm(p.code); }, 450);
+          pairState.raf = setTimeout(() => { if (gen !== pairState.gen) return; stopScanner(); showForm(p.code); }, 450);
           return;
         }
       }
     }
+    if (!pairState.scanning || gen !== pairState.gen) return;
     pairState.raf = setTimeout(tick, 110);
   };
   tick();
@@ -2982,7 +3105,7 @@ function stopScanner() {
   if (pairState.stream) { pairState.stream.getTracks().forEach((t) => t.stop()); pairState.stream = null; }
   $('pvideo').srcObject = null; $('pscanner').hidden = true;
 }
-document.addEventListener('visibilitychange', () => { if (document.hidden && pairState.scanning) { stopScanner(); $('pbtns').hidden = false; } });
+document.addEventListener('visibilitychange', () => { if (document.hidden && (pairState.scanning || pairState.stream || !$('pscanner').hidden)) { stopScanner(); $('pbtns').hidden = false; } });
 
 $('pform').addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -3015,25 +3138,33 @@ $('pform').addEventListener('submit', async (e) => {
   }
 });
 
+let rebindPromise = null;
 async function tryAutoRebind() {
+  if (rebindPromise) return rebindPromise;
   if (S.rebindTried || !(S.hello && S.hello.can_rebind)) return false;
   if (!(window.crypto && crypto.subtle)) return false;
   S.rebindTried = true;
-  try {
-    const k = await newKey();
-    const name = defaultName();
-    const res = await api('api/pair/rebind', {
-      method: 'POST', public: true,
-      headers: { 'Content-Type': 'application/json', 'X-Shepr': '1' },
-      body: JSON.stringify({ jwk: k.jwk, name }),
-    });
-    S.dev = { id: res.device, key: k.key, jwk: k.jwk, name, host: res.host };
-    try { await saveDevice(S.dev); } catch (e) { /* Private mode: keep in memory for this session */ }
-    try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) { /* optional */ }
-    return true;
-  } catch (e) {
-    return false;
-  }
+  rebindPromise = (async () => {
+    try {
+      const k = await newKey();
+      const name = defaultName();
+      const res = await api('api/pair/rebind', {
+        method: 'POST', public: true,
+        headers: { 'Content-Type': 'application/json', 'X-Shepr': '1' },
+        body: JSON.stringify({ jwk: k.jwk, name }),
+      });
+      S.dev = { id: res.device, key: k.key, jwk: k.jwk, name, host: res.host };
+      S.rebindTried = false;
+      try { await saveDevice(S.dev); } catch (e) { /* Private mode: keep in memory for this session */ }
+      try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) { /* optional */ }
+      return true;
+    } catch (e) {
+      return false;
+    } finally {
+      rebindPromise = null;
+    }
+  })();
+  return rebindPromise;
 }
 
 // ---------------------------------------------------------------------------
@@ -3103,7 +3234,7 @@ function updateTalkChrome() {
   if (auq) {
     auq.hidden = !auqOn;
     if (auqH) auqH.textContent = (car && car.question) ? ('QUESTION: ' + car.question) : 'QUESTION WAITING \u00b7 ARROWS + SELECT';
-    auq.querySelectorAll('button').forEach((b) => { b.disabled = !!S.talkKeyBusy || !!S.talkStepBusy || !!S.talkScreenBusy || !auqOn; });
+    auq.querySelectorAll('button').forEach((b) => { b.disabled = !!S.talkSending || !!S.talkKeyBusy || !!S.talkStepBusy || !!S.talkScreenBusy || !auqOn; });
   }
   if (sendBtn) {
     const flashing = S.talkFlash && Date.now() < S.talkFlashUntil;
@@ -3115,14 +3246,14 @@ function updateTalkChrome() {
       if (hintText) sendBtn.append(el('span', 'tsend-hint', hintText));
     };
     if (flashing) {
-      sendBtn.disabled = false;
+      sendBtn.disabled = true;
       setSendLabel(S.talkFlash, '');
     } else if (isCore) {
-      sendBtn.disabled = !!(S.talkSending || S.talkStepBusy || S.talkScreenBusy);
+      sendBtn.disabled = !!(S.talkSending || S.talkKeyBusy || S.talkStepBusy || S.talkScreenBusy);
       setSendLabel(S.talkSending ? 'Sending\u2026' : ('SEND \u2192 ' + coreLbl),
                    S.talkSending ? '' : (coreLbl + ' active on car screen'));
     } else if (car && car.active && car.pane) {
-      sendBtn.disabled = !!(S.talkSending || S.talkStepBusy || S.talkScreenBusy);
+      sendBtn.disabled = !!(S.talkSending || S.talkKeyBusy || S.talkStepBusy || S.talkScreenBusy);
       setSendLabel(S.talkSending ? 'Sending\u2026' : ('SEND \u2192 ' + (car.label || car.pane)),
                    S.talkSending ? '' : '\u2039 swipe to switch project \u203a');
     } else if (car && car.active) {
@@ -3267,7 +3398,7 @@ async function stepCarPane(dir) {
     while (cur !== 0) {
       const stepGen = ++carGen;
       const next = await post('api/car/select', { dir: cur });
-      if (stepGen !== carGen) break;
+      if (stepGen !== carGen) { talkStepQueue = []; break; }
       if (S.q && next) { S.q.car = next; carGen += 1; }
       S.talkFlash = ''; S.talkFlashUntil = 0;
       updateTalkChrome();
@@ -3378,12 +3509,12 @@ async function stepCarPane(dir) {
     mode = 'idle'; src = ''; pid = null;
     clearDragVisual();
     if (!wasSwipe) return;
-    talkSwipeSuppressClickUntil = Date.now() + 450;
+    const okDist = adx >= COMMIT_DX || (!cancelled && adx >= FLICK_DX && dt <= FLICK_MS);
+    if (!cancelled && (okDist || adx >= 16)) talkSwipeSuppressClickUntil = Date.now() + 450;
     if (wasBox && !wasFocused) {
       const tb = $('talkbox');
       if (tb && document.activeElement === tb) tb.blur();
     }
-    const okDist = adx >= COMMIT_DX || (!cancelled && adx >= FLICK_DX && dt <= FLICK_MS);
     if (okDist && adx > ady * 1.05 && dt <= 1400) {
       stepCarPane(dx < 0 ? 1 : -1);
     }
@@ -3440,7 +3571,7 @@ async function stepCarPane(dir) {
 })();
 async function sendTalkKey(key, btnEl) {
   const car = S.q && S.q.car;
-  if (!car || !car.active || car.screen === 'core' || !car.pane || S.talkKeyBusy || S.talkStepBusy || S.talkScreenBusy) return;
+  if (!car || !car.active || car.screen === 'core' || !car.pane || S.talkSending || S.talkKeyBusy || S.talkStepBusy || S.talkScreenBusy) return;
   const host = car.host || localHost();
   const pane = car.pane;
   const sendGen = carGen;
@@ -3478,7 +3609,7 @@ async function sendTalkKey(key, btnEl) {
 }
 async function sendTalk() {
   const car = S.q && S.q.car;
-  if (!car || !car.active || S.talkSending || S.talkStepBusy || S.talkScreenBusy) return;
+  if (!car || !car.active || S.talkSending || S.talkKeyBusy || S.talkStepBusy || S.talkScreenBusy) return;
   const isCore = car.screen === 'core';
   if (!isCore && !car.pane) return;
   const text = S.talkDraft.trim();
@@ -3646,6 +3777,7 @@ if (window.visualViewport) {
     document.documentElement.style.setProperty('--vvh', vv.height + 'px');
     document.documentElement.style.setProperty('--vvt', vv.offsetTop + 'px');
     window.scrollTo(0, 0);   // WHY: iOS pans the locked page to reveal a focused field; pan it back.
+    if (S.stick && S.cur && !$('detail').hidden) { const t = $('tail'); if (t) t.scrollTop = t.scrollHeight; }
   };
   vv.addEventListener('resize', fit); vv.addEventListener('scroll', fit); fit();
 }
@@ -3672,13 +3804,13 @@ function hideSplash(force) {
 }
 splash.addEventListener('pointerdown', () => { splashGone = false; hideSplash(true); });
 
-document.addEventListener('visibilitychange', () => { if (!document.hidden && S.dev) { checkNet(); fetchQueue(true); loadTail(); } });
+document.addEventListener('visibilitychange', () => { if (!document.hidden && S.dev && $('pair').hidden) { checkNet(); fetchQueue(true); loadTail(); } });
 let queueTimer = null, tailTimer = null, carTimer = null;
 function startPolls() {   // Settings > Refresh sets how often the queue and an open session are re-read
   clearInterval(queueTimer); clearInterval(tailTimer); clearInterval(carTimer);
   const [qms, tms] = REFRESH_MS[prefs.get('refresh')];
   if (qms) queueTimer = setInterval(() => { if (!document.hidden && !S.sheetOpen && S.dev && $('pair').hidden) fetchQueue(false); }, qms);
-  if (tms) tailTimer = setInterval(() => { if (S.cur && !S.sheetOpen && !document.hidden) loadTail(); }, tms);
+  if (tms) tailTimer = setInterval(() => { if (S.cur && !S.sheetOpen && !document.hidden && S.dev && $('pair').hidden) loadTail(); }, tms);
   carTimer = setInterval(() => { if (S.tab === 'talk' && !document.hidden && !S.sheetOpen && S.dev && $('pair').hidden) pollCarStatus(); }, 2000);
 }
 startPolls();
@@ -3706,9 +3838,12 @@ async function boot() {
       try { history.replaceState(null, '', location.pathname + location.search); } catch (e) { /* ignore */ }
       openCarApprove(cm[1]);
     } else {
-      // A link like #gus/w4E:p1 opens that session directly.
+      // A link like #gus/w4E:p1 opens that session directly, only when reachable and not stale-gone.
       const m = hash.match(/^(.+)\/(w[0-9A-Za-z]+:p[0-9A-Za-z]+)$/);
-      if (m) openDetail(m[1], m[2], 'all');
+      if (m && S.hello) {
+        if (!S.q || S.q.cached || byKey(m[1] + '|' + m[2])) openDetail(m[1], m[2], 'all');
+        else try { history.replaceState(null, '', location.pathname + location.search); } catch (e) { /* ignore */ }
+      }
     }
   }
   hideSplash(false);

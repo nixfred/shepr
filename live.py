@@ -253,7 +253,7 @@ class Live:
     def _stat(self, name):
         try:
             st = os.stat(self._path(name))
-            return (st.st_mtime_ns, st.st_size)
+            return (st.st_mtime_ns, st.st_ino, st.st_size)
         except OSError:
             return None
 
@@ -261,13 +261,21 @@ class Live:
         with self.lock:
             s = self._stat("live.json")
             if s != self._stamp:
+                if s is None:
+                    self._devs = {}
+                    self._stamp = None
+                    return self._devs
                 try:
                     with open(self._path("live.json")) as f:
                         d = json.load(f)
-                    self._devs = d if isinstance(d, dict) else {}
-                except (OSError, ValueError):
+                    if isinstance(d, dict):
+                        self._devs = d
+                        self._stamp = s
+                except FileNotFoundError:
                     self._devs = {}
-                self._stamp = s
+                    self._stamp = None
+                except (OSError, ValueError):
+                    pass   # transient I/O or corrupt file: keep last known tokens and do not cache bad stamp
             return self._devs
 
     def _save(self):
@@ -321,17 +329,18 @@ class Live:
 
     def _token(self, now):
         """The provider token Apple wants: ES256 over {iss: team, iat}, reused for 40 minutes (Apple refuses a fresher one inside 20)."""
-        if self._jwt and now - self._jwt[1] < 2400:
-            return self._jwt[0]
-        c = self.cfg()
-        if not c:
-            raise LiveError("not_configured", "the host has no Apple push key yet: run `shepr live setup`")
-        d = load_p8(self._path("AuthKey.p8"))
-        head = b64u(json.dumps({"alg": "ES256", "kid": c["key_id"]}, separators=(",", ":")).encode())
-        body = b64u(json.dumps({"iss": c["team_id"], "iat": int(now)}, separators=(",", ":")).encode())
-        tok = head + "." + body + "." + b64u(self.sign(d, (head + "." + body).encode()))
-        self._jwt = (tok, now)
-        return tok
+        with self.lock:
+            if self._jwt and now - self._jwt[1] < 2400:
+                return self._jwt[0]
+            c = self.cfg()
+            if not c:
+                raise LiveError("not_configured", "the host has no Apple push key yet: run `shepr live setup`")
+            d = load_p8(self._path("AuthKey.p8"))
+            head = b64u(json.dumps({"alg": "ES256", "kid": c["key_id"]}, separators=(",", ":")).encode())
+            body = b64u(json.dumps({"iss": c["team_id"], "iat": int(now)}, separators=(",", ":")).encode())
+            tok = head + "." + body + "." + b64u(self.sign(d, (head + "." + body).encode()))
+            self._jwt = (tok, now)
+            return tok
 
     # -- phones
     def push_info(self, dev):

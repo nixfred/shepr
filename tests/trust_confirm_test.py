@@ -136,6 +136,7 @@ def poll_once(status, txt, agent="claude"):
     def fr(machine, args, **k):
         if args[:2] == ["agent", "list"]: return {"result": {"agents": [dict(idle(agent=agent, status=status))]}}
         if args[:2] == ["workspace", "list"]: return {"result": {"workspaces": []}}
+        if args[:2] == ["pane", "list"]: return {"result": {"panes": []}}
         pressed.append(list(args)); return {}
     srv.run_herdr = fr; srv.read_tail = lambda h, pane, n, **k: (reads.append(pane), screen["t"])[1]
     srv.note_seen = lambda *a, **k: None; srv.watch_local = lambda *a, **k: None
