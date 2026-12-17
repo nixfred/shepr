@@ -1,6 +1,11 @@
 Shepr change log. Newest first.
 Every outside contribution is listed with the contributor's GitHub profile and, when one could be verified, their X profile.
 
+2026-12-17  app  v73: Codex car view
+  - With the optional car bridge, choose Codex in Talk's Core shortcuts. This view is read-only.
+    Shepr keeps drafts for their original targets. Reply or approve from Codex in the ChatGPT mobile app.
+  - Queue and Radar now show a waiting tab even when the selected tab is idle. Each project still has one row.
+
 2026-12-17  server  v72: Open busy full-screen sessions
   - If Herdr cannot fetch history while a session is blocked or working, Shepr shows the visible screen
     on that same tab. Normal history returns when the agent is idle. Other read errors still surface.

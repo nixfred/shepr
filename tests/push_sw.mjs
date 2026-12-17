@@ -36,6 +36,11 @@ check('lock screen: a session that finished AGAIN after you opened it (new seq) 
 check('lock screen: no usable record of what you opened (missing, null, a list, a string) behaves as before', [undefined, null, [], 'x'].every((x) => say(two, x).title === '2 agents finished'));
 const d5 = say({ agents: [ag('w1:p1', 'blocked', 4, 'alpha'), ag('w2:p1', 'done', 9, 'bravo')] }, { 'gus|w1:p1': { seq: 4 } });
 check('lock screen: a waiting session is always announced, opened or not', d5.title === 'alpha is waiting on you' && d5.count === 1);
+const other = say({ agents: [{ ...ag('w1:p1', 'idle', 4, 'alpha'), tabs: [
+  { pane: 'w1:p2', status: 'blocked', label: 'private tab' }, { pane: 'w1:p3', status: 'blocked' },
+] }] });
+check('a waiting project counts once and targets its blocked tab without exposing the tab label',
+  other.count === 1 && other.target.pane === 'w1:p2' && !JSON.stringify(other).includes('private tab'));
 // v49: the push is empty, so the host says (in the queue the worker fetches) what it pushed for, and the wording follows that. Still names and
 // Shepr's own labels only: never a command, never a conversation title.
 const w = (why, agents) => say({ agents, pushed: { why }, quiet_min: 15 }, {});

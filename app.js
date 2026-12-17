@@ -8,7 +8,7 @@
      3. No timer, retry or "auto" anything ever sends. A failed send is reported, never repeated.
      4. The private key never leaves the phone: it is generated non-extractable and only signs. */
 'use strict';
-const BUILD = 'v72';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
+const BUILD = 'v73';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
 
 // ---------------------------------------------------------------------------
 // 1. Service worker. Without this, a dead tailnet shows Safari's error page and
@@ -408,7 +408,17 @@ function safeRender() {
     if (!S.drawErr) { S.drawErr = true; notify('Shepr could not draw this screen (' + ((e && e.message) || 'error') + '). Reload Shepr; if it stays, the app and the host may be different versions.', true, ['Reload', () => location.reload()], true); }
   }
 }
-const agents = () => (S.q ? S.q.agents : []);
+// Keep the server's selected project untouched for details and drafts. If it
+// isn't blocked, let a real waiting tab represent the project in the Queue.
+function attentionRow(a) {
+  if (a.status === 'blocked') return a;
+  const t = a.tabs?.find(t => t.status === 'blocked');
+  if (!t) return a;
+  return { host: a.host, pane: t.pane, status: t.status, tabs: a.tabs, wlabel: a.wlabel,
+    project: a.project, workspace: a.workspace, readonly: a.readonly,
+    title: t.label + ' is waiting for input', agent: t.label };
+}
+const agents = () => (S.q ? S.q.agents.map(attentionRow) : []);
 const byKey = (k) => agents().find((a) => keyOf(a) === k);
 if (!store.get('shepr.all2')) { store.set('shepr.all2', true); store.set('shepr.host', null); }
 const inHost = (a) => !S.host || a.host === S.host;
@@ -610,7 +620,7 @@ function paintHostbar() {
   hosts.forEach((h) => {
     const c = el('button', 'chip' + (S.host === h.id ? ' on' : '')); c.style.setProperty('--hc', hostColor(h.id)); c.dataset.host = h.id;
     c.append(el('u'), h.id);
-    const blocked = (h.counts && h.counts.blocked) || 0;
+    const blocked = agents().filter(a => a.host === h.id && a.status === 'blocked').length;
     if (blocked) c.append(el('i', null, blocked));
     const setHost = setHostTo;
     gesture(c, {
@@ -694,7 +704,7 @@ function paintMain() {
       e.append(r, el('b', null, 'Nothing needs you' + (S.host ? ' on ' + S.host : '') + '.'));
       m.append(e);
     }
-    if (w.length) { m.append(section('Needs you \u00b7 longest first', w.length)); w.forEach((a, i) => m.append(itemNode(a, 'waiting', false, i))); }
+    if (w.length) { m.append(section(w.every(a => a.for_s != null) ? 'Needs you \u00b7 longest first' : 'Needs you', w.length)); w.forEach((a, i) => m.append(itemNode(a, 'waiting', false, i))); }
     if (d.length) { m.append(section('Finished, not yet looked at', d.length)); d.forEach((a, i) => m.append(itemNode(a, 'waiting', false, i))); }
     if (ds.length) { m.append(section('Finished, looked at', ds.length)); ds.forEach((a, i) => m.append(itemNode(a, 'waiting', false, i))); }
     if (wk.length) { m.append(section('Working', wk.length)); wk.forEach((a, i) => m.append(itemNode(a, 'waiting', false, i))); }
@@ -1052,19 +1062,27 @@ function ledgerBars(days, w, h, gap) {
   });
   return svg;
 }
+function currentLedger() {
+  // History is cached for a minute. Current counts come from the same snapshot
+  // as the badge. Do not claim an elapsed total for tabs without a start time.
+  if (!S.ledger || !S.q) return S.ledger;
+  const rows = agents().filter(a => a.status === 'blocked');
+  const secs = rows.every(a => Number.isFinite(a.for_s)) ? rows.reduce((n, a) => n + a.for_s, 0) : null;
+  return { ...S.ledger, now: { n: rows.length, secs } };
+}
 function ledgerStrip() {
-  const L = S.ledger;
+  const L = currentLedger();
   if (!L || !(L.today.n || L.now.n || L.days.some((d) => d.n))) return null;
   const b = btn('', 'ledger', openLedger); b.id = 'ledger';
   const t = el('div', 'lt');
-  t.append(el('div', 'l1', L.now.n ? 'WAITING NOW  ' + L.now.n + ' · ' + fmtDur(L.now.secs) : 'TODAY  ' + L.today.n + (L.today.n === 1 ? ' wait' : ' waits') + ' · ' + fmtDur(L.today.secs)),
+  t.append(el('div', 'l1', L.now.n ? 'WAITING NOW  ' + L.now.n + (L.now.secs == null ? '' : ' · ' + fmtDur(L.now.secs)) : 'TODAY  ' + L.today.n + (L.today.n === 1 ? ' wait' : ' waits') + ' · ' + fmtDur(L.today.secs)),
            el('div', 'l2', L.now.n ? 'today so far: ' + L.today.n + (L.today.n === 1 ? ' wait' : ' waits') + ' · ' + fmtDur(L.today.secs) : (L.today.longest ? 'longest ' + fmtDur(L.today.longest.secs) + ' · ' + L.today.longest.label : 'nothing waited on you yet')));
   if (L.now.n) t.firstChild.classList.add('hot');
   b.append(t, ledgerBars(L.days, 70, 28, 4));
   return b;
 }
 function openLedger() {
-  const L = S.ledger; if (!L) return;
+  const L = currentLedger(); if (!L) return;
   const box = el('div');
   box.append(el('h3', null, 'Waiting on you'), el('div', 'sub', 'How long agents sat blocked on a question. Only waits Shepr watched from the first moment to the last are counted.'));
   const chart = el('div', 'lchart');
@@ -1077,7 +1095,7 @@ function openLedger() {
     chart.append(col);
   });
   box.append(chart);
-  if (L.now.n) box.append(el('div', 'warnbox', L.now.n + (L.now.n === 1 ? ' agent is' : ' agents are') + ' waiting on you right now, ' + fmtDur(L.now.secs) + ' in all.'));
+  if (L.now.n) box.append(el('div', 'warnbox', L.now.n + (L.now.n === 1 ? ' project is' : ' projects are') + ' waiting on you right now' + (L.now.secs == null ? '.' : ', ' + fmtDur(L.now.secs) + ' in all.')));
   if (L.today.top.length) {
     box.append(el('div', 'sec', 'Longest waits today'));
     const list = el('div', 'devbox');
@@ -1654,7 +1672,7 @@ function setPhones(b) {
   add.append(am); b.append(add);
   if (q && q.car && q.car.active) {
     const cr = el('div', 'hrow'), cm = el('div', 'meta');
-    const carDesc = q.car.screen === 'core'
+    const carDesc = isCodexView(q.car) ? 'Codex' : q.car.screen === 'core'
       ? ((q.car.screen_label || 'Core') + (q.car.core_view ? ' \u00b7 ' + q.car.core_view : ''))
       : (q.car.label || q.car.pane || 'connected');
     cm.append(el('div', 'ttl', 'Car screen'), el('div', 'sub', 'Active \u00b7 ' + carDesc));
@@ -2113,7 +2131,7 @@ function navList() {
   return agents().filter(inHost);
 }
 function projectFor(host, pane) {
-  return agents().find(a => a.host === host && (a.pane === pane || a.tabs?.some(t => t.pane === pane)));
+  return S.q?.agents.find(a => a.host === host && (a.pane === pane || a.tabs?.some(t => t.pane === pane)));
 }
 
 function paintProjectTabs(row, tabs, selected, choose, busy = false) {
@@ -2140,8 +2158,8 @@ function paintProjectTabs(row, tabs, selected, choose, busy = false) {
 }
 
 function position() {
-  const row = S.cur && projectFor(S.cur.host, S.cur.pane);
-  const l = navList(), i = l.findIndex((a) => row && keyOf(a) === keyOf(row));
+  const l = navList(), i = l.findIndex(a => S.cur && a.host === S.cur.host &&
+    (a.pane === S.cur.pane || a.tabs?.some(t => t.pane === S.cur.pane)));
   if (i >= 0) S.idx = i;
   return { l, i };
 }
@@ -2305,9 +2323,9 @@ function nextWaiting() {
 }
 
 function flipPrevious() {
-  const p = S.prevKey && byKey(S.prevKey);
-  if (!p) { notify('No previous session yet.', false); return; }
-  openDetail(p.host, p.pane);
+  const [host, pane] = (S.prevKey || '').split('|');
+  if (!pane || !projectFor(host, pane)) { notify('No previous session yet.', false); return; }
+  openDetail(host, pane);
 }
 
 gesture($('dprev'), { tap: () => stepTo(-1), long: () => stepTo(0, 'first') });
@@ -3233,10 +3251,11 @@ async function tryAutoRebind() {
 // Dictation belongs to its actual target. Keep it in memory, never in the
 // car session, and never erase edits that landed during a slow commit.
 const talkDrafts = new Map();
+const isCodexView = car => car?.screen === 'core' && car.core_view === 'Codex';
 let talkTarget = '', carStatusSeq = 0;
 function syncTalkDraft(car, box) {
   if (!box || !car?.active) return;
-  const key = car.screen === 'core' ? 'core' : car.pane && (car.host || localHost()) + '|' + car.pane;
+  const key = isCodexView(car) ? 'codex' : car.screen === 'core' ? 'core' : car.pane && (car.host || localHost()) + '|' + car.pane;
   if (!key || key === talkTarget) return;
   if (talkTarget) {
     S.talkDraft = talkDrafts.get(key)?.text || '';
@@ -3267,6 +3286,8 @@ function updateTalkChrome() {
   const prevBtn = $('talkprev'), nextBtn = $('talknext'), box = $('talkbox'), modeBtn = $('talkmode');
   const auq = $('talkauq'), auqH = $('talkauqh'), main = $('main');
   const isCore = !!(car && car.active && car.screen === 'core');
+  const codex = isCore && isCodexView(car);
+  if ($('codexhelp')) $('codexhelp').hidden = !codex;
   const coreLbl = (car && car.screen_label) || 'Core';
   const pulse = (car && car.core_pulse) || null;
   const blockedCnt = Number((car && car.blocked_count) || 0);
@@ -3296,7 +3317,7 @@ function updateTalkChrome() {
         ? (pulse.red > 0 ? (' \u00b7 ' + pulse.red + ' RED') : (' \u00b7 ' + pulse.score + '%'))
         : '';
       const view = car.core_view ? (' \u00b7 ' + car.core_view) : '';
-      st.textContent = coreLbl.toUpperCase() + scoreTag + view + (car.car_online === false ? ' (reconnecting)' : '');
+      st.textContent = (codex ? 'Codex' : coreLbl.toUpperCase() + scoreTag + view) + (offline ? ' (reconnecting)' : '');
       st.classList.add('on');
     } else if (car && car.active) {
       const cnt = (car.count && car.count > 1) ? (' (' + car.count + ')') : '';
@@ -3322,6 +3343,7 @@ function updateTalkChrome() {
     }
   }
   if (box) {
+    box.hidden = box.disabled = codex;
     box.placeholder = isCore ? ('Dictate or type a command for ' + coreLbl + '\u2026') : 'Dictate or type your message\u2026';
   }
   const navBusy = !!(offline || S.talkSending || S.talkKeyBusy || S.talkScreenBusy);
@@ -3343,7 +3365,11 @@ function updateTalkChrome() {
       sendBtn.append(el('span', 'tsend-main', mainText));
       if (hintText) sendBtn.append(el('span', 'tsend-hint', hintText));
     };
-    if (offline) {
+    sendBtn.hidden = codex;
+    if (codex) {
+      sendBtn.disabled = true;
+      setSendLabel('Read only', '');
+    } else if (offline) {
       sendBtn.disabled = true;
       setSendLabel('Reconnecting…', 'Draft kept on this phone');
     } else if (flashing) {
@@ -3434,7 +3460,7 @@ function paintTalk(m) {
   tabs.setAttribute('aria-label', 'Car project tabs');
   const views = el('nav', 'project-tabs'); views.id = 'coreviews'; views.hidden = true;
   views.setAttribute('aria-label', 'Show on car screen');
-  for (const view of ['Home', 'Status', 'Fixes', 'History', 'Talk']) {
+  for (const view of ['Home', 'Codex', 'Status', 'Fixes', 'History', 'Talk']) {
     const b = btn(view === 'Status' ? 'Fleet' : view, 'project-tab', () => toggleCarScreenMode(view));
     b.dataset.view = view;
     views.append(b);
@@ -3491,7 +3517,10 @@ function paintTalk(m) {
 
   const sendBtn = el('button', 'talksend'); sendBtn.id = 'talksend'; sendBtn.type = 'button';
   sendBtn.addEventListener('click', sendTalk);
-  m.append(head, pairBar, tabs, views, box, auq, sendBtn);
+  const help = el('section', 'codex-help'); help.id = 'codexhelp'; help.hidden = true;
+  help.append(el('strong', null, 'Codex on the car screen'),
+    el('p', null, 'To reply or approve, open Codex in the ChatGPT app on your phone and select the same project.'));
+  m.append(head, pairBar, tabs, views, help, box, auq, sendBtn);
   updateTalkChrome();
 }
 let talkStepQueue = [];
@@ -3724,6 +3753,7 @@ async function sendTalkKey(key, btnEl) {
 }
 async function sendTalk() {
   const car = S.q && S.q.car;
+  if (isCodexView(car)) return;
   if (!car || !car.active || S.talkSending || S.talkKeyBusy || S.talkStepBusy || S.talkScreenBusy) return;
   const isCore = car.screen === 'core';
   if (!isCore && !car.pane) return;

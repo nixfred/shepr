@@ -973,7 +973,12 @@ body.on-talk .bar{touch-action:none}
 .project-tab[aria-pressed=true]{background:#11334a;border-color:var(--accent);color:white;opacity:1}
 .project-tab:active:not(:disabled){background:#215470}
 #detailtabs{padding:5px 9px;background:var(--panel);border-bottom:1px solid var(--line)}
-#coreviews .project-tab{padding:0 7px;font-size:14px}
+#coreviews .project-tab{min-width:44px;padding:0 4px;font-size:14px}
+.codex-help{flex:1;min-height:0;display:flex;flex-direction:column;align-items:center;justify-content:center;
+  gap:12px;color:var(--txt);text-align:center;padding:0 14px;font-size:17px;line-height:1.45}
+.codex-help strong{color:var(--accent);font-size:21px}
+.codex-help p{margin:0;max-width:32ch}
+@media(max-height:450px){.codex-help{font-size:14px;gap:4px}.codex-help strong{font-size:16px}}
 .project-tab:focus-visible,.talkhead button:focus-visible,.talksend:focus-visible{outline:2px solid white;outline-offset:-4px}
 .talksend .tsend-main{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 

@@ -2,7 +2,7 @@
    Goal: when the tailnet is unreachable, the user sees YOUR app with YOUR message,
    not Safari's error page. It is NOT a general offline database. */
 
-const VERSION = 'shepr-v72';
+const VERSION = 'shepr-v73';
 // The app shell: everything needed to paint a useful screen with no network.
 const SHELL = ['./', 'index.html', 'app.css', 'app.js', 'manifest.webmanifest', 'icons/icon-180.png', 'icons/icon-192.png'];
 
@@ -146,7 +146,12 @@ function swDescribe(q, seen) {
   const unread = (a) => { const e = mine[a.host + '|' + a.pane]; return !(e && e.seq === a.seq); };
   const name = (a) => a.wlabel || a.project || 'a session';
   const list = (l) => { const n = [...new Set(l.map(name))]; return n.slice(0, 3).join(', ') + (n.length > 3 ? ' +' + (n.length - 3) : ''); };
-  const blocked = q.agents.filter((a) => a.status === 'blocked'), done = q.agents.filter((a) => a.status === 'done' && unread(a));
+  const blocked = q.agents.flatMap(a => {
+    if (a.status === 'blocked') return [a];
+    const tab = a.tabs?.find(t => t.status === 'blocked');
+    return tab ? [{ host: a.host, pane: tab.pane, wlabel: a.wlabel, project: a.project }] : [];
+  });
+  const done = q.agents.filter((a) => a.status === 'done' && unread(a));
   // The push itself is empty, so the host says (in the queue this worker just fetched) what it pushed for. The watch's news comes first,
   // because the usual "N agents are waiting" would hide it. Still names and our own labels only: never a command, never a title.
   const why = (q.pushed && q.pushed.why) || '', badge = blocked.length;
