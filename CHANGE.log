@@ -1,6 +1,10 @@
 Shepr change log. Newest first.
 Every outside contribution is listed with the contributor's GitHub profile and, when one could be verified, their X profile.
 
+2026-12-17  server  v72: Open busy full-screen sessions
+  - If Herdr cannot fetch history while a session is blocked or working, Shepr shows the visible screen
+    on that same tab. Normal history returns when the agent is idle. Other read errors still surface.
+
 2026-12-17  server+app  v72: Project tabs and Talk
   - Open one project and switch between its Herdr tabs. Named tabs follow Herdr order. Each tab shows one agent.
   - Talk follows the car's selection in either direction. Unsent words stay with the original tab through a switch.

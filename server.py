@@ -683,12 +683,17 @@ def read_tail(host, pane, lines, max_bytes=TAIL_MAX_BYTES, pane_only=False):
             out = run_herdr(host["machine"], ["agent", "read", pane, "--source", "recent-unwrapped",
                                               "--lines", str(read_n)], timeout=10 if lines <= 200 else 20, want_json=False)
         except HerdrError as e:
-            if e.code not in ("agent_not_found", "not_found"):
+            if e.code == "agent_not_idle":
+                # Herdr cannot scroll a busy alternate screen for history. Use
+                # the same visible-screen fallback as an empty scrollback below.
+                out = ""
+            elif e.code in ("agent_not_found", "not_found"):
+                src_cmd = "pane"
+                read_n = max(lines, 80)   # read full tmux viewport before stripping right-hand splits & bottom agent drawer
+                out = run_herdr(host["machine"], ["pane", "read", pane, "--source", "recent-unwrapped",
+                                                  "--lines", str(read_n)], timeout=10 if lines <= 200 else 20, want_json=False)
+            else:
                 raise
-            src_cmd = "pane"
-            read_n = max(lines, 80)   # read full tmux viewport before stripping right-hand splits & bottom agent drawer
-            out = run_herdr(host["machine"], ["pane", "read", pane, "--source", "recent-unwrapped",
-                                              "--lines", str(read_n)], timeout=10 if lines <= 200 else 20, want_json=False)
     if src_cmd == "pane":
         raw = clean_text(out).rstrip()
         if not raw.strip():

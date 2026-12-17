@@ -93,6 +93,40 @@ check("read_tail: empty scrollback (alternate screen) reads --source visible", "
 calls.clear(); srv.run_herdr = lambda machine, args, **k: (calls.append(1), PERM)[1]
 check("read_tail: a scrollback with text is read once", "Run this command?" in srv.read_tail(host, "w1:p1", 40) and calls == [1])
 
+# A busy full-screen agent refuses history instead of returning empty output.
+def busy_read(machine, args, **kw):
+    assert machine == host["machine"] and args[2] == "w1:p2"
+    if args[:2] == ["agent", "get"]:
+        return {"result": {"agent": dict(agent("codex", current_status), pane_id=args[2])}}
+    assert args[:2] == ["agent", "read"] and kw["want_json"] is False
+    source = args[args.index("--source") + 1]
+    calls.append((source, args[args.index("--lines") + 1]))
+    if source == "recent-unwrapped":
+        raise srv.HerdrError(history_error, "history unavailable")
+    assert source == "visible"
+    if visible_error:
+        raise srv.HerdrError(visible_error, "screen unavailable")
+    return "Choose a color\n❯ 1. Red\n  2. Blue\n"
+
+srv.run_herdr = busy_read
+history_error, visible_error = "agent_not_idle", None
+for current_status, n, expected in [("blocked", 40, "80"), ("working", 200, "200")]:
+    calls.clear()
+    view = srv.pane_view(host, "w1:p2", n)
+    check(current_status + " session opens on the same agent's visible screen",
+          view["agent"]["pane"] == "w1:p2" and "Choose a color" in view["text"]
+          and calls == [("recent-unwrapped", expected), ("visible", expected)])
+    check(current_status + " session retains its menu rules",
+          (view["menu"] is not None) == (current_status == "blocked"))
+calls.clear()
+visible_error = "timeout"
+check("read_tail: a failed visible read propagates without retrying",
+      code_of(lambda: srv.read_tail(host, "w1:p2", 80)) == "timeout" and len(calls) == 2)
+calls.clear()
+history_error = "permission_denied"
+check("read_tail: unrelated errors never trigger a visible read",
+      code_of(lambda: srv.read_tail(host, "w1:p2", 80)) == "permission_denied" and len(calls) == 1)
+
 # ---------------------------------------------------------------- start / resume
 os.makedirs(srv.AGY_HOME)
 db = sqlite3.connect(os.path.join(srv.AGY_HOME, "conversation_summaries.db"))
