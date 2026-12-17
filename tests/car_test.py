@@ -21,6 +21,16 @@ def check(name, cond):
     ok = ok and bool(cond)
 
 try:
+    agents = [{"workspace_id": "w1", "pane_id": f"w1:p{i}", "tab_id": tid, "agent_status": status}
+              for i, tid, status in [(3, "t1", "idle"), (1, "t1", "blocked"), (2, "t2", "working")]]
+    tabs = [{"workspace_id": "w1", "tab_id": tid, "label": label} for tid, label in [("t1", "agy"), ("t2", "cod")]]
+    selected = srv.select_main_agents(agents, {"w1": "t2"}, tabs)
+    check("one project with selected tab first in queue", len(selected) == 1 and selected[0]["pane_id"] == "w1:p2")
+    check("Herdr tab order with one target per tab", selected[0]["_tabs"] == [
+        {"pane": "w1:p1", "label": "agy", "status": "blocked"},
+        {"pane": "w1:p2", "label": "cod", "status": "working"}])
+    check("no stale tabs on next poll", "_tabs" not in srv.select_main_agents(agents[2:], {}, tabs)[0])
+
     # 1. Default (SHEPR_CAR_SOCK unset): car disabled, car_status_view() is None
     check("default: CAR_SOCK is empty", srv.CAR_SOCK == "")
     check("default: car_status_view returns None", srv.car_status_view() is None)
@@ -189,6 +199,14 @@ try:
         # Switch active pane from phone swipe (car_select dir=1 / dir=-1)
         st_next = srv.car_select(direction=1)
         check("car_select dir=1 advances active car pane", st_next["pane"] == "w2:p1" and st_next["label"] == "NextProj")
+        from unittest.mock import patch
+        with patch.object(srv, "get_agent", return_value={}):
+            try:
+                srv._commit_pane_plan({}, {"from_talk": True, "pane": "w1:p1", "host": "hub"})
+                rejected = False
+            except srv.HerdrError as e:
+                rejected = e.code == "moved_on"
+            check("Talk refuses a prepared send after switching tabs", rejected)
         st_prev = srv.car_select(direction=-1)
         check("car_select dir=-1 steps back to previous car pane", st_prev["pane"] == "w1:p1" and st_prev["label"] == "Shepr")
 

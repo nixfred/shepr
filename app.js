@@ -8,7 +8,7 @@
      3. No timer, retry or "auto" anything ever sends. A failed send is reported, never repeated.
      4. The private key never leaves the phone: it is generated non-extractable and only signs. */
 'use strict';
-const BUILD = 'v71';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
+const BUILD = 'v72';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
 
 // ---------------------------------------------------------------------------
 // 1. Service worker. Without this, a dead tailnet shows Safari's error page and
@@ -94,7 +94,7 @@ document.addEventListener('touchmove', (e) => { if (e.touches && e.touches.lengt
 document.addEventListener('wheel', (e) => { if (e.ctrlKey) e.preventDefault(); }, { passive: false });
 document.addEventListener('scroll', (e) => {
   const t = e.target === document ? document.scrollingElement : e.target;
-  if (t && t.scrollLeft) t.scrollLeft = 0;
+  if (t && t.scrollLeft && !t.classList.contains('project-tabs')) t.scrollLeft = 0;
 }, true);
 const enc = new TextEncoder();
 const b64u = (buf) => btoa(String.fromCharCode.apply(null, new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -382,10 +382,11 @@ function fetchQueue(fresh) {
   $('mini').classList.add('busy');
   const qGen = carGen;
   const qStartedBusy = !!(S.talkStepBusy || S.talkScreenBusy);
-  const qRev = carRevOf(S.q && S.q.car);
+  const statusAtStart = carStatusSeq;
   fetching = api('api/queue' + (fresh ? '?fresh=1' : '')).then((q) => {
+    const qRev = carRevOf(S.q && S.q.car);
     const incRev = carRevOf(q && q.car);
-    const keepLocalCar = (qStartedBusy || qGen !== carGen || S.talkStepBusy || S.talkScreenBusy || (incRev >= 0 && qRev >= 0 && incRev < qRev)) && S.q && S.q.car;
+    const keepLocalCar = (qStartedBusy || qGen !== carGen || statusAtStart !== carStatusSeq || S.talkStepBusy || S.talkScreenBusy || (incRev >= 0 && qRev >= 0 && incRev < qRev)) && S.q && S.q.car;
     const newerCar = keepLocalCar ? S.q.car : null;
     S.q = q;
     if (newerCar && S.q) S.q.car = newerCar;
@@ -1442,6 +1443,8 @@ function updateBadge() {
 function publishedPane(host, pane) {
   const exact = byKey(host + '|' + pane);
   if (exact) return exact;
+  const project = projectFor(host, pane);
+  if (project) return { ...project, pane };
   const wsPrefix = pane && pane.indexOf(':') > 0 ? pane.slice(0, pane.indexOf(':') + 1) : '';
   if (!wsPrefix) return null;
   return agents().find((a) => a.host === host && a.pane && a.pane.indexOf(wsPrefix) === 0) || null;
@@ -2012,6 +2015,7 @@ function commit(plan, goBtn) {
   goBtn.disabled = true; goBtn.textContent = 'Working…';
   // The plan's target, not the session you stand in now: a push tapped while this sheet is open can have moved you.
   const sentTo = plan.target && plan.target.host ? plan.target.host + '|' + plan.target.pane : (S.cur ? S.cur.host + '|' + S.cur.pane : null);
+  const beforeSend = sentTo && drafts.get(sentTo);
   post('api/send/commit', { nonce: plan.nonce }).then((r) => {
     closeSheet();
     if (plan.kind === 'new_project' || plan.kind === 'open_folder') {
@@ -2039,13 +2043,13 @@ function commit(plan, goBtn) {
     S.selSig = null; S.freeText = '';   // the next tick-several question starts from what is on screen
     // The answer can arrive after you moved to another session: only clear the draft of the one it was for.
     const fromBox = (plan.kind === 'text' && !plan.from_talk) || plan.from_box === true;   // words typed in the box that went in as an answer are used up too (never wipe detail draft on Talk sends)
-    if (fromBox && sentTo) drafts.put(sentTo, '');   // sent: nothing left to keep, even if you have moved on since
-    if (S.cur && S.cur.host + '|' + S.cur.pane === sentTo) { S.keybuf = []; paintStage(); if (fromBox) { $('msg').value = ''; autosize(); paintSlash(); } }   // a tapped option must not wipe the words you have not sent
-    if (plan.from_talk || (S.tab === 'talk' && plan.kind === 'text')) {
-      S.talkDraft = '';
-      const tb = $('talkbox'); if (tb) tb.value = '';
-      flashTalkSent(plan.talk_label || (plan.target && (plan.target.title || plan.target.pane)) || 'pane');
+    const clearDraft = fromBox && sentTo && drafts.get(sentTo) === beforeSend;
+    if (clearDraft) drafts.put(sentTo, '');
+    if (S.cur && S.cur.host + '|' + S.cur.pane === sentTo) {
+      S.keybuf = []; paintStage();
+      if (clearDraft && $('msg').value === beforeSend) { $('msg').value = ''; autosize(); paintSlash(); }
     }
+    if (plan.from_talk && plan.kind === 'text') finishTalkDraft(plan.talkDraft, plan.talk_label || plan.target.pane);
     if (plan.kind === 'text') noteSlashUse(plan.target.host, S.lastText);
     notify('Sent to ' + (plan.target.title || plan.target.pane), false);
     setTimeout(loadTail, 1400);
@@ -2067,7 +2071,14 @@ function prepare(body) {
   if (!isHost && !(body.host && body.pane) && !S.cur) return;
   const b = isHost ? body : Object.assign(S.cur ? { host: S.cur.host, pane: S.cur.pane } : {}, body);
   const target = isHost ? null : { host: b.host, pane: b.pane };
-  post('api/send/prepare', b).then((p) => { p.kind = p.kind || body.kind; if (body.from_talk) p.from_talk = true; if (body.talk_label) p.talk_label = body.talk_label; showPlan(p); })
+  const pendingDraft = b.talkDraft;
+  if (pendingDraft) delete b.talkDraft;
+  post('api/send/prepare', b).then((p) => {
+    p.kind = p.kind || body.kind;
+    if (body.from_talk) { p.from_talk = true; p.talkDraft = pendingDraft; }
+    if (body.talk_label) p.talk_label = body.talk_label;
+    showPlan(p);
+  })
     .catch((e) => {
       // Words a numbered question would read as keystrokes can never be typed into it. Do not just refuse: keep them, and offer the way forward.
       if (body.kind === 'text' && !body.skip && SKIPPABLE.indexOf(e.code) >= 0) {
@@ -2101,8 +2112,36 @@ function navList() {
   if (S.cur && S.host && S.cur.host !== S.host) return agents();
   return agents().filter(inHost);
 }
+function projectFor(host, pane) {
+  return agents().find(a => a.host === host && (a.pane === pane || a.tabs?.some(t => t.pane === pane)));
+}
+
+function paintProjectTabs(row, tabs, selected, choose, busy = false) {
+  if (!row) return;
+  row.hidden = !tabs || tabs.length < 2;
+  const sig = JSON.stringify([tabs, selected]);
+  if (row.dataset.sig !== sig) {
+    row.dataset.sig = sig;
+    row.replaceChildren();
+    if (!row.hidden) {
+      for (const t of tabs) {
+        const b = btn(t.label, 'project-tab', () => choose(t.pane));
+        b.dataset.pane = t.pane;
+        b.dataset.status = t.status;
+        b.setAttribute('aria-pressed', String(t.pane === selected));
+        b.setAttribute('aria-label', [t.label, t.status, t.pane].join(', '));
+        row.append(b);
+      }
+      const active = row.querySelector('[aria-pressed=true]');
+      if (active) row.scrollLeft = active.offsetLeft - (row.clientWidth - active.offsetWidth) / 2;
+    }
+  }
+  for (const b of row.children) b.disabled = busy || b.dataset.pane === selected;
+}
+
 function position() {
-  const l = navList(), i = l.findIndex((a) => S.cur && keyOf(a) === S.cur.host + '|' + S.cur.pane);
+  const row = S.cur && projectFor(S.cur.host, S.cur.pane);
+  const l = navList(), i = l.findIndex((a) => row && keyOf(a) === keyOf(row));
   if (i >= 0) S.idx = i;
   return { l, i };
 }
@@ -2189,7 +2228,14 @@ $('dchanges').addEventListener('click', openChanges);
 
 function paintDetailChrome() {
   if (!S.cur) return;
-  const qA = byKey(S.cur.host + '|' + S.cur.pane);
+  const project = projectFor(S.cur.host, S.cur.pane);
+  const selected = project?.tabs?.find(t => t.pane === S.cur.pane);
+  const qA = selected && project.pane !== S.cur.pane
+    ? { host: S.cur.host, pane: selected.pane, status: selected.status, wlabel: nm(project), title: selected.label }
+    : project;
+  paintProjectTabs($('detailtabs'), project?.tabs, S.cur.pane, (pane) => {
+    if (!S.sheetOpen && S.cur && projectFor(S.cur.host, pane) === projectFor(S.cur.host, S.cur.pane)) openDetail(S.cur.host, pane);
+  });
   const a = qA && S.agent ? Object.assign({}, qA, S.agent, { wlabel: S.agent.wlabel || qA.wlabel, for_s: S.agent.status === qA.status ? qA.for_s : null, exact: S.agent.status === qA.status ? qA.exact : null }) : (S.agent || qA);
   const { l, i } = position();
   if (a) {
@@ -2235,7 +2281,7 @@ function stepTo(delta, edge) {
   let id = null, x0 = 0, y0 = 0, t0 = 0;
   d.addEventListener('pointerdown', (e) => {
     id = null;
-    if (!e.isPrimary || e.pointerType === 'mouse' || S.sheetOpen || e.target.closest('.dock, textarea, input')) return;
+    if (!e.isPrimary || e.pointerType === 'mouse' || S.sheetOpen || e.target.closest('.dock, .project-tabs, textarea, input')) return;
     id = e.pointerId; x0 = e.clientX; y0 = e.clientY; t0 = performance.now();
   });
   d.addEventListener('pointercancel', () => { id = null; });
@@ -3184,6 +3230,30 @@ async function tryAutoRebind() {
 // ---------------------------------------------------------------------------
 // 11b. Talk section & Car screen approval (opt-in when host configures SHEPR_CAR_SOCK)
 // ---------------------------------------------------------------------------
+// Dictation belongs to its actual target. Keep it in memory, never in the
+// car session, and never erase edits that landed during a slow commit.
+const talkDrafts = new Map();
+let talkTarget = '', carStatusSeq = 0;
+function syncTalkDraft(car, box) {
+  if (!box || !car?.active) return;
+  const key = car.screen === 'core' ? 'core' : car.pane && (car.host || localHost()) + '|' + car.pane;
+  if (!key || key === talkTarget) return;
+  if (talkTarget) {
+    S.talkDraft = talkDrafts.get(key)?.text || '';
+    box.value = S.talkDraft;
+  } else if (S.talkDraft) talkDrafts.set(key, { key, text: S.talkDraft });
+  talkTarget = key;
+  S.talkFlash = '';
+}
+function finishTalkDraft(draft, label) {
+  if (!draft || talkDrafts.get(draft.key) !== draft) return;
+  talkDrafts.delete(draft.key);
+  if (draft.key !== talkTarget) return;
+  S.talkDraft = '';
+  const box = $('talkbox');
+  if (box) box.value = '';
+  flashTalkSent(label);
+}
 function flashTalkSent(lbl) {
   S.talkFlash = '\u2713 ' + lbl;
   S.talkFlashUntil = Date.now() + 1600;
@@ -3200,6 +3270,20 @@ function updateTalkChrome() {
   const coreLbl = (car && car.screen_label) || 'Core';
   const pulse = (car && car.core_pulse) || null;
   const blockedCnt = Number((car && car.blocked_count) || 0);
+  const tabs = !isCore && car?.active ? car.tabs : null;
+  const selected = tabs?.find(t => t.pane === car.pane);
+  const offline = car?.active && (!car.car_online || !car.relay_connected);
+  const busy = !!(offline || S.talkSending || S.talkKeyBusy || S.talkStepBusy || S.talkScreenBusy);
+  syncTalkDraft(car, box);
+  paintProjectTabs($('talktabs'), tabs, car?.pane, pane => stepCarPane(0, pane), busy);
+  const shortcuts = $('coreviews');
+  if (shortcuts) {
+    shortcuts.hidden = !isCore;
+    for (const b of shortcuts.children) {
+      b.disabled = busy;
+      b.setAttribute('aria-pressed', String(b.dataset.view === car?.core_view));
+    }
+  }
   const auqOn = !!(!isCore && car && car.active && car.pane && (car.status === 'blocked' || car.needs_input));
   if (main && S.tab === 'talk') {
     main.classList.toggle('auq-on', auqOn);
@@ -3228,7 +3312,7 @@ function updateTalkChrome() {
   }
   if (modeBtn) {
     modeBtn.hidden = !(car && car.active);
-    modeBtn.disabled = !!(S.talkSending || S.talkKeyBusy || S.talkStepBusy || S.talkScreenBusy);
+    modeBtn.disabled = busy;
     if (isCore) {
       modeBtn.textContent = blockedCnt > 0 ? ('Herdr (' + blockedCnt + ')') : 'Herdr';
       modeBtn.classList.toggle('bad', blockedCnt > 0);
@@ -3240,7 +3324,7 @@ function updateTalkChrome() {
   if (box) {
     box.placeholder = isCore ? ('Dictate or type a command for ' + coreLbl + '\u2026') : 'Dictate or type your message\u2026';
   }
-  const navBusy = !!(S.talkSending || S.talkKeyBusy || S.talkScreenBusy);
+  const navBusy = !!(offline || S.talkSending || S.talkKeyBusy || S.talkScreenBusy);
   if (prevBtn) { prevBtn.hidden = !(car && car.active) || isCore; prevBtn.disabled = navBusy; }
   if (nextBtn) { nextBtn.hidden = !(car && car.active) || isCore; nextBtn.disabled = navBusy; }
   if (endBtn) endBtn.hidden = !(car && car.active);
@@ -3248,7 +3332,7 @@ function updateTalkChrome() {
   if (auq) {
     auq.hidden = !auqOn;
     if (auqH) auqH.textContent = (car && car.question) ? ('QUESTION: ' + car.question) : 'QUESTION WAITING \u00b7 ARROWS + SELECT';
-    auq.querySelectorAll('button').forEach((b) => { b.disabled = !!S.talkSending || !!S.talkKeyBusy || !!S.talkStepBusy || !!S.talkScreenBusy || !auqOn; });
+    auq.querySelectorAll('button').forEach((b) => { b.disabled = busy || !auqOn; });
   }
   if (sendBtn) {
     const flashing = S.talkFlash && Date.now() < S.talkFlashUntil;
@@ -3259,7 +3343,10 @@ function updateTalkChrome() {
       sendBtn.append(el('span', 'tsend-main', mainText));
       if (hintText) sendBtn.append(el('span', 'tsend-hint', hintText));
     };
-    if (flashing) {
+    if (offline) {
+      sendBtn.disabled = true;
+      setSendLabel('Reconnecting…', 'Draft kept on this phone');
+    } else if (flashing) {
       sendBtn.disabled = true;
       setSendLabel(S.talkFlash, '');
     } else if (isCore) {
@@ -3268,7 +3355,7 @@ function updateTalkChrome() {
                    S.talkSending ? '' : (coreLbl + ' active on car screen'));
     } else if (car && car.active && car.pane) {
       sendBtn.disabled = !!(S.talkSending || S.talkKeyBusy || S.talkStepBusy || S.talkScreenBusy);
-      setSendLabel(S.talkSending ? 'Sending\u2026' : ('SEND \u2192 ' + (car.label || car.pane)),
+      setSendLabel(S.talkSending ? 'Sending\u2026' : ('SEND \u2192 ' + (car.label || car.pane) + (selected ? ' · ' + selected.label : '')),
                    S.talkSending ? '' : '\u2039 swipe to switch project \u203a');
     } else if (car && car.active) {
       sendBtn.disabled = true;
@@ -3340,9 +3427,18 @@ function paintTalk(m) {
   const prevBtn = btn('\u2039', 'mini-btn tstep', () => stepCarPane(-1)); prevBtn.id = 'talkprev'; prevBtn.setAttribute('aria-label', 'Previous project');
   const st = el('span', 'tstat'); st.id = 'talkstat';
   const nextBtn = btn('\u203a', 'mini-btn tstep', () => stepCarPane(1)); nextBtn.id = 'talknext'; nextBtn.setAttribute('aria-label', 'Next project');
-  const modeBtn = btn('Core', 'mini-btn', toggleCarScreenMode); modeBtn.id = 'talkmode'; modeBtn.setAttribute('aria-label', 'Switch car screen between Herdr and Core dashboard');
+  const modeBtn = btn('Core', 'mini-btn', () => toggleCarScreenMode()); modeBtn.id = 'talkmode'; modeBtn.setAttribute('aria-label', 'Switch car screen between Herdr and Core dashboard');
   const endBtn = btn('End car', 'mini-btn bad', confirmEndCarSession); endBtn.id = 'talkend';
   head.append(prevBtn, st, nextBtn, modeBtn, endBtn);
+  const tabs = el('nav', 'project-tabs'); tabs.id = 'talktabs'; tabs.hidden = true;
+  tabs.setAttribute('aria-label', 'Car project tabs');
+  const views = el('nav', 'project-tabs'); views.id = 'coreviews'; views.hidden = true;
+  views.setAttribute('aria-label', 'Show on car screen');
+  for (const view of ['Home', 'Status', 'Fixes', 'History', 'Talk']) {
+    const b = btn(view === 'Status' ? 'Fleet' : view, 'project-tab', () => toggleCarScreenMode(view));
+    b.dataset.view = view;
+    views.append(b);
+  }
   const pairBar = el('form', 'talkpair'); pairBar.id = 'talkpair';
   const cin = el('input', 'carcodein'); cin.id = 'carcodein'; cin.maxLength = 4;
   cin.autocomplete = 'off'; cin.autocorrect = 'off'; cin.autocapitalize = 'characters'; cin.spellcheck = false;
@@ -3367,7 +3463,11 @@ function paintTalk(m) {
   box.placeholder = 'Dictate or type your message\u2026';
   box.setAttribute('aria-label', 'Message to send to the pane on the car screen');
   box.value = S.talkDraft;
-  box.addEventListener('input', () => { S.talkDraft = box.value; });
+  box.addEventListener('input', () => {
+    S.talkDraft = box.value;
+    if (box.value) talkDrafts.set(talkTarget, { key: talkTarget, text: box.value });
+    else talkDrafts.delete(talkTarget);
+  });
 
   // Popup AUQ arrow + select pad: shown automatically whenever the active car pane is blocked / asking a question
   const auq = el('div', 'talkauq'); auq.id = 'talkauq'; auq.hidden = true;
@@ -3391,15 +3491,16 @@ function paintTalk(m) {
 
   const sendBtn = el('button', 'talksend'); sendBtn.id = 'talksend'; sendBtn.type = 'button';
   sendBtn.addEventListener('click', sendTalk);
-  m.append(head, pairBar, box, auq, sendBtn);
+  m.append(head, pairBar, tabs, views, box, auq, sendBtn);
   updateTalkChrome();
 }
 let talkStepQueue = [];
 let talkSwipeSuppressClickUntil = 0;
-async function stepCarPane(dir) {
+async function stepCarPane(dir, pane = null) {
   const car = S.q && S.q.car;
   if (!car || !car.active || car.screen === 'core' || S.talkSending || S.talkKeyBusy || S.talkScreenBusy) return;
-  const step = dir > 0 ? 1 : -1;
+  if (pane && (S.talkStepBusy || !car.tabs?.some(t => t.pane === pane))) return;
+  const step = pane || (dir > 0 ? 1 : -1);
   if (S.talkStepBusy) {
     if (talkStepQueue.length < 5) talkStepQueue.push(step);
     return;
@@ -3411,7 +3512,7 @@ async function stepCarPane(dir) {
     let cur = step;
     while (cur !== 0) {
       const stepGen = ++carGen;
-      const next = await post('api/car/select', { dir: cur });
+      const next = await post('api/car/select', typeof cur === 'string' ? { pane: cur } : { dir: cur });
       if (stepGen !== carGen) { talkStepQueue = []; break; }
       if (S.q && next) { S.q.car = next; carGen += 1; }
       S.talkFlash = ''; S.talkFlashUntil = 0;
@@ -3451,7 +3552,7 @@ async function stepCarPane(dir) {
     if (S.tab !== 'talk' || S.sheetOpen || S.cur || !$('pair').hidden) return false;
     const car = S.q && S.q.car;
     if (!car || !car.active || car.screen === 'core') return false;
-    if (target && target.closest && target.closest('.tabs, #talkpair, #carcodein')) return false;
+    if (target && target.closest && target.closest('.tabs, .project-tabs, #talkpair, #carcodein')) return false;
     return true;
   };
 
@@ -3592,7 +3693,7 @@ async function sendTalkKey(key, btnEl) {
   S.talkKeyBusy = true;
   updateTalkChrome();
   try {
-    const plan = await post('api/send/prepare', { host, pane, kind: 'keys', keys: [key] });
+    const plan = await post('api/send/prepare', { host, pane, kind: 'keys', keys: [key], from_talk: true });
     const nowCar = S.q && S.q.car;
     if (carGen !== sendGen || !nowCar || !nowCar.active || nowCar.screen === 'core' || nowCar.pane !== pane) {
       notify('Car target changed; key press cancelled.', true);
@@ -3627,6 +3728,12 @@ async function sendTalk() {
   const isCore = car.screen === 'core';
   if (!isCore && !car.pane) return;
   const text = S.talkDraft.trim();
+  const draft = talkDrafts.get(talkTarget);
+  if (!draft || draft.key !== (isCore ? 'core' : (car.host || localHost()) + '|' + car.pane)) {
+    notify('Check the selected tab and enter a message.', true);
+    return;
+  }
+  if (text.length > 4000) { notify('Shorten the message to 4000 characters or fewer.', true); return; }
   if (!text) { notify('Dictate or type a message first.', true); return; }
   const sendGen = carGen;
   if (isCore) {
@@ -3636,9 +3743,7 @@ async function sendTalk() {
     updateTalkChrome();
     try {
       await post('api/car/core-command', { text, active_panel: car.core_view || '' });
-      S.talkDraft = '';
-      const tb = $('talkbox'); if (tb) tb.value = '';
-      flashTalkSent(coreLbl);
+      finishTalkDraft(draft, coreLbl);
     } catch (e) {
       notify(e.message, true);
     } finally {
@@ -3649,12 +3754,13 @@ async function sendTalk() {
   }
   const host = car.host || localHost();
   const pane = car.pane;
-  const lbl = car.label || pane;
+  const tab = car.tabs?.find(t => t.pane === pane);
+  const lbl = (car.label || pane) + (tab ? ' · ' + tab.label : '');
   S.talkSending = true;
   S.lastText = text;
   updateTalkChrome();
   try {
-    const plan = await post('api/send/prepare', { host, pane, kind: 'text', text });
+    const plan = await post('api/send/prepare', { host, pane, kind: 'text', text, from_talk: true });
     const nowCar = S.q && S.q.car;
     if (carGen !== sendGen || !nowCar || !nowCar.active || nowCar.screen === 'core' || nowCar.pane !== pane) {
       notify('Car target changed while sending. Check the target and tap SEND again.', true);
@@ -3662,6 +3768,7 @@ async function sendTalk() {
     }
     plan.kind = plan.kind || 'text';
     plan.from_talk = true;
+    plan.talkDraft = draft;
     plan.talk_label = lbl;
     // Safety floor: never 1-tap an approval or risky command. Normal prompts commit straight away.
     if (plan.approves || plan.risk) {
@@ -3671,14 +3778,12 @@ async function sendTalk() {
       return;
     }
     await post('api/send/commit', { nonce: plan.nonce });
-    S.talkDraft = '';
-    const tb = $('talkbox'); if (tb) tb.value = '';
     noteSlashUse(host, text);
-    flashTalkSent(lbl);
+    finishTalkDraft(draft, lbl);
     fetchQueue(true);
   } catch (e) {
     if (SKIPPABLE.indexOf(e.code) >= 0) {
-      openSkipSheet(text, { host, pane }, { from_talk: true, talk_label: lbl });
+      openSkipSheet(text, { host, pane }, { from_talk: true, talk_label: lbl, talkDraft: draft });
     } else {
       notify(e.message, true);
     }
@@ -3687,15 +3792,15 @@ async function sendTalk() {
     updateTalkChrome();
   }
 }
-async function toggleCarScreenMode() {
+async function toggleCarScreenMode(view) {
   const car = S.q && S.q.car;
   if (!car || !car.active || S.talkSending || S.talkKeyBusy || S.talkStepBusy || S.talkScreenBusy) return;
-  const nextScreen = car.screen === 'core' ? 'panes' : 'core';
+  const nextScreen = !view && car.screen === 'core' ? 'panes' : 'core';
   S.talkScreenBusy = true;
   const g = ++carGen;
   updateTalkChrome();
   try {
-    const r = await post('api/car/screen', { screen: nextScreen, view: nextScreen === 'core' ? 'Home' : '' });
+    const r = await post('api/car/screen', { screen: nextScreen, view: nextScreen === 'core' ? (view || 'Home') : '' });
     if (g === carGen && S.q && r) { S.q.car = r; carGen += 1; }
     updateTalkChrome();
   } catch (e) {
@@ -3736,12 +3841,12 @@ function pollCarStatus() {
   if (carPolling || S.talkStepBusy || S.talkScreenBusy || !S.dev || !S.q || !S.q.car || !S.q.car.enabled) return;
   carPolling = true;
   const g = carGen;
-  const curRev = carRevOf(S.q.car);
   api('api/car/status').then((c) => {
+    const curRev = carRevOf(S.q?.car);
     if (g !== carGen || S.talkStepBusy || S.talkScreenBusy) return;
     const incRev = carRevOf(c);
     if (incRev >= 0 && curRev >= 0 && incRev < curRev) return;
-    if (S.q && c) { S.q.car = c; updateTalkChrome(); }
+    if (S.q && c) { carStatusSeq++; S.q.car = c; updateTalkChrome(); }
   }).catch(() => {}).finally(() => { carPolling = false; });
 }
 function openCarApprove(id) {
@@ -3798,6 +3903,10 @@ if (window.visualViewport) {
   const vv = window.visualViewport;
   const fit = () => {
     document.documentElement.style.setProperty('--vvh', vv.height + 'px');
+    // WHY: media queries see the iOS layout viewport even with a keyboard open.
+    document.body.classList.toggle('compact', vv.height < 650);
+    document.body.classList.toggle('tight', vv.height < 420);
+    document.body.classList.toggle('typing', innerHeight - vv.height > 100);
     document.documentElement.style.setProperty('--vvt', vv.offsetTop + 'px');
     window.scrollTo(0, 0);   // WHY: iOS pans the locked page to reveal a focused field; pan it back.
     if (S.stick && S.cur && !$('detail').hidden) { const t = $('tail'); if (t) t.scrollTop = t.scrollHeight; }

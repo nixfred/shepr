@@ -136,6 +136,14 @@ worked on, underneath. Two sessions in one project get their pane id so you can 
 
 ### Moving around
 
+Open a project with multiple agent tabs to see its Herdr tab names above the terminal. Tap a name to switch.
+The queue keeps one row per project. Each tab offers one agent, with a status dot and its own draft.
+You can slide the tab strip sideways if the names do not fit. Single-tab projects keep the space for the terminal.
+
+In **Talk**, choosing a tab also changes the paired car screen. The Send button names the project and tab.
+The project view on the phone works independently. Neither view moves desktop focus.
+Talk drafts last while the app is open. Check the selected tab before sending after a reconnect.
+
 There is no Go tab: **hold any tab**, or tap a session's title, to search every session by project, title or host.
 
 <p align="center"><img src="docs/img/gestures.svg" alt="Tap, double-tap and hold" width="100%"></p>

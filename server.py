@@ -1379,7 +1379,7 @@ def _pane_num_key(pane_id):
     return (0, int(m.group(1)), pid) if m else (1, 0, pid)
 
 
-def select_main_agents(agents, ws_active_tab):
+def select_main_agents(agents, ws_active_tab, tabs=()):
     """Collapse multi-tab/sub-pane herdr workspaces down to STRICTLY ONE main agent pane per workspace.
     Priority: active_tab_id > focused > oldest/main pane_id (natural numeric order).
     Never emits multiple rows for one project and never lets a sub-agent steal the project slot."""
@@ -1395,6 +1395,10 @@ def select_main_agents(agents, ws_active_tab):
             by_ws[wid].append(a)
         else:
             order.append(("_one_", a))
+    # Keep project counts stable. Only expose one eligible agent per real Herdr
+    # tab, never split panes, terminal titles, or arbitrary shell targets.
+    tab_info = {(t.get("workspace_id"), t["tab_id"]): (i, str(t.get("label") or "").strip()[:64])
+                for i, t in enumerate(tabs) if isinstance(t, dict) and isinstance(t.get("tab_id"), str)}
     picked = []
     for kind, val in order:
         if kind == "_one_":
@@ -1407,7 +1411,18 @@ def select_main_agents(agents, ws_active_tab):
             0 if a.get("focused") else 1,
             _pane_num_key(a.get("pane_id")),
         ))
-        winner = group[0]
+        winner = group[0].copy()
+        winner.pop("_tabs", None)
+        winner.pop("_hidden_blocked", None)
+        members = {}
+        for a in group:
+            tid = a.get("tab_id")
+            if isinstance(tid, str) and tid and tid not in members:
+                order_idx, name = tab_info.get((val, tid), (len(tab_info), ""))
+                members[tid] = (order_idx, {"pane": a["pane_id"], "label": name or a.get("agent") or tid,
+                                            "status": a.get("agent_status") or "unknown"})
+        if len(members) > 1 and winner.get("tab_id"):
+            winner["_tabs"] = [item for _, item in sorted(members.values(), key=lambda v: (v[0], _pane_num_key(v[1]["pane"])))]
         hb = sum(1 for x in group[1:] if x.get("agent_status") == "blocked")
         if hb:
             winner["_hidden_blocked"] = hb
@@ -1488,7 +1503,14 @@ def _poll_host(host):
     if asleep_ws is not None:
         ASLEEP_N[host["id"]] = len(asleep_ws)
     all_agents = list(agents)
-    agents = select_main_agents(agents, ws_active_tab)
+    tabs = []
+    # One inventory for the entire host, only when there are sibling tabs.
+    if len({a.get("tab_id") for a in agents if a.get("tab_id")}) > len({a.get("workspace_id") for a in agents if a.get("tab_id")}):
+        try:
+            tabs = run_herdr(host["machine"], ["tab", "list"], timeout=4)["result"]["tabs"]
+        except (HerdrError, KeyError, TypeError):
+            pass  # older Herdr versions can still use agent names
+    agents = select_main_agents(agents, ws_active_tab, tabs if isinstance(tabs, list) else [])
     for a in [x for x in agents if x["agent_status"] == "blocked"][:64]:
         if a.get("_ask"):
             continue
@@ -1591,6 +1613,7 @@ def shape_agent(host, a, ws):
     cwd = a.get("cwd") or a.get("foreground_cwd") or ""
     sess = (a.get("agent_session") or {}).get("value") or ""
     return {
+        **({"tabs": a["_tabs"]} if a.get("_tabs") else {}),
         **({"readonly": True} if host.get("kind") == "tmux" else {}),   # the phone hides every control that would send
         "host": host["id"], "pane": a["pane_id"], "agent": a.get("agent") or "?",
         "status": a["agent_status"], "seq": a.get("state_change_seq"),
@@ -2125,6 +2148,8 @@ def build_plan(body):
     if kind in ("choose", "multi"):
         # The next question of the same dialog keeps state_change_seq and can have the same options ("1. Yes / 2. No").
         plan["snap"]["question"] = menu.get("question")
+    if body.get("from_talk") is True:
+        plan["from_talk"] = True
     if kind == "choose":
         plan["snap"]["pick"] = [n, opt["label"], menu["current"]]
     if dialog_fp is not None:
@@ -2227,6 +2252,11 @@ def commit_plan(nonce):
 
 def _commit_pane_plan(host, plan):
     a = get_agent(host, plan["pane"])
+    if plan.get("from_talk"):
+        car = car_status_view() or {}
+        if not (car.get("active") and car.get("car_online") and car.get("relay_connected")
+                and car.get("screen") == "panes" and car.get("host") == plan["host"] and car.get("pane") == plan["pane"]):
+            raise HerdrError("moved_on", "The car tab changed or disconnected. Nothing was sent. Check the target.")
     snap = plan["snap"]
     key = (plan["host"], plan["pane"])
     tail_cache = [None]
@@ -4629,6 +4659,7 @@ def _car_status_view_locked():
             "blocked_count": (int(d.get("blocked_count")) if isinstance(d.get("blocked_count"), int) else 0),
             "pane": pane,
             "label": d.get("active_label"),
+            "tabs": d.get("active_tabs") or [],
             "project": d.get("active_project"),
             "status": status,
             "host": host,
@@ -4737,7 +4768,9 @@ def car_core_command(text, active_panel, who):
     """Send a dictated or typed command from phone Talk to the active car dashboard (/core) via the local bridge."""
     if READONLY:
         raise HerdrError("read_only", "this server is read-only (SHEPR_READONLY=1)")
-    msg = str(text or "").strip()[:4000]
+    msg = str(text or "").strip()
+    if len(msg.encode("utf-16-le", errors="surrogatepass")) > 8000:
+        raise HerdrError("bad_text", "Core commands are limited to 4000 characters. Shorten the message and try again.")
     if not msg:
         raise HerdrError("bad_request", "command text cannot be empty")
     panel = str(active_panel or "").strip()[:64]
