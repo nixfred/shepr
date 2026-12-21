@@ -39,7 +39,7 @@ for (let i = 0; ; i++) {
 }
 
 const code = JSON.parse(execFileSync('python3', [SERVER, 'pair', '--no-wait', '--json'], { env: ENV, encoding: 'utf8' })).code;
-const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', args: ['--no-sandbox'] });
+const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', args: ['--no-sandbox','--disable-gpu'] });
 const ctx = await browser.newContext({ ...devices['iPhone 14'], serviceWorkers: 'block' });
 await ctx.addInitScript(() => { try { localStorage.setItem('shepr.splash', String(Date.now())); } catch (e) { /* ignore */ } });
 const page = await ctx.newPage();
@@ -58,11 +58,11 @@ const read = () => page.evaluate(() => ({ tab: window.shepr.S.tab, subs: [...doc
 const tap = (sel) => page.evaluate((sel) => { const n = document.querySelector(sel); const r = n.getBoundingClientRect();
   const o = { bubbles: true, clientX: r.x + r.width / 2, clientY: r.y + r.height / 2, pointerId: 1, pointerType: 'touch', isPrimary: true, button: 0 };
   n.dispatchEvent(new PointerEvent('pointerdown', o)); n.dispatchEvent(new PointerEvent('pointerup', o)); n.click(); }, sel);
-const OUTD = path.join(os.tmpdir(), 'shepr-subtrack-shots'); fs.mkdirSync(OUTD, { recursive: true });
+const OUTD = process.env.SHEPR_SHOTS || fs.mkdtempSync(path.join(os.tmpdir(), 'shepr-subtrack-shots-'));
 await page.evaluate(() => { window.shepr.prefs.set('refresh', 'manual'); window.shepr.switchTab('subs'); });
 await page.waitForSelector('#budget .trackrow .mini-btn', { timeout: 15000 }).catch(async (e) => { console.log('budget html:', (await page.evaluate(() => (document.getElementById('budget') || {}).innerHTML || 'NO #budget, tab=' + window.shepr.S.tab)).slice(0, 600)); console.log(errs.join('\n')); throw e; });
 let r = await read();
-check('Subs tab: four buttons, Claude and Grok on, Codex and Kimi off by default', JSON.stringify(r.subs) === JSON.stringify([['claude', 'true'], ['codex', 'false'], ['kimi', 'false'], ['grok', 'true']]));
+check('Subs tab: five buttons, Claude and Grok on, Codex and Kimi off by default', JSON.stringify(r.subs) === JSON.stringify([['claude', 'true'], ['codex', 'false'], ['kimi', 'false'], ['grok', 'true'], ['google', 'false']]));
 await page.screenshot({ path: path.join(OUTD, 'subs-default.png') });
 const wide = await page.evaluate(() => { const vw = window.innerWidth; const out = []; document.querySelectorAll('#budget, #budget > *, #budget .trackrow .mini-btn').forEach((n) => { const r = n.getBoundingClientRect(); if (r.right > vw + 1 || r.left < -1) out.push((n.id || n.className || n.tagName) + ' ' + Math.round(r.left) + '..' + Math.round(r.right) + ' of ' + vw); }); return { vw, doc: document.documentElement.scrollWidth, out }; });
 console.log('   widths:', JSON.stringify(wide));
@@ -78,7 +78,7 @@ await page.evaluate(() => window.shepr.switchTab('settings'));
 await tap('#setseg [data-seg="subs"]');
 await page.waitForSelector('#setbody .setrow .mini-btn[data-provider]', { timeout: 15000 });
 r = await read();
-check('Settings > Subs has one row each, in the same state', JSON.stringify(r.set) === JSON.stringify([['claude', 'true'], ['codex', 'true'], ['kimi', 'false'], ['grok', 'true']]));
+check('Settings > Subs has one row each, in the same state', JSON.stringify(r.set) === JSON.stringify([['claude', 'true'], ['codex', 'true'], ['kimi', 'false'], ['grok', 'true'], ['google', 'false']]));
 const fits = await page.evaluate(() => { const b = document.getElementById('setbody'); return { sh: b.scrollHeight, ch: b.clientHeight, seg: document.getElementById('setseg').scrollWidth <= document.getElementById('setseg').clientWidth + 1 }; });
 check('Settings > Subs: every row fits on the screen with no scrolling, and the five page buttons fit in their bar', fits.sh <= fits.ch + 1 && fits.seg);
 await page.setViewportSize({ width: 390, height: 664 }); await page.waitForTimeout(400);
@@ -94,6 +94,31 @@ r = await read();
 check('turning Claude off in Settings shows on the Subs tab too', r.subs.find((x) => x[0] === 'claude')[1] === 'false');
 for (const id of ['codex', 'grok']) { await tap('#budget .trackrow .mini-btn[data-provider="' + id + '"]'); await page.waitForFunction((id) => document.querySelector('#budget .trackrow .mini-btn[data-provider="' + id + '"]')?.getAttribute('aria-pressed') === 'false', id, { timeout: 8000 }); }
 const msg = await page.evaluate(() => document.querySelector('#budget .bd-empty')?.textContent || '');
-check('with none tracked the tab says so and points at Settings, and the buttons stay to turn one back on', /Choose which ones in Settings/.test(msg) && (await read()).subs.length === 4);
+check('with none tracked the tab says so and points at Settings, and the buttons stay to turn one back on', /Choose which ones in Settings/.test(msg) && (await read()).subs.length === 5);
 await page.screenshot({ path: path.join(OUTD, 'subs-none.png') });
+await page.route('**/api/usage/tracked',route=>{
+  const ids = ['claude','codex','grok',...route.request().postDataJSON().ids];
+  const rows = [168,5].map(h=>({label:h===168?'Weekly (7-day)':'Session (5-hour)', used:0.25,
+    resets_ms:Date.now()+h*1800000,window_ms:h*3600000,series:[]}));
+  return route.fulfill({json:{available:true,providers:hv.providers.map(p=>({...p,tracked:ids.includes(p.id)})),
+    agents:hv.providers.filter(p=>ids.includes(p.id)).map(p=>({...p,live:true,measured_at:Date.now(),rows}))}});
+});
+await page.setViewportSize({width:320,height:568});
+await page.click('#budget [data-provider="google"]');
+await page.waitForSelector('.sc[data-id="google"] .sc-r');
+await page.waitForTimeout(1500);
+await page.locator('.sc[data-id="google"]').scrollIntoViewIfNeeded();
+check('Four subscriptions keep tracking controls on screen',await page.evaluate(()=>{
+  const m=document.querySelector('#main'), track=document.querySelector('.trackrow');
+  return document.querySelectorAll('#budget .sc').length===4 && m.scrollHeight<=m.clientHeight+1 &&
+    track.getBoundingClientRect().bottom<=m.getBoundingClientRect().bottom;
+}));
+check('Google shows Gemini usage and both windows at 320px',await page.evaluate(()=>{
+  const card=document.querySelector('.sc[data-id="google"]'), row=document.querySelector('.trackrow');
+  return card.textContent.includes('Gemini') && card.querySelectorAll('.sc-r').length===2 &&
+    card.querySelector('.sc-num').textContent==='25' && row.scrollWidth<=row.clientWidth+1 &&
+    document.querySelector('[data-provider="google"]').getAttribute('aria-pressed')==='true';
+}));
+await page.screenshot({path:path.join(OUTD,'google.png'),scale:'css'});
+check('No browser errors',errs.length===0);
 await finish(browser);

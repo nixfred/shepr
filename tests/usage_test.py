@@ -184,6 +184,28 @@ f = Fake(); r = usage.read_kimi(NOW, f, {"KIMI_API_KEY": "k", "KIMI_BASE_URL": "
 check("kimi: a plain-http base URL is refused so the key is never sent in the clear", f.calls == [] and "https" in r["help"])
 check("kimi: a bad key is reported with the status", "401" in usage.read_kimi(NOW, Fake(status=401), {"KIMI_API_KEY": "k"}, tmp())["help"])
 
+# Google reports fractions left. Only Gemini shares the meter on its card.
+from unittest.mock import patch
+google = {"status": "SUCCESS", "command": {"data": {"groups": [{"buckets": [
+    {"id":"gemini-weekly", "remaining_fraction":0.75, "reset_time":"2026-10-11T12:00:00Z"},
+    {"id":"gemini-5h", "remaining_fraction":0},
+    {"id":"3p-weekly", "remaining_fraction":0.1},
+    {"id":"gemini-5h", "remaining_fraction":False},
+    {"id":"gemini-weekly", "remaining_fraction":-1},
+    {"id":"gemini-5h", "remaining_fraction":1, "disabled":True}]}]}}}
+limits = usage.parse_google_usage(google)
+check("google: only Gemini, weekly and five-hour remaining converted to used",
+      [(x["used"], x["window_ms"]) for x in limits] == [(0.25, 168*H), (1, 5*H)])
+check("google: real resets preserved and no invented reset", [x["resets_ms"] for x in limits] == [NOW+24*H, 0])
+check("google: error or malformed response never becomes an unused plan",
+      all(not usage.parse_google_usage(x) for x in [None, {}, dict(google,status="ERROR"), {"status":"SUCCESS","command":None}]))
+with patch.object(usage.shutil,"which",return_value="/opt/agy"), patch.object(usage.subprocess,"run") as run:
+    run.return_value.stdout = json.dumps(dict(google, response=SECRET)).encode()
+    account = usage.read_google(tmp(), NOW)
+    check("google: only quota data returned", account["limits"] == limits and SECRET not in json.dumps(account))
+    run.side_effect = usage.subprocess.TimeoutExpired("agy", 12)
+    check("google: timeout is a no-data reading", usage.read_google(tmp(), NOW)["error"])
+
 # ---- the meter: probing, sample history, the view
 def meter(clock, http=None, **kw):
     d = kw.pop("state", None) or tmp()
@@ -259,7 +281,7 @@ clock = [NOW]; h2 = codex_home({"2026/10/10/rollout-a.jsonl": ([tc("2026-10-10T1
 f = Fake(routes={"kimi": KIMI}); m, sd = meter(clock, f, codex=h2, grok=gh2, env={"KIMI_API_KEY": "kimi-key-1"}); m.refresh(); v = m.view()
 check("tracked: by default the tab shows Claude and Grok only, though Codex and Kimi are installed", [a["id"] for a in v["agents"]] == ["claude", "grok"])
 check("tracked: an untracked provider is never measured: no request to Kimi, so its key goes nowhere", not any("kimi" in str(c).lower() for c in f.calls) and m.state["kimi"]["reading"] is None and m.state["codex"]["reading"] is None)
-check("tracked: the view lists every provider with its switch, for the settings buttons", [(p["id"], p["tracked"]) for p in v["providers"]] == [("claude", True), ("codex", False), ("kimi", False), ("grok", True)])
+check("tracked: the view lists every provider with its switch, for the settings buttons", [(p["id"], p["tracked"]) for p in v["providers"]] == [("claude", True), ("codex", False), ("kimi", False), ("grok", True), ("google", False)])
 saved = m.set_tracked(["kimi", "claude"])
 check("tracked: a choice is saved in the tab's own order", saved == ["claude", "kimi"] and json.load(open(os.path.join(sd, "usage-tracked.json"))) == ["claude", "kimi"])
 check("tracked: a restart keeps the choice", usage.Meter(sd, claude_dir(), env={}, http_get=Fake(), clock=lambda: NOW / 1000.0, home=tmp()).tracked == ["claude", "kimi"])

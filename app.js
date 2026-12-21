@@ -8,7 +8,7 @@
      3. No timer, retry or "auto" anything ever sends. A failed send is reported, never repeated.
      4. The private key never leaves the phone: it is generated non-extractable and only signs. */
 'use strict';
-const BUILD = 'v74';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
+const BUILD = 'v75';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
 
 // ---------------------------------------------------------------------------
 // 1. Service worker. Without this, a dead tailnet shows Safari's error page and
@@ -870,7 +870,7 @@ function subCard(ag, i, enter) {
   const rows = ag.rows.slice().sort((a, b) => (b.window_ms - a.window_ms) || (b.used - a.used));
   const prim = rows[0], rough = !ag.live;
   const card = el('div', 'sc'); card.dataset.id = ag.id; card.style.setProperty('--i', i);
-  const head = el('div', 'sc-h'), nm = el('span', 'sc-n', ag.name), vd = el('span', 'sc-v'); head.append(nm, vd); card.append(head);
+  const head = el('div', 'sc-h'), nm = el('span', 'sc-n', ag.id === 'google' ? 'Google · Gemini' : ag.name), vd = el('span', 'sc-v'); head.append(nm, vd); card.append(head);
   if (ag.id === 'claude') head.insertBefore(whoBtn(), vd);   // which sessions are spending this plan: a sheet, so the four cards still fit one screen
   if (!prim) {   // installed but not measurable: say NO DATA, why in plain words, then what to do as its own dim line
     card.style.setProperty('--tone', 'var(--dim)'); vd.textContent = 'NO DATA';
@@ -926,14 +926,18 @@ function trackFoot() {
 }
 function paintBudget() {
   const host = $('budget'); if (!host) return;
+  const offset = host.querySelector('.sc-list')?.scrollTop || 0;
   BUD.ticks = []; host.textContent = '';
   const d = BUD.data, enter = host.classList.contains('enter');
   if (!d) { host.append(el('div', 'bd-empty', BUD.err ? 'Subscription budget unavailable: ' + BUD.err : 'Reading your subscriptions…')); return; }
   if (!d.available) { host.append(el('div', 'bd-empty', d.reason || 'No subscription data on this host.')); host.append(whoStrip(), trackFoot()); return; }
   host.append(subGuide(d));
-  d.agents.forEach((ag, i) => host.append(subCard(ag, i + 1, enter)));
+  const cards = el('div', 'sc-list');
+  d.agents.forEach((ag, i) => cards.append(subCard(ag, i + 1, enter)));
+  host.append(cards);
   if (!d.agents.some((a) => a.id === 'claude')) host.append(whoStrip());   // no Claude plan card to carry the chip: a strip instead
   host.append(trackFoot());
+  cards.scrollTop = offset;
 }
 async function fetchBudget(force) {
   if (BUD.busy || BUD.saving || !S.dev || (!force && Date.now() - BUD.at < (BUD.data && BUD.data.available ? 20000 : 3000))) return;
@@ -1628,7 +1632,8 @@ function setDisplay(b) {
 // Settings > Subs: which subscriptions the Subs tab tracks. One row each, all on this one page. The host keeps the choice and an untracked
 // plan is not even measured (so Kimi's key is not used unless Kimi is on).
 const SUB_NOTE = { claude: 'Claude Code plan: the 5-hour and weekly windows', codex: 'Codex plan limits, read from its own session files',
-                   kimi: 'Needs a KIMI_API_KEY on the host', grok: 'Grok credit usage, read from its own log' };
+                   kimi: 'Needs a KIMI_API_KEY on the host', grok: 'Grok credit usage, read from its own log',
+                   google: 'Gemini in Antigravity · 5-hour and weekly limits' };
 function setSubs(b) {
   if (!BUD.data && !BUD.err) fetchBudget(false).then(() => { if (S.tab === 'settings' && (BUD.data || BUD.err)) render(); });   // the rows need the host's list of subscriptions
   const d = BUD.data;

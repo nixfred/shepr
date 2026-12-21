@@ -749,7 +749,10 @@ button{font:inherit;color:inherit}
 .sc-l.wrap{white-space:normal}
 
 /* Subs fits one screen: the advice line, four cards and the tracking footer (Law 17) */
-.subs{gap:5px;padding:2px 2px 4px}
+.subs{gap:5px;padding:2px 2px 4px;min-height:0}
+.sc-list{display:grid;grid-auto-rows:max-content;gap:5px;min-height:0;overflow-y:auto;overscroll-behavior:contain}
+.subs .trackfoot,.subs .sg{flex:none}
+@media(max-width:360px){.subs .sc-r{grid-template-columns:76px 1fr auto;gap:5px}}
 .sg{padding:5px 11px 6px 12px}
 .sg-w{font-size:12px}
 .sc{padding:5px 10px 5px 11px}
@@ -886,6 +889,9 @@ html[data-motion=off] *,html[data-motion=off] *::before,html[data-motion=off] *:
 .warnbox.risk{border-color:var(--hot);box-shadow:0 0 14px rgba(255,77,109,.28);font-weight:700}
 
 .trackfoot{margin-top:2px}.trackrow{display:flex;flex-wrap:wrap;gap:6px;margin:4px 0 0}.trackrow .mini-btn{min-height:32px;padding:0 10px;font-size:13.5px}.trackrow .mini-btn.dim{opacity:.55}
+.subs .trackrow{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:4px}
+.subs .trackrow .mini-btn{min-width:0;padding:0;font-size:clamp(12px,3.5vw,14px);min-height:38px}
+.sc[data-id="google"] .sc-n{letter-spacing:1px}
 .subs{width:100%;box-sizing:border-box}   /* margin:auto shrinks a flex child to its content: a wide line or a row of buttons pushed the page past the screen */
 @media (max-width:360px){.setseg{gap:4px}.setseg .mini-btn{font-size:12.5px;padding:0 2px}.drow button{font-size:15px}}
 

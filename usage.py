@@ -6,6 +6,7 @@ Nothing here depends on another app. Each provider is measured the way that prov
           (https://api.anthropic.com/api/oauth/usage) as a read-only GET. The token is never refreshed here (that is Claude Code's job and
           doing it twice can invalidate the login), never logged and never part of anything returned.
   Codex   Codex writes its plan limits into its own session files (`rate_limits` on every token_count event); they are read, not asked for.
+  Google  Antigravity reports Gemini quotas via agy usage --json. Only the two Gemini windows are retained.
   Grok    Grok logs its credit usage when it starts; the newest line is read.
   Kimi    One GET to Kimi's usages endpoint, only when a KIMI_API_KEY is in the environment (or is the one line in ~/.env that names it).
 
@@ -20,6 +21,8 @@ import math
 import os
 import re
 import sys
+import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -42,7 +45,7 @@ GIFT_MIN_DROP = 0.03                   # a provider restating 41% as 40% is not 
 GIFT_ID_SLACK_MS = 2 * 60_000
 
 # id, display name, seconds between probes
-PROVIDERS = (("claude", "Claude", 300), ("codex", "Codex", 60), ("kimi", "Kimi", 240), ("grok", "Grok", 300))
+PROVIDERS = (("claude", "Claude", 300), ("codex", "Codex", 60), ("kimi", "Kimi", 240), ("grok", "Grok", 300), ("google", "Google", 300))
 DEFAULT_TRACKED = ("claude", "grok")   # what the Subscriptions tab shows until the owner chooses otherwise (Settings > Subscriptions to track)
 
 
@@ -396,6 +399,47 @@ def read_codex(codex_home, now_ms):
     return out
 
 
+# ---------------------------------------------------------------------------------------------------------------- Google
+def parse_google_usage(payload):
+    """Antigravity reports remaining quota. Ignore third-party pools and missing fractions."""
+    windows = {"gemini-weekly": ("Weekly (7-day)", 7 * 86400_000), "gemini-5h": ("Session (5-hour)", 5 * 3600_000)}
+    if not isinstance(payload, dict) or payload.get("status") != "SUCCESS":
+        return []
+    data = payload
+    for key in ("command", "data", "groups"):
+        data = data.get(key) if isinstance(data, dict) else None
+    limits = {}
+    for group in data if isinstance(data, list) else []:
+        if not isinstance(group, dict) or not isinstance(group.get("buckets"), list):
+            continue
+        for bucket in group["buckets"]:
+            if not isinstance(bucket, dict) or bucket.get("disabled"):
+                continue
+            key = bucket.get("id")
+            left = number(bucket.get("remaining_fraction"), -1)
+            if isinstance(key, str) and key in windows and 0 <= left <= 1:
+                label, duration = windows[key]
+                limits[key] = _limit(label, 1 - left, iso_ms(bucket.get("reset_time")), duration)
+    return list(limits.values())
+
+
+def read_google(home, now_ms):
+    binary = Path(home) / ".local" / "bin" / "agy"
+    if not binary.is_file():
+        binary = shutil.which("agy")
+    if not binary:
+        return None
+    try:
+        result = subprocess.run([str(binary), "usage", "--json"], cwd=home, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=12, check=True)
+        limits = parse_google_usage(json.loads(result.stdout))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        limits = []
+    return {"present": True, "limits": limits, "measured_ms": now_ms if limits else 0, "tier": "",
+            "status": "" if limits else "Gemini limits unavailable",
+            "help": "" if limits else "Check agy usage on the host.", "error": not limits}
+
+
 # ---------------------------------------------------------------------------------------------------------------- Grok
 def read_grok(grok_home, now_ms):
     home = Path(grok_home)
@@ -703,7 +747,8 @@ class Meter:
     # ---- probing
     def _probe(self, pid, now):
         fns = {"claude": lambda: read_claude(self.claude_dir, now, self.http_get), "codex": lambda: read_codex(self.codex_home, now),
-               "kimi": lambda: read_kimi(now, self.http_get, self.env, self.home), "grok": lambda: read_grok(self.grok_home, now)}
+               "kimi": lambda: read_kimi(now, self.http_get, self.env, self.home), "grok": lambda: read_grok(self.grok_home, now),
+               "google": lambda: read_google(self.home, now)}
         try:
             return fns[pid]()
         except Exception:   # a provider failing must never take the meter, or the server, with it
