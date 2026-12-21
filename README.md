@@ -156,6 +156,10 @@ or the key dock, or while you are selecting text, so it cannot fight scrolling o
 
 ### Reading a session
 
+Each session refreshes its status line when opened. The header shows the reported context percentage and model
+when available, falling back to the agent and session name. Tap the status badge to see the pane, directory
+and available terminal status fields. Opening a session never restarts its agent.
+
 The pane is a terminal: 100+ fixed-width columns. On a phone that wraps mid-line with no alignment, so Shepr
 re-lays it out. Prose reflows in the normal font with a hanging indent (bullets and numbers stay aligned), code,
 tables, paths and tool output stay fixed-width, rules become thin dividers, an empty prompt box is one divider, and the status bar under the prompt becomes a
@@ -169,7 +173,8 @@ host this reads the transcript file instead, a page at a time from the newest en
 page above what you are reading without moving it. What the live text already shows is hidden from the history so nothing
 appears twice, and new activity is pulled in as the session grows so there is never a gap. Tool calls show as one line,
 tool results are cut to the first 700 characters, thinking is left out. Other hosts and other agents (not Claude) fall back
-to the ~1,000 lines herdr keeps, and the top of the scroll says so.
+to passive terminal scrollback (up to 1,000 lines). Full-screen apps may expose just the current screen.
+Shepr never scrolls the desktop terminal to collect more lines.
 
 ### Skills and slash commands
 

@@ -87,13 +87,13 @@ check("ask: a menu with other lines between it and the hint is not live", srv.ag
 srv.read_tail = real_read_tail
 calls = []
 def run_src(machine, args, **k):
-    calls.append(args[args.index("--source") + 1]); return "" if args[args.index("--source") + 1] == "recent-unwrapped" else TRUST
+    calls.append(args[args.index("--source") + 1]); return "" if args[args.index("--source") + 1] == "detection" else TRUST
 srv.run_herdr = run_src
-check("read_tail: empty scrollback (alternate screen) reads --source visible", "Do you trust the contents" in srv.read_tail(host, "w1:p1", 40) and calls == ["recent-unwrapped", "visible"])
+check("read_tail: empty scrollback (alternate screen) reads --source visible", "Do you trust the contents" in srv.read_tail(host, "w1:p1", 40) and calls == ["detection", "visible"])
 calls.clear(); srv.run_herdr = lambda machine, args, **k: (calls.append(1), PERM)[1]
 check("read_tail: a scrollback with text is read once", "Run this command?" in srv.read_tail(host, "w1:p1", 40) and calls == [1])
 
-# A busy full-screen agent refuses history instead of returning empty output.
+# No session state should cause a scroll, even when asking for more rows than fit.
 def busy_read(machine, args, **kw):
     assert machine == host["machine"] and args[2] == "w1:p2"
     if args[:2] == ["agent", "get"]:
@@ -101,31 +101,45 @@ def busy_read(machine, args, **kw):
     assert args[:2] == ["agent", "read"] and kw["want_json"] is False
     source = args[args.index("--source") + 1]
     calls.append((source, args[args.index("--lines") + 1]))
-    if source == "recent-unwrapped":
-        raise srv.HerdrError(history_error, "history unavailable")
-    assert source == "visible"
+    assert source == "detection"
     if visible_error:
         raise srv.HerdrError(visible_error, "screen unavailable")
     return "Choose a color\n❯ 1. Red\n  2. Blue\n"
 
 srv.run_herdr = busy_read
-history_error, visible_error = "agent_not_idle", None
-for current_status, n, expected in [("blocked", 40, "80"), ("working", 200, "200")]:
+visible_error = None
+for current_status, n, expected in [("idle", 40, "80"), ("blocked", 40, "80"), ("working", 200, "200")]:
     calls.clear()
     view = srv.pane_view(host, "w1:p2", n)
     check(current_status + " session opens on the same agent's visible screen",
           view["agent"]["pane"] == "w1:p2" and "Choose a color" in view["text"]
-          and calls == [("recent-unwrapped", expected), ("visible", expected)])
+          and calls == [("detection", expected)])
     check(current_status + " session retains its menu rules",
           (view["menu"] is not None) == (current_status == "blocked"))
 calls.clear()
 visible_error = "timeout"
 check("read_tail: a failed visible read propagates without retrying",
-      code_of(lambda: srv.read_tail(host, "w1:p2", 80)) == "timeout" and len(calls) == 2)
+      code_of(lambda: srv.read_tail(host, "w1:p2", 80)) == "timeout" and len(calls) == 1)
 calls.clear()
-history_error = "permission_denied"
+visible_error = "permission_denied"
 check("read_tail: unrelated errors never trigger a visible read",
       code_of(lambda: srv.read_tail(host, "w1:p2", 80)) == "permission_denied" and len(calls) == 1)
+
+def history_read(machine, args, **kw):
+    assert args[:3] == ["pane", "wait-output", "w1:p2"]
+    assert args[args.index("--regex")+1] == "^"
+    return {"result": {"read": {"text": "saved screen"}}}
+
+srv.run_herdr = history_read
+check("history: only a passive snapshot can request scrollback", srv.read_tail(host, "w1:p2", 1000) == "saved screen")
+def legacy_read(machine, args, **kw):
+    if args[1] == "wait-output" or "detection" in args:
+        raise srv.HerdrError("error", "unsupported")
+    assert args[1] == "read" and "visible" in args
+    return "current screen"
+
+srv.run_herdr = legacy_read
+check("legacy: missing passive history falls back to screen only", srv.read_tail(host, "w1:p2", 1000) == "current screen")
 
 # ---------------------------------------------------------------- start / resume
 os.makedirs(srv.AGY_HOME)

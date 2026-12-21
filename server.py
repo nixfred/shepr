@@ -673,42 +673,38 @@ def _pane_to_tmux_agent(p):
 def read_tail(host, pane, lines, max_bytes=TAIL_MAX_BYTES, pane_only=False):
     if isinstance(host["machine"], TmuxTarget):
         return tmux_tail(host["machine"], pane, lines, max_bytes)
-    src_cmd = "pane" if pane_only else "agent"
+    # Interactive recent reads send wheel events to idle full-screen apps.
+    # Detection reads the bottom screen even if the desktop is in scrollback.
     read_n = max(lines, 80) if pane_only else lines
-    if pane_only:
-        out = run_herdr(host["machine"], ["pane", "read", pane, "--source", "recent-unwrapped",
-                                          "--lines", str(read_n)], timeout=10 if lines <= 200 else 20, want_json=False)
-    else:
+    out = ""
+    if lines > 200:
+        # Herdr's wait-output takes a passive snapshot before checking the regex.
+        # Match the first line immediately, including a blank line. A blank pane
+        # or an older Herdr can still fall back to the screen without scrolling.
         try:
-            out = run_herdr(host["machine"], ["agent", "read", pane, "--source", "recent-unwrapped",
-                                              "--lines", str(read_n)], timeout=10 if lines <= 200 else 20, want_json=False)
+            result = run_herdr(host["machine"], ["pane", "wait-output", pane, "--regex", "^",
+                               "--source", "recent", "--lines", str(read_n), "--timeout", "250"])
+            out = result["result"]["read"]["text"]
         except HerdrError as e:
-            if e.code == "agent_not_idle":
-                # Herdr cannot scroll a busy alternate screen for history. Use
-                # the same visible-screen fallback as an empty scrollback below.
-                out = ""
-            elif e.code in ("agent_not_found", "not_found"):
-                src_cmd = "pane"
-                read_n = max(lines, 80)   # read full tmux viewport before stripping right-hand splits & bottom agent drawer
-                out = run_herdr(host["machine"], ["pane", "read", pane, "--source", "recent-unwrapped",
-                                                  "--lines", str(read_n)], timeout=10 if lines <= 200 else 20, want_json=False)
-            else:
+            if e.code not in ("timeout", "error", "unsupported", "unknown_method"):
                 raise
-    if src_cmd == "pane":
-        raw = clean_text(out).rstrip()
-        if not raw.strip():
-            out = run_herdr(host["machine"], ["pane", "read", pane, "--source", "visible", "--lines", str(read_n)], timeout=10, want_json=False)
-            raw = clean_text(out).rstrip()
-        if pane_only or re.search(r"\[tmux\]", raw, re.I):
-            raw = _strip_tmux_splits(raw)
-        return _tail_text(raw, lines, max_bytes)
-    text = _tail_text(out, lines, max_bytes)
-    if not text.strip():
-        # A full-screen (alternate screen) view keeps nothing in scrollback: Antigravity draws its folder-trust dialog that way
-        # (seen 2026-11-28, recent-unwrapped came back empty while the dialog was up). Then the screen as drawn is what there is.
-        out = run_herdr(host["machine"], [src_cmd, "read", pane, "--source", "visible", "--lines", str(lines)], timeout=10, want_json=False)
-        text = _tail_text(out, lines, max_bytes)
-    return text
+    if not out.strip():
+        cmd = "pane" if pane_only else "agent"
+        for source in ("detection", "visible"):
+            try:
+                out = run_herdr(host["machine"], [cmd, "read", pane, "--source", source,
+                                "--lines", str(read_n)], timeout=10, want_json=False)
+            except HerdrError as e:
+                if cmd == "agent" and e.code in ("agent_not_found", "not_found"):
+                    return read_tail(host, pane, lines, max_bytes, pane_only=True)
+                if source == "detection" and e.code in ("error", "unsupported", "bad_request"):
+                    continue
+                raise
+            if out.strip():
+                break
+    if pane_only:
+        out = _strip_tmux_splits(clean_text(out).rstrip())
+    return _tail_text(out, lines, max_bytes)
 
 
 # ---- Claude Code's folder-trust prompt ("Do you trust the files in this folder?"). herdr does not call it "blocked" (the session has not
@@ -5768,7 +5764,7 @@ class Handler(SimpleHTTPRequestHandler):
                 pane = q.get("pane", "")
                 if not PANE_RE.match(pane):
                     raise HerdrError("bad_pane", "not a pane id")
-                a = get_agent(host, pane)
+                a = get_agent(host, pane, check_trust=False)
                 tf = transcript_file(a) if host["kind"] == "local" else None
                 if tf:
                     try:
@@ -5785,7 +5781,7 @@ class Handler(SimpleHTTPRequestHandler):
                 text = read_tail(host, pane, 1000, max_bytes=600 * 1024, pane_only=True) if a.get("_pane_only") else read_tail(host, pane, 1000, max_bytes=600 * 1024)
                 return self.json_out(200, {"source": "pane", "text": text, "entries": [], "before": None, "at": time.time(),
                                            "note": "the full history is only available for Claude sessions on this host; "
-                                                   "this is the most herdr keeps (about 1,000 lines)"})
+                                                   "showing available scrollback without moving the terminal"})
             if not post and u.path == "/api/asleep":
                 return self.json_out(200, asleep_view())
             if not post and u.path == "/api/folders":

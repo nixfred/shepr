@@ -993,7 +993,14 @@ body.compact .auq-grid{gap:4px}
 body.compact .auq-k{height:44px}
 body.compact .auq-sel{height:100%;font-size:14px;letter-spacing:0}
 body.compact .dbar{padding-top:calc(var(--top) + 3px);padding-bottom:3px}
-body.compact .dtitle .t2{display:none}
+body.compact .dtitle .t2{font-size:12px}
+#dstate{border:0;min-height:40px;max-width:44%;overflow-wrap:anywhere}
+#dstate::after{content:"i";display:inline-block;margin-left:5px;border:1px solid currentColor;border-radius:50%;
+  width:13px;height:13px;font:700 11px/13px Georgia,serif;letter-spacing:0;text-transform:none}
+#dsub{color:#b4c9db;font-variant-numeric:tabular-nums}
+.session-fields{min-height:0;overflow:auto;overscroll-behavior:contain}
+.session-fields div{font-size:15px;line-height:1.35;overflow-wrap:anywhere;padding:8px 0;border-bottom:1px solid var(--line)}
+.session-fields+.btns{flex:none}
 body.compact #msg{max-height:64px}
 body.compact .dock{padding-top:3px;padding-bottom:calc(var(--bottom) + 3px)}
 body.compact .drow{margin-bottom:3px}

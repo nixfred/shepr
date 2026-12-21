@@ -8,7 +8,7 @@
      3. No timer, retry or "auto" anything ever sends. A failed send is reported, never repeated.
      4. The private key never leaves the phone: it is generated non-extractable and only signs. */
 'use strict';
-const BUILD = 'v75';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
+const BUILD = 'v76';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
 
 // ---------------------------------------------------------------------------
 // 1. Service worker. Without this, a dead tailnet shows Safari's error page and
@@ -1780,7 +1780,11 @@ function openPeek(a, ctx) {
   box.append(row);
   openSheet(box);
   api('api/pane?host=' + encodeURIComponent(a.host) + '&pane=' + encodeURIComponent(a.pane) + '&lines=14')
-    .then((r) => { renderBlocks(pre, r.text); pre.scrollTop = pre.scrollHeight; })
+    .then((r) => {
+      const info = sessionStatus(r.agent || a, r.text);
+      box.querySelector('.sub').textContent = info.summary;
+      renderBlocks(pre, info.body); pre.scrollTop = pre.scrollHeight;
+    })
     .catch((e) => { pre.textContent = sessionMissing(e) ? 'That session is gone.' : 'Could not read: ' + e.message; });
 }
 
@@ -2256,6 +2260,41 @@ function openModelSheet() {
 $('dmodel').addEventListener('click', openModelSheet);
 $('dchanges').addEventListener('click', openChanges);
 
+// Full-screen agents can draw several status rows without a prompt divider.
+// Only recognize a footer near the bottom. Never carry fields between panes.
+function sessionStatus(a, text) {
+  const lines = (text || '').split('\n');
+  let start = -1;
+  for (let i = lines.length - 1; i >= Math.max(0, lines.length - 10); i--) {
+    const line = lines[i];
+    if (/^\s*Status line timed out\b/i.test(line) ||
+        (/\s│\s/.test(line) && /\bctx\b|\bcontext\b/i.test(line) &&
+         /\b(?:gpt|gemini|opus|sonnet|haiku|fable|codex|grok|kimi)\b/i.test(line))) {
+      start = i;
+      break;
+    }
+  }
+  const fields = (start < 0 ? [] : lines.slice(start)).flatMap(line => line.trim().split(/\s+[│|]\s+/))
+    .filter(v => v && !/shortcuts$/.test(v));
+  const model = fields.find(v => /^(?:gpt[- ]|gemini |opus\b|sonnet\b|haiku\b|fable\b|grok\b|kimi\b)/i.test(v));
+  const ctx = fields.find(v => /^(?:ctx|context)\b/i.test(v))?.match(/\b\d{1,3}%/);
+  const agent = agentName(a.agent) || 'Session';
+  const summary = [ctx && 'Ctx ' + ctx[0], model || agent, a.title || a.host].filter(Boolean).join(' · ');
+  return {summary, fields, body:start < 0 ? text : lines.slice(0,start).join('\n').trimEnd()};
+}
+$('dstate').addEventListener('click', () => {
+  const a = S.agent;
+  if (!a || !S.cur) return;
+  const {fields} = sessionStatus(a, S.tailText);
+  const box = el('div'), list = el('div','session-fields selectable');
+  box.append(el('h3',null,'Session status'), list);
+  const items = [[agentName(a.agent), a.host, a.pane, STATE_LABEL[a.status] || a.status].filter(Boolean).join(' · '),
+    a.title, a.cwd, ...fields];
+  for (const value of new Set(items.filter(Boolean))) list.append(el('div',null,value));
+  const row = el('div','btns');
+  row.append(btn('Close','go',closeSheet)); box.append(row); openSheet(box);
+});
+
 function paintDetailChrome() {
   if (!S.cur) return;
   const project = projectFor(S.cur.host, S.cur.pane);
@@ -2268,20 +2307,23 @@ function paintDetailChrome() {
   });
   const a = qA && S.agent ? Object.assign({}, qA, S.agent, { wlabel: S.agent.wlabel || qA.wlabel, for_s: S.agent.status === qA.status ? qA.for_s : null, exact: S.agent.status === qA.status ? qA.exact : null }) : (S.agent || qA);
   const { l, i } = position();
+  $('dstate').disabled = !S.agent;
   if (a) {
     $('dtitle').textContent = '';
     if (S.q && S.q.hosts.length > 1) $('dtitle').append(hostPill(a.host));
     $('dtitle').append(label(a));
-    $('dsub').textContent = a.title;
+    $('dsub').textContent = sessionStatus(a, S.tailText).summary;
     const st = $('dstate');
     let txt = STATE_LABEL[a.status] || a.status;
     if (a.for_s != null) txt += ' ' + fmtAge(a.for_s, a.exact).main + (fmtAge(a.for_s, a.exact).sub || '');
     st.textContent = txt; st.className = 'state ' + a.status;
+    st.setAttribute('aria-label', txt + ', show session status');
   } else {
     $('dtitle').textContent = '';
     if (S.q && S.q.hosts.length > 1) $('dtitle').append(hostPill(S.cur.host));
     $('dtitle').append(S.cur.pane);
     $('dsub').textContent = '';
+    $('dstate').removeAttribute('aria-label');
     $('dstate').textContent = (tailBusy && S.tailText === null) ? 'LOADING' : 'GONE'; $('dstate').className = 'state';
   }
   if (a && a.status === 'done') seenStore.mark(S.cur.host + '|' + S.cur.pane, a.seq);   // you are looking at it
@@ -2457,7 +2499,7 @@ const tailRO = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => 
 function renderTail(text) {
   const t = $('tail');
   const near = t.scrollHeight - t.scrollTop - t.clientHeight < 60;
-  renderBlocks(tailDom(), text);
+  renderBlocks(tailDom(), sessionStatus(S.agent, text).body);
   return near;
 }
 

@@ -168,6 +168,31 @@ try {
   check('WEB-01: rapid session switch loads new session and ignores slow previous response', /pane B text/.test(afterSwitch.tail) && afterSwitch.optsHidden);
   check('WEB-06: currentModel() detects Sonnet·medium from S.tailText', afterSwitch.model && afterSwitch.model.model === 'sonnet' && afterSwitch.model.effort === 'medium');
 
+  const footer = {text:'Session output\n▸ ~/project │ ● Ready │ GPT-6 · high │ ctx ■□□ 33%\nWorkspace │ hooks 4/4 │ weekly 85% left',
+    agent:{host:'hub',pane:'w2:p1',agent:'codex',status:'idle',title:'Example',cwd:'/project'}};
+  const footerRoute = route => route.fulfill({json:footer});
+  await page.route('**/api/pane*', footerRoute);
+  const refreshStatus = async expected => {
+    await page.evaluate(()=>document.querySelector('#drefresh').click());
+    await page.waitForFunction(t=>document.querySelector('#dsub').textContent.includes(t),expected,{timeout:5000});
+  };
+  await refreshStatus('33%');
+  check('Codex footer moves into the statusline', (await page.textContent('#dsub')).includes('GPT-6') &&
+    (await page.textContent('#live')).includes('Session output') && !(await page.textContent('#live')).includes('hooks'));
+  if (process.env.SHEPR_SHOTS) await page.screenshot({path:path.join(process.env.SHEPR_SHOTS,'session-status.png'),scale:'css'});
+  await page.click('#dstate');
+  check('Session status includes the current pane and quota', (await page.textContent('.session-fields')).includes('weekly 85% left') &&
+    (await page.textContent('.session-fields')).includes('w2:p1'));
+  await page.click('#sheet .go');
+  footer.agent.agent='agy';
+  footer.text='Reply\n● Ready │ Gemini Neon │ ctx 47%\n▸ ~/project │ hooks 3/3';
+  await refreshStatus('47%');
+  check('Antigravity refresh replaces Codex fields', (await page.textContent('#dsub')).includes('Gemini') &&
+    !(await page.textContent('#dsub')).includes('GPT-6'));
+  footer.text='Reply\nStatus line timed out · /statusline';
+  await refreshStatus('Antigravity');
+  check('Missing footer keeps session identity and clears stale context', !(await page.textContent('#dsub')).includes('47%'));
+  await page.unroute('**/api/pane*',footerRoute);
   // Phone questions must stay usable even when the keyboard takes most of the screen.
   const menu = {question:'Which changes should we include in the release?', multi:true, current:1,
     action:{label:'Submit'}, options:[
@@ -186,7 +211,7 @@ try {
       const onScreen = id => { const r=document.querySelector(id).getBoundingClientRect();
         return r.height>0 && r.top>=0 && r.right<=innerWidth+1 && r.bottom<=innerHeight+1; };
       const list=document.querySelector('#asklist');
-      return onScreen('#asktitle') && onScreen('#asktoggle') && onScreen('#askfoot button') &&
+      return onScreen('#dsub') && onScreen('#dstate') && onScreen('#asktitle') && onScreen('#asktoggle') && onScreen('#askfoot button') &&
         list.clientHeight>65 && list.scrollWidth<=list.clientWidth && document.documentElement.scrollHeight<=innerHeight+1;
     });
     check('Question, terminal switch and review fit '+width+'x'+height, fits);
