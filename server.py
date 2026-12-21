@@ -800,7 +800,12 @@ def agy_menu_in(screen):
 def idle_menu(host, a, fresh=False):
     """What an agent herdr calls idle or done is really waiting on, read off its screen: ("trust", menu) for a folder-trust dialog
     (Claude Code or Antigravity), ("ask", menu) for a menu of Antigravity's own, else None."""
-    if host.get("kind") == "tmux" or a.get("agent") not in TRUST_AGENTS or a.get("agent_status") not in ("idle", "unknown", "done"):
+    if host.get("kind") == "tmux":
+        return None
+    codex = a.get("agent") == "codex"
+    if codex and a.get("agent_status") not in ("idle", "unknown", "done", "working"):
+        return None
+    if not codex and (a.get("agent") not in TRUST_AGENTS or a.get("agent_status") not in ("idle", "unknown", "done")):
         return None
     key, now = (host["id"], a["pane_id"]), time.time()
     with LOCK:
@@ -808,9 +813,9 @@ def idle_menu(host, a, fresh=False):
     if hit and not fresh and now - hit[0] < TRUST_TTL_S:
         return hit[1]
     try:
-        scr = read_tail(host, a["pane_id"], 40)
-        tm = trust_menu_in(scr)
-        am = None if tm or a.get("agent") != "agy" else agy_menu_in(scr)
+        scr = read_tail(host, a["pane_id"], 80 if codex else 40)
+        tm = None if codex else trust_menu_in(scr)
+        am = codex_question(scr) if codex else (agy_menu_in(scr) if not tm and a.get("agent") == "agy" else None)
         got = ("trust", tm) if tm else (("ask", am) if am else None)
     except HerdrError:
         got = None
@@ -1467,7 +1472,7 @@ def _poll_host(host):
     agents = [a for a in agents if isinstance(a, dict) and isinstance(a.get("pane_id"), str)
               and isinstance(a.get("agent_status"), str)]
     for a in agents:   # a folder-trust dialog reads as idle to herdr: see trust_dialog
-        if a["agent_status"] in ("idle", "unknown", "done"):
+        if a["agent_status"] in ("idle", "unknown", "done") or (a.get("agent") == "codex" and a["agent_status"] == "working"):
             m = apply_trust(host, a)
             if m:
                 if auto_trust(host, a, m, os.path.basename((a.get("cwd") or a.get("foreground_cwd") or "").rstrip("/")) or a["pane_id"]):
@@ -1520,7 +1525,7 @@ def _poll_host(host):
         if a.get("_ask"):
             continue
         try:   # what is it waiting on? the question on screen, or "nothing", which is itself worth knowing
-            scr = read_tail(host, a["pane_id"], 40, pane_only=True) if a.get("_pane_only") else read_tail(host, a["pane_id"], 40)
+            scr = read_tail(host, a["pane_id"], 80, pane_only=True) if a.get("_pane_only") else read_tail(host, a["pane_id"], 80)
             m = parse_menu(scr)
             a["_ask"] = {"q": (m or {}).get("question"), "n": len((m or {}).get("options") or []), "menu": bool(m), **({"multi": True} if (m or {}).get("multi") else {})}
         except Exception:
@@ -1741,8 +1746,77 @@ def parse_bare_trust_menu(text):
             "form": False, "bare": True}
 
 
+def codex_question(text):
+    """Queued questions are previews only. Cursor movement is legal only in the focused picker."""
+    lines = text.rstrip().splitlines()
+    footer = next((i for i in range(len(lines)-1, max(-1, len(lines)-14), -1)
+                   if re.search(r"^\s*enter\s+submit\b.*\bskip\b", lines[i], re.I)), None)
+    if footer is not None and not any(l.lstrip().startswith("› ") for l in lines[footer+1:]):
+        # A clipped list cannot safely be addressed by row index.
+        clipped = any(re.search(r"\boption \d+/\d+", l) for l in lines[footer:footer+3])
+        rows = []
+        last = next((i for i in range(footer-1, -1, -1) if lines[i].strip()), None)
+        typing = last is not None and lines[last].strip() == "Type your answer"
+        for i in range(footer-1, -1, -1):
+            if typing:
+                break
+            match = re.match(r"^\s*(›)?\s*(\d+)\.\s+(.+?)\s*$", lines[i])
+            if match:
+                rows.append((i, match))
+                if match[2] == "1":
+                    break
+            elif rows and not lines[i].strip():
+                break
+        rows.reverse()
+        cur = [j for j, (_, m) in enumerate(rows) if m[1]]
+        start = rows[0][0] if rows else footer
+        prompt = []
+        for l in reversed(lines[:start]):
+            t = l.strip()
+            if (not t and not prompt) or t == "Type your answer":
+                continue
+            if not t or re.fullmatch(r"\d+ of \d+", t) or t.startswith(("• ", "› ", "─")):
+                break
+            prompt.append(t)
+        q = " ".join(reversed(prompt)) or "Question in Codex"
+        out = dict(question=q, current=0, cur_idx=0, options=[], multi=False, codex=True)
+        if typing and prompt and not clipped:
+            out.update(current=1, options=[dict(n=1, idx=0, label="Type your answer", free=True, checked=None, approves=False)])
+            return out
+        if clipped or not rows or len(cur) != 1 or any(int(m[2]) != j+1 for j, (_, m) in enumerate(rows)):
+            out["manual"] = True
+            return out
+        out.update(current=cur[0]+1, cur_idx=cur[0])
+        for j, (i, m) in enumerate(rows):
+            end = rows[j+1][0] if j+1 < len(rows) else footer
+            label = " ".join([m[3]] + [l.strip() for l in lines[i+1:end] if l.strip()])
+            free = j == len(rows)-1 and label in ("Other", "Other (write an answer)", "Type your answer")
+            out["options"].append(dict(n=j+1, idx=j, label=label, free=free, checked=None,
+                                       approves=bool(APPROVE_RE.match(label))))
+        return out
+    for i in range(len(lines)-1, max(-1, len(lines)-16), -1):
+        if not re.fullmatch(r"\s*(?:shift\+←|⇧←) to answer\s*", lines[i], re.I):
+            continue
+        if not i or not re.fullmatch(r"\s*\? \d+ questions?\s*", lines[i-1]):
+            continue
+        header = next((k for k in range(i-2, max(-1, i-12), -1) if lines[k].strip() == "• Queued follow-up inputs"), None)
+        if header is None:
+            continue
+        q = lines[i-1].strip()[2:] + " waiting in Codex"
+        prompts = [k for k in range(header) if lines[k].startswith("? ")]
+        if prompts and lines[i-1].strip() == "? 1 question":
+            parts = [lines[prompts[-1]][2:]]
+            for line in lines[prompts[-1]+1:header]:
+                if not line.strip() or not line.startswith("  ") or line.strip().startswith(("•", "▸")):
+                    break
+                parts.append(line.strip())
+            q = " ".join(parts)
+        return dict(question=q, current=0, cur_idx=0, options=[], multi=False, codex=True, pending=True)
+    return None
+
+
 def parse_menu(text):
-    m = _parse_numbered_menu(text)
+    m = codex_question(text) or _parse_numbered_menu(text)
     return m if m else parse_bare_trust_menu(text)
 
 
@@ -1754,7 +1828,7 @@ def _parse_numbered_menu(text):
     cursor can land on, top to bottom) is what key counts are made from, never the option number."""
     lines = text.split("\n")
     cur = None
-    for i in range(len(lines) - 1, max(-1, len(lines) - 30), -1):
+    for i in range(len(lines) - 1, max(-1, len(lines) - 80), -1):
         m = OPT_RE.match(lines[i]) or ACT_RE.match(lines[i])
         if m and m.group(1):
             cur = i
@@ -1762,7 +1836,7 @@ def _parse_numbered_menu(text):
     if cur is None:
         return None
     hits = [(i, int(m.group(2)), m.group(3), bool(m.group(1)))
-            for i, l in enumerate(lines) if i >= max(0, cur - 20) and (m := OPT_RE.match(l))]
+            for i, l in enumerate(lines) if i >= max(0, cur - 79) and (m := OPT_RE.match(l))]
     starts = [k for k, h in enumerate(hits) if h[1] == 1 and h[0] <= max(cur, 0)]
     if not starts:
         return None
@@ -1781,6 +1855,8 @@ def _parse_numbered_menu(text):
                 act = (i, m.group(2), bool(m.group(1)))
                 rows.append(("act", i, 0))
                 break
+    if len(lines) - rows[-1][1] > 13:
+        return None  # old menu followed by terminal output
     rows.sort(key=lambda r: r[1])
     cur_idx = next((k for k, r in enumerate(rows) if r[1] == cur), None)
     if cur_idx is None:
@@ -1793,6 +1869,15 @@ def _parse_numbered_menu(text):
             checked, label = c.group(1) != " ", c.group(2) or "(blank)"
         opts.append({"n": h[1], "label": label, "approves": bool(APPROVE_RE.match(label)), "checked": checked,
                      "free": bool(FREE_RE.match(label)), "idx": next(k for k, r in enumerate(rows) if r[1] == h[0])})
+    for j, (i, _, _, _) in enumerate(run):
+        end = run[j+1][0] if j+1 < len(run) else len(lines)
+        detail = []
+        for line in lines[i+1:end]:
+            if not re.match(r"^\s{4,}\S", line) or ACT_RE.match(line) or line.strip().startswith(("─", "Enter ", "Esc ")):
+                break
+            detail.append(line.strip())
+        if detail:
+            opts[j]["detail"] = " ".join(detail)
     multi = sum(1 for o in opts if o["checked"] is not None) >= 2 and act is not None
     cur_n = next((h[1] for h in run if h[0] == cur), None)
     if cur_n is None and not multi:
@@ -1804,7 +1889,15 @@ def _parse_numbered_menu(text):
             continue
         if l[0] in "\u2190\u2192\u2610\u2612\u2714" or l.startswith(("Esc", "Enter to")):   # the tab bar of a multi-question form
             continue
-        question = l[:200]
+        parts = [l]
+        for above in reversed(lines[max(0, i-10):i]):
+            t = above.strip().lstrip("│|").strip()
+            if not t or t.startswith(("←", "→", "☐", "☒", "✔", "─", "❯", "•", "$", "⏺")):
+                break
+            if not (above.lstrip().startswith("│") or (above.startswith("  ") and lines[i].startswith("  "))):
+                break
+            parts.insert(0, t)
+        question = " ".join(parts)
         break
     out = {"current": cur_n or 0, "cur_idx": cur_idx, "options": opts, "multi": multi, "question": question}
     # A form with several questions draws a tab bar above its question, and so does its review step. Esc on any step of it cancels the
@@ -1823,9 +1916,13 @@ def pane_view(host, pane, n):
     is_idle_trust = (host.get("kind") != "tmux" and a.get("agent") in TRUST_AGENTS
                      and a.get("agent_status") in ("idle", "unknown", "done"))
     blocked = a["agent_status"] == "blocked"
-    read_n = max(n, 80) if blocked else (max(n, 40) if is_idle_trust else n)
+    codex = a.get("agent") == "codex" and host.get("kind") != "tmux"
+    read_n = max(n, 80) if blocked or codex else (max(n, 40) if is_idle_trust else n)
     got = read_tail(host, pane, read_n, pane_only=True) if a.get("_pane_only") else read_tail(host, pane, read_n)
-    menu = None
+    menu = codex_question(got) if codex else None
+    if menu:
+        a["agent_status"] = "blocked"
+        blocked = True
     if is_idle_trust:
         tm = trust_menu_in(got)
         am = None if tm or a.get("agent") != "agy" else agy_menu_in(got)
@@ -1845,6 +1942,7 @@ def pane_view(host, pane, n):
         menu = parse_menu(got)
     if menu:
         menu["risk"] = dialog_risk(got, menu)
+        menu["revision"] = menu_revision(menu)
     with LOCK:
         ws = dict(HOST_WS_CACHE.get(host["id"], ({}, {}))[0])
     return {"text": text, "queued": queued, "lines": n, "menu": menu, "agent": shape_agent(host, a, ws), "at": time.time()}
@@ -1873,12 +1971,19 @@ def _dialog_body_lines(text, menu=None):
     return [l.strip().strip("│┃║").strip() for l in lines[top:first]]
 
 
+def menu_revision(menu):
+    return hashlib.sha256(json.dumps(_menu_fp(menu), sort_keys=True).encode()).hexdigest()[:24]
+
+
 def _menu_fp(menu, text=None):
     """Question, cursor, options and (when text is given) normalized dialog body hash, so keys or taps planned for one
     command/dialog can never land on a different command that reuses 'Do you want to proceed?' / '1. Yes'."""
     if not menu:
         return None
     fp = [menu.get("question"), menu["cur_idx"], bool(menu.get("multi")), [[o["n"], o["label"], o["checked"]] for o in menu["options"]]]
+    fp.extend([bool(menu.get("pending")), bool(menu.get("manual")), [o.get("detail") for o in menu["options"]]])
+    if menu.get("codex"):
+        return fp
     if text is not None:
         body = "\n".join(l for l in _dialog_body_lines(text, menu) if l)
         fp.append(hashlib.sha256(body.encode("utf-8", "replace")).hexdigest()[:24])
@@ -1953,6 +2058,7 @@ def build_plan(body):
     keys_menu, menu_fp, dialog_fp, expect_cur = False, None, None, None
     queued_line = False
 
+    menu = None
     if kind == "text":
         text = body.get("text")
         if not isinstance(text, str) or not text.strip() or len(text) > 4000 or "\x00" in text:
@@ -1964,7 +2070,10 @@ def build_plan(body):
             # in only once the agent has left "blocked", as an ordinary prompt, so they may be several lines. Never sent to an agent
             # that is not blocked: Esc would interrupt its work.
             steps = [{"op": "keys", "keys": ["esc"]}, {"op": "await_clear"}, {"op": "prompt", "text": text}]
-            in_form = (parse_menu(read_tail(host, pane, 80)) or {}).get("form")
+            menu = parse_menu(read_tail(host, pane, 80))
+            if menu and menu.get("codex"):
+                raise HerdrError("open_question", "Use the question view to answer this Codex prompt.")
+            in_form = (menu or {}).get("form")
             lines = [("Closes the question", "Esc. Nothing is answered or approved. If it is a permission request, this refuses it."),
                      ("Careful", "This question is a step of a form with several questions. Esc cancels the WHOLE form: every answer you already gave to it is thrown away and the agent is told you declined."
                                  if in_form else
@@ -1978,6 +2087,8 @@ def build_plan(body):
             # A numbered menu reads typed characters as keystrokes (a digit picks that option), so words typed at one must never be
             # sent as they are. Fred, 2026-10-10: a sentence sent from the message box picked option 1 of a question.
             menu = parse_menu(read_tail(host, pane, 80))
+            if menu and menu.get("pending"):
+                raise HerdrError("open_question", "Open the queued question before answering. Your message is still here.")
             if menu:
                 free = next((o for o in menu["options"] if o["free"]), None)
                 if not free:
@@ -2024,8 +2135,9 @@ def build_plan(body):
         keys = body.get("keys")
         if not isinstance(keys, list) or not 1 <= len(keys) <= 8:
             raise HerdrError("bad_keys", "1 to 8 keys")
+        opening = keys == ["shift+left"] and a.get("agent") == "codex" and status == "blocked"
         for k in keys:
-            if not (isinstance(k, str) and (k in KEY_NAMED or KEY_CHAR.match(k))):   # str first: a list or a dict cannot even be looked up in a set
+            if not opening and not (isinstance(k, str) and (k in KEY_NAMED or KEY_CHAR.match(k))):   # str first: a list or a dict cannot even be looked up in a set
                 raise HerdrError("bad_keys", f"key {k!r} is not allowed from the phone")
         if status == "working" and keys != ["esc"]:
             raise HerdrError("bad_keys", "the agent is working: the only key allowed is Esc (interrupt)")
@@ -2035,6 +2147,14 @@ def build_plan(body):
             # The same blocked dialog can change question or command body without moving state_change_seq. Remember the screen.
             tail = read_tail(host, pane, 80)
             menu = parse_menu(tail)
+            if menu and menu.get("pending") and not opening:
+                raise HerdrError("open_question", "Open the queued question first.")
+            if menu and menu.get("manual") and "enter" in keys:
+                raise HerdrError("no_menu", "The picker is incomplete. Check the terminal before submitting.")
+            if opening:
+                if not menu or not menu.get("pending"):
+                    raise HerdrError("moved_on", "The queued question changed. Refresh the session.")
+                lines = [("Open question", menu["question"]), ("Action", "Shift+Left opens the picker without answering.")]
             keys_menu, menu_fp = True, _menu_fp(menu, tail)
             if menu and "enter" in keys:
                 cur_opt = next((o for o in menu["options"] if o["idx"] == menu["cur_idx"]), None)
@@ -2144,6 +2264,9 @@ def build_plan(body):
     else:
         raise HerdrError("bad_kind", "kind must be text, keys, choose, multi, model or effort")
 
+    if body.get("revision") and kind in ("choose", "multi", "keys", "text"):
+        if status != "blocked" or not menu or menu_revision(menu) != body["revision"]:
+            raise HerdrError("moved_on", "The question changed. Read it again before answering.")
     plan = {
         "nonce": secrets.token_urlsafe(18), "host": host["id"], "pane": pane, "kind": kind, "steps": steps, "made": time.time(),
         "snap": {"status": status, "seq": a.get("state_change_seq"),

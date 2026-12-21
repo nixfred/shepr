@@ -134,4 +134,58 @@ wm = srv.parse_menu(WRAP_MULTI)
 check("S2-03 multi-select: only the Submit row after the last checkbox counts as action, indices stay exact",
       wm and wm["multi"] and [o["idx"] for o in wm["options"]] == [0, 1] and wm["action"] and wm["action"]["idx"] == 2 and wm["action"]["label"] == "Submit")
 
+pending = """? Which build should we use for
+  the comparison?
+
+  • Current
+  • Previous
+• Queued follow-up inputs
+  ? 1 question
+    shift+← to answer
+
+› Ask Codex to do anything"""
+focused = """  1 of 2
+  Which build should we use for
+  the comparison?
+
+  › 1. Current build
+       with all changes
+    2. Previous
+    3. Other
+
+  enter submit   ⌃] skip   ⇧→ main prompt"""
+m = srv.parse_menu(pending)
+check("queued question needs a separate open step", m and m["pending"] and not m["options"] and m["question"].endswith("the comparison?"))
+check("ordinary output never becomes a queued picker", not srv.parse_menu(pending.split("• Queued")[0]))
+check("stale question before new output is ignored", not srv.parse_menu(pending + "\n" + "activity\n"*20))
+m = srv.parse_menu(focused)
+check("Codex cursor and wrapped question", m and m["question"] == "Which build should we use for the comparison?" and m["cur_idx"] == 0)
+check("wrapped suggestions and custom answer", m and m["options"][0]["label"] == "Current build with all changes" and m["options"][-1]["free"])
+check("partial picker never invents a choice", srv.parse_menu(focused + "\n option 1/13")["manual"])
+check("multi details remain readable", srv.parse_menu(MULTI_ON_OPTION)["options"][0]["detail"] == "First option in the list.")
+check("old menu below a transcript is ignored", not srv.parse_menu(SINGLE + "\noutput"*20))
+typed = "  What should we call it?\n\n  Type your answer\n\n  enter submit   ⌃] skip"
+check("text only picker", srv.parse_menu(typed)["options"][0]["free"])
+host = {"id":"test","machine":None}
+srv.read_tail = lambda *a, **kw: pending
+agent = dict(pane_id="w1:p1", agent_status="working", agent="codex")
+srv.apply_trust(host, agent, fresh=True)
+check("working Codex is waiting without becoming a trust prompt", agent["agent_status"] == "blocked" and "_trust" not in agent)
+srv.need_write_host = lambda hid: host
+srv.get_agent = lambda *a, **kw: agent
+srv.READONLY = False
+body = dict(host="test",pane="w1:p1",kind="keys",keys=["shift+left"])
+preview = srv.build_plan(body)
+check("open never sends an answer", srv.PLANS[preview["nonce"]]["steps"] == [{"op":"keys","keys":["shift+left"]}])
+srv.read_tail = lambda *a, **kw: focused
+def rejected(body):
+    try:
+        srv.build_plan(body)
+    except srv.HerdrError as e:
+        return e.code == "moved_on"
+    return False
+check("no open shortcut once focused", rejected(body))
+check("stale choice cannot prepare on the next question", rejected(dict(body,kind="choose",option=2,revision="old")))
+preview = srv.build_plan(dict(body,kind="choose",option=2,revision=srv.menu_revision(m)))
+check("focused choice plans the right row", srv.PLANS[preview["nonce"]]["steps"][0]["keys"] == ["down","enter"])
 sys.exit(0 if ok else 1)

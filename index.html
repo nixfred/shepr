@@ -82,6 +82,20 @@
     </div>
 
     <nav class="project-tabs" id="detailtabs" aria-label="Project tabs" hidden></nav>
+    <section class="askpanel" id="askpanel" aria-label="Pending question" hidden>
+      <div class="askbar">
+        <strong id="askkind" role="status"></strong>
+        <button type="button" id="asktoggle" aria-controls="askbody">Terminal</button>
+      </div>
+      <div id="askbody">
+        <div id="asklist" tabindex="0" aria-label="Question and answers">
+          <h2 id="asktitle"></h2>
+          <div id="askhint"></div>
+          <div class="opts" id="optrow" hidden></div>
+        </div>
+        <div id="askfoot" hidden></div>
+      </div>
+    </section>
     <!-- Terminal text is DATA: app.js sets textContent, never innerHTML. -->
     <div class="tail selectable" id="tail" role="log" tabindex="0"></div>
 
@@ -90,7 +104,6 @@
     <div class="dock" id="dock">
       <div class="drow qrow" id="qrow" hidden></div>
       <div class="drow stage" id="stage" hidden></div>
-      <div class="drow opts" id="optrow" hidden></div>
       <div class="drow keys" id="keyrow" hidden></div>
       <div class="slashrow" id="slashrow" hidden></div>
       <form class="compose" id="compose" autocomplete="off">

@@ -46,7 +46,7 @@ for (let i = 0; ; i++) {
 }
 
 const code = JSON.parse(execFileSync('python3', [SERVER, 'pair', '--no-wait', '--json'], { env: ENV, encoding: 'utf8' })).code;
-const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', args: ['--no-sandbox'] });
+const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', args: ['--no-sandbox','--disable-gpu'] });
 
 try {
   // ---- WEB-09: malformed hash #%E0%A4%A boots cleanly with zero pageerror
@@ -167,6 +167,71 @@ try {
   }));
   check('WEB-01: rapid session switch loads new session and ignores slow previous response', /pane B text/.test(afterSwitch.tail) && afterSwitch.optsHidden);
   check('WEB-06: currentModel() detects Sonnet·medium from S.tailText', afterSwitch.model && afterSwitch.model.model === 'sonnet' && afterSwitch.model.effort === 'medium');
+
+  // Phone questions must stay usable even when the keyboard takes most of the screen.
+  const menu = {question:'Which changes should we include in the release?', multi:true, current:1,
+    action:{label:'Submit'}, options:[
+      {n:1,label:'Keep the current layout', detail:'Retain the existing navigation and spacing.',checked:false},
+      {n:2,label:'Update the question viewer', detail:'Show the full question and every answer.',checked:true},
+      {n:3,label:'Type something',free:true,checked:false}]};
+  const questionRoute = route => route.fulfill({json:{text:'terminal context',menu,
+    agent:{host:'hub',pane:'w1:p1',agent:'claude',status:'blocked',seq:4}}});
+  await page.route('**/api/pane*', questionRoute);
+  await page.click('#dprev');
+  await page.waitForSelector('#optrow .tog');
+  for (const [width,height] of [[440,540],[320,568],[320,315]]) {
+    await page.setViewportSize({width,height});
+    await page.waitForTimeout(350);
+    const fits = await page.evaluate(() => {
+      const onScreen = id => { const r=document.querySelector(id).getBoundingClientRect();
+        return r.height>0 && r.top>=0 && r.right<=innerWidth+1 && r.bottom<=innerHeight+1; };
+      const list=document.querySelector('#asklist');
+      return onScreen('#asktitle') && onScreen('#asktoggle') && onScreen('#askfoot button') &&
+        list.clientHeight>65 && list.scrollWidth<=list.clientWidth && document.documentElement.scrollHeight<=innerHeight+1;
+    });
+    check('Question, terminal switch and review fit '+width+'x'+height, fits);
+    if (process.env.SHEPR_SHOTS) await page.screenshot({path:path.join(process.env.SHEPR_SHOTS,'ask-'+height+'.png'),scale:'css'});
+  }
+  await page.click('#optrow .tog');
+  check('Checks stay local until review',await page.locator('#optrow [aria-pressed=true]').count()===2 && await page.isHidden('#sheet'));
+  await page.click('#optrow .free');
+  await page.fill('#typebox','A new answer');
+  await page.waitForTimeout(420);
+  check('Writing a custom answer keeps Done visible', await page.$eval('#sheet .go',b=>b.getBoundingClientRect().bottom<=innerHeight+1));
+  if (process.env.SHEPR_SHOTS) await page.screenshot({path:path.join(process.env.SHEPR_SHOTS,'typing.png'),scale:'css'});
+  await page.click('#sheet .go');
+  await page.click('#asktoggle');
+  await page.fill('#msg','Keep my draft');
+  check('Question still reachable with keyboard and draft',await page.isVisible('#asktoggle'));
+  await page.click('#asktoggle');
+  check('Switching views preserves ticks, custom words and draft', await page.locator('#optrow .on').count()===3 &&
+    (await page.textContent('#optrow')).includes('A new answer') && await page.inputValue('#msg')==='Keep my draft');
+  const requests = [];
+  await page.route('**/api/send/prepare',route=>{
+    const body = route.request().postDataJSON();
+    requests.push(body);
+    return route.fulfill({json:{target:body,lines:[{k:'Question',v:menu.question}]}});
+  });
+  Object.assign(menu,{question:'Which build?',multi:false,pending:true,revision:'queued',options:[]});
+  await page.evaluate(()=>document.querySelector('#drefresh').click());
+  await page.click('#askfoot .askprimary');
+  await page.waitForSelector('#sheet .go');
+  check('Opening only previews the shortcut',requests.length===1 && requests[0].keys.join()==='shift+left' && requests[0].revision==='queued');
+  await page.click('#sheet .btns button:first-child');
+  Object.assign(menu,{pending:false,revision:'focused',options:[{n:1,label:'Current build'},{n:2,label:'Other',free:true}]});
+  await page.evaluate(()=>document.querySelector('#drefresh').click());
+  await page.click('#optrow .free');
+  await page.fill('#typebox','Previous version');
+  await page.click('#sheet .go');
+  await page.waitForSelector('.plan-review');
+  check('Custom answer gets a separate review on the focused revision',requests.length===2 &&
+    requests[1].option===2 && requests[1].revision==='focused' && requests[1].text==='Previous version');
+  await page.click('#sheet .btns button:first-child');
+  await page.unroute('**/api/send/prepare');
+  await page.setViewportSize({width:390,height:844});
+  await page.unroute('**/api/pane*', questionRoute);
+  await page.click('#dnext');
+  await page.waitForSelector('#askpanel',{state:'hidden'});
 
   // Switch to read-only tmux pane whose /api/pane returns 502: compose MUST stay hidden
   await page.click('#dnext');
@@ -316,10 +381,11 @@ try {
   let selectDelayMs = 0;
   let sendPrepareCount = 0;
   const selectDirs = [];
+  let carMode = {};
   const makeCar = (idx) => ({
     enabled: true, relay_connected: true, active: true, car_online: true, expires: Date.now() + 3600000,
     pane: panes[idx].pane, label: panes[idx].label, project: panes[idx].project, status: 'idle',
-    host: 'hub', count: panes.length, needs_input: false, multi: false, question: null,
+    host: 'hub', count: panes.length, needs_input: false, multi: false, question: null, ...carMode,
   });
   await page.route('**/api/car/select', async (route) => {
     const body = JSON.parse(route.request().postData() || '{}');
@@ -428,12 +494,9 @@ try {
     coreCmdPayloads.push(body);
     return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true, accepted: true, status: 'thinking' }) });
   });
-  await page.evaluate(() => {
-    window.shepr.S.q.car = Object.assign({}, window.shepr.S.q.car, {
-      screen: 'core', screen_label: 'CoreDash', core_view: 'Proxmox', car_online: true, active: true,
-    });
-    window.shepr.paintMain();
-  });
+  carMode = {screen:'core', screen_label:'CoreDash', core_view:'Proxmox'};
+  await page.evaluate(() => window.shepr.pollCarStatus());
+  await page.waitForSelector('#talksend.core');
   const coreUi = await page.evaluate(() => ({
     stat: document.getElementById('talkstat')?.textContent || '',
     send: document.getElementById('talksend')?.textContent || '',
@@ -453,17 +516,19 @@ try {
   check('TALK-CORE-02: horizontal swipe is suppressed while car screen is in Core mode', selectDirs.length === beforeCoreSwipe);
 
   // Sending a command in Core mode routes to /api/car/core-command (never /api/send/prepare) and flashes checkmark
-  await page.evaluate(() => {
-    window.shepr.S.talkDraft = 'Why is Proxmox yellow?';
-    document.getElementById('talkbox').value = 'Why is Proxmox yellow?';
-  });
+  await page.fill('#talkbox','Why is Proxmox yellow?');
   await page.click('#talksend');
-  await page.waitForFunction(() => (document.getElementById('talksend')?.textContent || '').includes('✓ CoreDash'), null, { timeout: 5000 });
+  await page.waitForFunction(() => document.querySelector('#talksend').textContent.includes('✓ CoreDash'), null,
+    {timeout:5000}).catch(async e => {
+      console.error(coreCmdPayloads,errs,await page.evaluate(()=>[window.shepr.S.q.car,document.querySelector('#talksend').textContent,window.shepr.S.talkDraft]));
+      throw e;
+    });
   const boxCleared = await page.evaluate(() => document.getElementById('talkbox').value === '');
   check('TALK-CORE-03: SEND in Core mode posts to /api/car/core-command with active_panel and clears box',
         coreCmdPayloads.length === 1 && coreCmdPayloads[0].text === 'Why is Proxmox yellow?'
         && coreCmdPayloads[0].active_panel === 'Proxmox' && boxCleared && sendPrepareCount === 0);
 
+  carMode = {};
   // Flipping back to panes auto-switches Talk right back to SEND -> Shepr
   await page.evaluate(() => {
     window.shepr.S.talkFlash = ''; window.shepr.S.talkFlashUntil = 0;
@@ -480,6 +545,14 @@ try {
   check('TALK-CORE-04: flipping back to panes auto-restores SEND -> Shepr and stepper controls',
         backUi.send.includes('SEND → Shepr') && !backUi.hasCoreClass && !backUi.prevHidden);
 
+  carMode = {status:'blocked',needs_input:true,question:'Which version?'};
+  await page.setViewportSize({width:320,height:315});
+  await page.evaluate(() => window.shepr.pollCarStatus());
+  await page.fill('#talkbox','Still writing');
+  await page.click('#talkQuestion');
+  check('Answer opens the right session without sending the Talk draft',sendPrepareCount===0 &&
+    await page.evaluate(()=>window.shepr.S.cur?.pane==='w1:p1' && window.shepr.S.cur.host==='hub' &&
+      window.shepr.S.talkDraft==='Still writing'));
   // Clean up test draft & routes
   await page.evaluate(() => { window.shepr.S.talkDraft = ''; document.getElementById('talkbox').value = ''; });
   await page.unroute('**/api/car/core-command');

@@ -237,11 +237,6 @@ button{font:inherit;color:inherit}
 .drow button{flex:1 1 0;min-width:0;min-height:44px;padding:0 6px;border-radius:10px;border:1px solid var(--line);
   background:var(--card);color:var(--txt);font-weight:700;font-size:17px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .drow button:active{background:#14202f}
-.drow.opts button{color:var(--accent)}
-.drow.opts button.cur{border-color:var(--accent)}
-.drow.opts button.appr{color:var(--warn)}
-.drow.opts button.tog.on{background:rgba(0,240,255,.16);border-color:var(--accent);color:#fff}
-.drow.opts button.tog-go{flex:1.8 1 0;background:var(--accent);border-color:var(--accent);color:#04141a}
 .compose{display:flex;gap:8px;align-items:flex-end}
 .compose textarea{flex:1 1 auto;min-width:0;resize:none;min-height:44px;padding:10px 12px;
   border-radius:12px;border:1px solid var(--line);background:var(--bg);color:#fff;
@@ -618,9 +613,6 @@ button{font:inherit;color:inherit}
 /* your own words for a Type something row */
 .typebox{width:100%;min-height:104px;padding:12px;margin:6px 0 4px;border-radius:12px;border:1px solid var(--line);background:var(--bg);color:#fff;font:18px/1.4 -apple-system,Helvetica,Arial,sans-serif;resize:none}
 .typebox:focus{outline:none;border-color:var(--accent)}
-.drow.opts button.free{color:var(--warn);border-color:rgba(255,176,0,.5)}
-.drow.opts button.free.cur{border-color:var(--warn)}
-.drow.opts button.tog.free.on{background:rgba(255,176,0,.16);border-color:var(--warn);color:#fff}
 
 /* what a row is waiting on, and the count that takes you there */
 .item .sub.ask{color:#e8c46a}
@@ -1007,7 +999,7 @@ body.tight .talkauq{padding:0;border:0;background:none;box-shadow:none}
 body.tight .auq-h{display:none}
 body.tight #detailtabs{padding-block:2px}
 body.tight.on-talk:has(#talktabs:not([hidden])):has(.auq-on) #app>.tabs{display:none}
-body.tight .dock:has(#msg:focus) :is(.keys,.opts,.qrow){display:none}
+body.tight .dock:has(#msg:focus) :is(.keys,.qrow){display:none}
 body.tight .drow button{min-height:36px}
 @media(max-width:360px){
   .talkhead{gap:4px}
@@ -1019,3 +1011,49 @@ body.tight .drow button{min-height:36px}
 }
 .carcode{font:900 44px/1.1 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:10px;text-align:center;color:var(--warn);
   background:var(--bg);border:1px solid #4d3a0f;border-radius:12px;padding:14px 12px 14px 22px;margin:8px 0 10px}
+
+/* The question shares the terminal's space. Only its answer list scrolls. */
+.askpanel{display:flex;flex-direction:column;min-height:0;background:var(--bg)}
+.askbar{display:flex;align-items:center;justify-content:space-between;gap:6px;flex:none;
+  padding:3px 12px;background:#211a0c;color:#ffc553;border-block:1px solid #614418}
+.askbar strong{font-size:14px;line-height:1.15}
+.askbar button{min-height:44px;border:1px solid #73551e;color:#ffe5a6;background:#30240e;border-radius:10px;
+  padding:0 12px;font-size:14px;font-weight:700;white-space:nowrap}
+.reading-ask .askpanel,#askbody{flex:1 1 0;min-height:0;display:flex;flex-direction:column}
+.reading-ask :is(.tail,.keys,.slashrow,.qrow){display:none}
+#asklist{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;padding:14px 12px;overflow-wrap:anywhere}
+#asktitle{font:700 20px/1.3 -apple-system,Helvetica,Arial,sans-serif;color:white;letter-spacing:-.25px;margin:0}
+#askhint{font-size:14px;line-height:1.35;color:#aabbd0;margin:6px 0 12px}
+#optrow{display:grid;grid-template-columns:minmax(0,1fr);gap:8px}
+#optrow button{display:flex;align-items:center;gap:12px;min-height:54px;min-width:0;padding:11px;
+  border-radius:12px;border:1px solid #2c4058;background:var(--card);color:#f1f6ff;text-align:left}
+#optrow button.cur{border-color:#428197}
+#optrow button.on{background:#07282d;border-color:var(--accent)}
+#optrow button.appr{border-left:4px solid var(--warn)}
+#optrow button:active{background:#153348}
+.choice-copy{min-width:0;overflow-wrap:anywhere;white-space:normal}
+.choice-name{font-size:17px;font-weight:650;line-height:1.3}
+.choice-detail{display:block;color:#afc0d3;font-size:15px;line-height:1.35;margin-top:3px}
+.choice-mark{flex:none;min-width:32px;text-align:center;padding:6px;border-radius:9px;font-size:16px;
+  font-weight:750;background:#102d38;color:var(--accent)}
+.on .choice-mark{color:#07151b;background:var(--accent)}
+#askfoot{flex:none;padding:6px 12px;border-top:1px solid var(--line)}
+#askfoot button{width:100%;min-height:46px;border-radius:10px;border:0;background:var(--accent);color:#04141a;font-size:17px;font-weight:750}
+.plan-review{min-height:0;overflow:auto;overscroll-behavior:contain;overflow-wrap:anywhere}
+.plan-review .kv{max-height:none;overflow:visible}
+.plan-review+.btns,.answer-sheet>.btns{flex:none}
+.sheet .answer-sheet .sub{min-height:0;max-height:20vh;overflow:auto;overflow-wrap:anywhere;margin:4px 0;color:#cbd8e8}
+.answer-sheet .typebox{min-height:52px;flex:1 1 104px;max-height:150px}
+body.compact .askbar{padding-block:1px}
+body.compact #asklist{padding:8px 10px}
+body.compact #asktitle{font-size:18px}
+body.compact #askhint{margin:3px 0 7px}
+body.compact #optrow button{min-height:46px;padding:7px 9px;gap:9px}
+body.compact .reading-ask .navrow{display:none}
+.reading-ask .dock{display:none}
+.reading-ask #askfoot{padding-bottom:calc(5px + var(--bottom))}
+body.tight .sheet{max-height:96%;padding:8px 12px calc(8px + var(--bottom))}
+body.tight .answer-sheet .typebox{flex-basis:68px}
+body.tight .detail:has(#msg:focus):has(.askpanel:not([hidden])) .navrow{display:none}
+.talk-question{flex:1;min-width:0;min-height:44px;font-size:14px;font-weight:800;border-radius:10px;
+  background:var(--warn);color:#190f00;border:0;padding:0 4px}

@@ -1,6 +1,12 @@
 Shepr change log. Newest first.
 Every outside contribution is listed with the contributor's GitHub profile and, when one could be verified, their X profile.
 
+2026-12-21  app and server  v74: Phone question reader
+  - Waiting sessions show the question, full answer labels and descriptions. Switch to Terminal
+    to see context without abandoning the form. Talk has an Answer button for the selected pane.
+  - Review selections or a written answer above the keyboard. Changes to the question invalidate old choices.
+  - Queued Codex questions have a separate Open step. Opening never submits an answer.
+
 2026-12-17  app  v73: Codex car view
   - With the optional car bridge, choose Codex in Talk's Core shortcuts. This view is read-only.
     Shepr keeps drafts for their original targets. Reply or approve from Codex in the ChatGPT mobile app.

@@ -323,12 +323,12 @@ const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', arg
       await page.waitForSelector('#detail:not([hidden])'); await page.waitForSelector('#optrow .tog', { timeout: 8000 });
       const labels = await page.$$eval('#optrow button', (n) => n.map((x) => x.textContent.trim()));
       console.log('   multi buttons:', JSON.stringify(labels));
-      check('multi: four tick buttons, a pencil for your own words, and a Submit button', labels.length === 6 && labels[4] === '\u270e' && /^Submit/.test(labels[5]));
-      check('multi: the option already ticked on screen starts ticked', (await page.$$eval('#optrow .tog.on', (n) => n.map((x) => x.textContent.trim()))).join() === '\u2713 2');
+      check('multi: four tick buttons, a pencil for your own words, and a Submit button', labels.length === 5 && labels[4].includes('Write an answer') && await page.isVisible('#askfoot .tog-go'));
+      check('multi: the option already ticked on screen starts ticked', (await page.$$eval('#optrow .tog.on .choice-mark', (n) => n.map((x) => x.textContent.trim()))).join() === '\u2713 2');
       await page.click('#optrow .tog:nth-child(1)'); await page.click('#optrow .tog:nth-child(3)');
       check('multi: tapping ticks on the phone and sends nothing', (await page.$$eval('#optrow .tog.on', (n) => n.length)) === 3 && (await page.locator('#sheet:not([hidden])').count()) === 0);
       await page.screenshot({ path: `${OUT}/m1-multi.png` });
-      await page.click('#optrow .tog-go');
+      await page.click('#askfoot .tog-go');
       await page.waitForSelector('#sheet:not([hidden]) .kv');
       const kv = await page.textContent('#sheet .kv');
       console.log('   multi plan:', kv.replace(/\s+/g, ' ').trim());
@@ -1397,7 +1397,7 @@ const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', arg
     await tap(page, `.item[data-key="${key}"]`); await page.waitForSelector('#optrow button.free', { timeout: 8000 });
     const labels = await page.$$eval('#optrow button', (b) => b.map((x) => x.textContent.trim()));
     console.log('   typing-row buttons:', JSON.stringify(labels));
-    check('type: the typing row is a pencil button, not a number that would press Enter and decline the question', labels.length === 4 && /^✎ 3$/.test(labels[2]) && labels[0] === '1' && labels[1] === '2');
+    check('type: the typing row is a pencil button, not a number that would press Enter and decline the question', labels.length === 4 && labels[2].includes('Write an answer') && labels[0].includes('Alpha') && labels[1].includes('Bravo'));
     await page.screenshot({ path: `${OUT}/y1-type-button.png` });
     await page.click('#optrow button.free'); await page.waitForSelector('#sheet:not([hidden]) #typebox');
     check('type: it opens a sheet for your words, and Review stays off until there are some', await page.$eval('#sheet .btns .go', (b) => b.disabled));
@@ -1424,11 +1424,11 @@ const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', arg
     await page.click('#dback').catch(() => {}); await tap(page, '.tab[data-view=waiting]'); await page.waitForTimeout(300);
     await tap(page, `.item[data-key="${mk2}"]`); await page.waitForSelector('#optrow .tog');
     const ml = await page.$$eval('#optrow button', (b) => b.map((x) => x.textContent.trim()));
-    check('type: a tick-several question gets a pencil beside the ticks, before Submit', ml.length === 6 && ml[4] === '✎' && /^Submit/.test(ml[5]));
+    check('type: a tick-several question gets a pencil beside the ticks, before Submit', ml.length === 5 && ml[4].includes('Write an answer') && await page.isVisible('#askfoot .tog-go'));
     await page.click('#optrow button.free'); await page.waitForSelector('#typebox'); await page.fill('#typebox', 'my own words'); await page.click('#sheet .btns .go');
     await page.waitForFunction(() => /✎ ✓/.test(document.getElementById('optrow').textContent), null, { timeout: 4000 });
     check('type: once written, the pencil shows a tick and nothing is sent yet', true);
-    await page.click('#optrow .tog-go'); await page.waitForSelector('#sheet:not([hidden]) .kv');
+    await page.click('#askfoot .tog-go'); await page.waitForSelector('#sheet:not([hidden]) .kv');
     const mkv = await page.textContent('#sheet .kv');
     check('type: Submit shows your words on the confirm sheet along with the ticks and the keys', /Types/.test(mkv) && /my own words/.test(mkv) && /Submit/.test(mkv));
     await page.click('#sheet .btns button:first-child');

@@ -8,7 +8,7 @@
      3. No timer, retry or "auto" anything ever sends. A failed send is reported, never repeated.
      4. The private key never leaves the phone: it is generated non-extractable and only signs. */
 'use strict';
-const BUILD = 'v73';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
+const BUILD = 'v74';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
 
 // ---------------------------------------------------------------------------
 // 1. Service worker. Without this, a dead tailnet shows Safari's error page and
@@ -2008,17 +2008,20 @@ function openWake() {
 const HOST_KINDS = ['host_enable', 'host_disable', 'host_add', 'device_revoke'];
 function showPlan(plan) {
   const t = plan.target;
+  const opening = plan.openQuestion;
   const isHost = HOST_KINDS.indexOf(plan.kind) >= 0;
   const isWake = plan.kind === 'wake', isStart = plan.kind === 'start', isNew = plan.kind === 'new_project', isOpen = plan.kind === 'open_folder';
   const box = el('div');
-  box.append(el('h3', null, plan.approves ? 'This approves it. Send?' : isWake ? 'Wake these sessions?' : isStart ? 'Wake this project?' : isNew ? 'Start this new project?' : isOpen ? 'Open this project?' : isHost ? 'Make this change?' : 'Send this?'),
+  box.append(el('h3', null, opening ? 'Open this question?' : plan.approves ? 'This approves it. Send?' : isWake ? 'Wake these sessions?' : isStart ? 'Wake this project?' : isNew ? 'Start this new project?' : isOpen ? 'Open this project?' : isHost ? 'Make this change?' : 'Send this?'),
              el('div', 'sub', [t.host, t.title, t.pane].filter(Boolean).join(' · ') + (t.status ? ' · ' + (STATE_LABEL[t.status] || t.status) : '')));
   if (plan.approves) box.append(el('div', 'warnbox', 'The option you picked reads like an approval. Check it is what you mean.'));
   if (plan.risk) { const rb = el('div', 'warnbox risk', 'What it allows looks like: ' + shortWhat(plan.risk.what).toUpperCase() + '. Read the command before you send.'); rb.id = 'planrisk'; box.append(rb); }
   const kv = el('div', 'kv selectable');
   plan.lines.forEach((l) => { kv.append(el('div', 'k', l.k), el('div', 'v', l.v)); });
-  box.append(kv);
-  const go = btn(isWake ? 'Wake them' : isStart ? 'Start it' : isNew ? 'Create it' : isOpen ? 'Open it' : isHost ? 'Do it' : 'Send', 'go' + (plan.approves ? ' appr' : ''), () => commit(plan, go));
+  const review = el('div', 'plan-review');
+  while (box.children.length > 1) review.append(box.children[1]);
+  review.append(kv); box.append(review);
+  const go = btn(opening ? 'Open' : isWake ? 'Wake them' : isStart ? 'Start it' : isNew ? 'Create it' : isOpen ? 'Open it' : isHost ? 'Do it' : 'Send', 'go' + (plan.approves ? ' appr' : ''), () => commit(plan, go));
   // WHY: the sheet appears under the thumb that just tapped Send in the dock. A short dead time
   // stops a double-tap or a late touch from confirming something nobody has read yet.
   go.disabled = true;
@@ -2058,7 +2061,9 @@ function commit(plan, goBtn) {
       notify('Done.', false); loadHosts(); fetchQueue(true);
       return;
     }
-    S.selSig = null; S.freeText = '';   // the next tick-several question starts from what is on screen
+    if (S.cur && S.cur.host + '|' + S.cur.pane === sentTo && ['choose','multi'].includes(plan.kind)) {
+      S.selSig = null; S.freeText = ''; askRender = '';
+    }
     // The answer can arrive after you moved to another session: only clear the draft of the one it was for.
     const fromBox = (plan.kind === 'text' && !plan.from_talk) || plan.from_box === true;   // words typed in the box that went in as an answer are used up too (never wipe detail draft on Talk sends)
     const clearDraft = fromBox && sentTo && drafts.get(sentTo) === beforeSend;
@@ -2069,7 +2074,8 @@ function commit(plan, goBtn) {
     }
     if (plan.from_talk && plan.kind === 'text') finishTalkDraft(plan.talkDraft, plan.talk_label || plan.target.pane);
     if (plan.kind === 'text') noteSlashUse(plan.target.host, S.lastText);
-    notify('Sent to ' + (plan.target.title || plan.target.pane), false);
+    notify(plan.openQuestion ? 'Opening question…' : 'Sent to ' + (plan.target.title || plan.target.pane), false);
+    setTimeout(() => loadTail(true), 450);
     setTimeout(loadTail, 1400);
     fetchQueue(true);
   }).catch((e) => {
@@ -2093,6 +2099,7 @@ function prepare(body) {
   if (pendingDraft) delete b.talkDraft;
   post('api/send/prepare', b).then((p) => {
     p.kind = p.kind || body.kind;
+    p.openQuestion = body.kind === 'keys' && body.keys?.[0] === 'shift+left';
     if (body.from_talk) { p.from_talk = true; p.talkDraft = pendingDraft; }
     if (body.talk_label) p.talk_label = body.talk_label;
     showPlan(p);
@@ -2656,27 +2663,95 @@ $('tail').addEventListener('scroll', () => {
 const KEYS = [['↑', 'up'], ['↓', 'down'], ['⏎', 'enter'], ['Esc', 'esc'], ['Tab', 'tab'], ['␣', 'space']];
 const KEYNAME = {}; KEYS.forEach((k) => { KEYNAME[k[1]] = k[0]; });
 
+// The live terminal keeps updating underneath. Collapsing the card never sends Esc.
+let askId = '', askCollapsed = false, askRender = '';
+function questionMode() {
+  const open = !$('askpanel').hidden && !askCollapsed;
+  $('askbody').hidden = !open;
+  $('asktoggle').textContent = open ? 'Terminal' : 'View question';
+  $('asktoggle').setAttribute('aria-expanded', String(open));
+  $('detail').classList.toggle('reading-ask', open);
+  if (!open && S.stick) $('tail').scrollTop = $('tail').scrollHeight;
+}
+$('asktoggle').addEventListener('click', () => {
+  askCollapsed = !askCollapsed;
+  questionMode();
+});
+function choiceLabel(b, o, mark) {
+  b.replaceChildren(el('span', 'choice-mark', mark));
+  const copy = el('span', 'choice-copy');
+  copy.append(el('span', 'choice-name', o.free ? 'Write an answer' : o.label));
+  if (o.detail) copy.append(el('span', 'choice-detail', o.detail));
+  b.append(copy);
+}
+function paintQuestion(m, target, ro, st) {
+  const opt = $('optrow'), panel = $('askpanel'), foot = $('askfoot');
+  const waiting = !ro && st === 'blocked';
+  const id = waiting ? JSON.stringify([target, m?.question, m?.pending, m?.options.map(o => [o.n, o.label, o.detail])]) : '';
+  const changed = id !== askId;
+  if (changed) {
+    askId = id;
+    askCollapsed = !m || !!m.manual || document.activeElement === $('msg');
+    S.selSig = null;
+    S.freeText = '';
+    S.keybuf = [];
+    paintStage();
+  }
+  panel.hidden = !waiting;
+  const sig = JSON.stringify([id, m, S.sel ? Array.from(S.sel) : [], S.freeText]);
+  if (sig === askRender) return;
+  const list = $('asklist'), offset = changed ? 0 : list.scrollTop;
+  const focused = opt.contains(document.activeElement) ? Array.from(opt.children).indexOf(document.activeElement) : -1;
+  opt.replaceChildren(); foot.replaceChildren(); foot.hidden = true;
+  opt.hidden = !waiting || !m?.options.length;
+  $('askkind').textContent = m?.pending ? 'Queued question' : m?.multi ? 'Select all that apply' :
+    m?.form ? 'Question in a form' : m?.risk ? 'Approval required' : 'Question waiting';
+  $('asktitle').textContent = m?.question || 'Check the terminal prompt';
+  $('askhint').textContent = m?.pending ? 'Open the picker to see the current choices. This does not answer.' :
+    !m || m.manual ? 'The full choices are not visible. Check the terminal or refresh before answering.' :
+    m.risk ? 'Review the command in Terminal before approving.' :
+    m.multi ? m.options.length + ' choices · Tap to select or clear.' : 'Tap an answer to review it.';
+  if (waiting && m?.pending) {
+    foot.hidden = false;
+    foot.append(btn('Open question', 'askprimary', () => prepare({...target, revision:m.revision, kind:'keys', keys:['shift+left']})));
+  } else if (waiting && (!m || m.manual)) {
+    foot.hidden = false;
+    foot.append(btn('Refresh question', 'askprimary', () => loadTail(true)));
+  }
+  if (!opt.hidden) {
+    const curTarget = {...target, revision:m.revision};
+    if (m.multi) paintMulti(opt, m, curTarget);
+    else m.options.forEach((o) => {
+      const b = btn('', (o.n === m.current ? 'cur ' : '') + (o.free ? 'free' : o.approves ? 'appr' : ''), () => {
+        const pick = {...curTarget, kind:'choose', option:o.n};
+        if (o.free) openTypeSheet({title:'Your answer', sub:m.question || o.label, cta:'Review',
+          initial:S.freeText, onDone:text => {
+            if (askId !== id) { notify('Question changed. Check the session.', true); return; }
+            S.freeText = text;
+            prepare({...pick, text});
+          }});
+        else prepare(pick);
+      });
+      choiceLabel(b, o, o.free ? '✎' : String(o.n));
+      opt.append(b);
+    });
+  }
+  askRender = JSON.stringify([id, m, S.sel ? Array.from(S.sel) : [], S.freeText]);
+  questionMode();
+  if (!changed && focused >= 0) opt.children[focused]?.focus({preventScroll:true});
+  list.scrollTop = offset;
+}
+
 function paintDock() {
   const st = S.agent ? S.agent.status : null;
-  const opt = $('optrow'), key = $('keyrow');
-  opt.textContent = ''; key.textContent = '';
+  const key = $('keyrow');
+  key.textContent = '';
   const curRow = S.cur ? byKey(S.cur.host + '|' + S.cur.pane) : null;
   const ro = !!((S.agent && S.agent.readonly) || (curRow && curRow.readonly));   // a tmux pane: Shepr shows its text and sends nothing, so nothing that sends is drawn
   $('compose').hidden = ro;
   const m = S.menu;
-  opt.hidden = ro || !(st === 'blocked' && m && m.options.length);
   const curTarget = S.cur ? { host: S.cur.host, pane: S.cur.pane } : null;
-  if (!opt.hidden) {
-    if (m.multi) paintMulti(opt, m, curTarget);
-    else m.options.forEach((o) => {
-      // "Type something" is a text field: pressing Enter on it with nothing typed DECLINES the question, so it is never a plain pick.
-      const b = o.free
-        ? btn('\u270e ' + o.n, (o.n === m.current ? 'cur ' : '') + 'free', () => openTypeSheet({ title: 'Type your own answer', sub: o.n + '. ' + o.label + ' (your words go into that row, then Enter)', cta: 'Review', onDone: (text) => prepare(Object.assign({ kind: 'choose', option: o.n, text }, curTarget || {})) }))
-        : btn(String(o.n), (o.n === m.current ? 'cur ' : '') + (o.approves ? 'appr' : ''), () => prepare(Object.assign({ kind: 'choose', option: o.n }, curTarget || {})));
-      b.setAttribute('aria-label', o.free ? 'Type your own answer' : 'Pick option ' + o.n + ': ' + o.label);
-      opt.append(b);
-    });
-  }
+  paintQuestion(m, curTarget, ro, st);
   key.hidden = ro || !(st === 'blocked' || st === 'working');
   if (!key.hidden) {
     (st === 'working' ? [KEYS[3]] : KEYS).forEach((k) => key.append(btn(k[0], '', () => stageKey(k[1]))));
@@ -2686,46 +2761,53 @@ function paintDock() {
   q.hidden = ro || !(S.queued && S.agent && S.agent.agent === 'claude' && S.q && S.q.writes);
   if (!q.hidden) q.append(el('span', 'qtxt', 'A message is queued behind the current work.'), btn('Send now', 'qgo', () => prepare(Object.assign({ kind: 'sendnow' }, curTarget || {}))));
   // Short on purpose: the box is narrow now (the / button), and a placeholder that wraps makes the box grow.
-  const ph = st === 'blocked' ? (m && m.options.length ? (m.options.some((o) => o.free) ? 'Your own answer (goes in the \u270e row)' : (m.form ? 'Tap an option. Words here cancel the form' : 'Tap an option, or write to skip it')) : 'Answer, sent with \u23ce')
-           : st === 'working' ? 'Queue a message'
-           : 'Message ' + (S.agent ? agentName(S.agent.agent) : '');
-  $('msg').placeholder = ph;
-  $('send').disabled = !S.agent;
+  $('msg').placeholder = m?.pending ? 'Open question first' : st === 'blocked' ?
+    (m?.options.some(o => o.free) ? 'Your answer' : 'Message') :
+    st === 'working' ? 'Queue a message' : 'Message ' + (S.agent ? agentName(S.agent.agent) : '');
+  $('send').disabled = !S.agent || !!m?.pending;
   paintSlash();
 }
 
 // A "tick all that apply" question. Tapping a number only changes the buttons on your phone; nothing is sent until
 // Submit / Next, which shows exactly what will be ticked and pressed and waits for you to confirm.
 function paintMulti(opt, m, curTarget) {
+  const id = askId;
   const tog = m.options.filter((o) => o.checked !== null && !o.free && o.n <= 9);
   // Key on the question + option labels/state rather than state_change_seq so a seq-only bump never wipes local ticks.
   const sig = JSON.stringify([m.question || '', m.options.map((o) => [o.n, o.label, o.checked])]);
   if (S.selSig !== sig) { S.selSig = sig; S.freeText = ''; S.sel = new Set(tog.filter((o) => o.checked).map((o) => o.n)); }
   tog.forEach((o) => {
     const on = S.sel.has(o.n);
-    const b = btn((on ? '\u2713 ' : '') + o.n, 'tog' + (on ? ' on' : ''), () => {
+    const b = btn('', 'tog' + (on ? ' on' : ''), () => {
       if (S.sel.has(o.n)) S.sel.delete(o.n); else S.sel.add(o.n);
       paintDock();
     });
+    choiceLabel(b, o, on ? '✓ ' + o.n : String(o.n));
     b.setAttribute('aria-pressed', on ? 'true' : 'false');
     b.setAttribute('aria-label', (on ? 'Ticked' : 'Not ticked') + ', option ' + o.n + ': ' + o.label);
     opt.append(b);
   });
   const free = m.options.find((o) => o.free);
   if (free) {
-    const fb = btn(S.freeText ? '\u270e \u2713' : '\u270e', 'tog free' + (S.freeText ? ' on' : ''), () => openTypeSheet({ title: 'Type your own answer', sub: 'It is typed into the "' + free.label + '" row, which ticks it. Nothing is sent until you press ' + m.action.label + '.', initial: S.freeText, cta: 'Done',
-      onDone: (text) => { S.freeText = text; closeSheet(); paintDock(); notify('Your words will be typed when you press ' + m.action.label + '.', false); } }));
+    const fb = btn('', 'tog free' + (S.freeText ? ' on' : ''), () => openTypeSheet({ title: 'Type your own answer', sub: m.question || free.label, initial: S.freeText, cta: 'Done',
+      onDone: (text) => {
+        if (askId !== id) { notify('Question changed. Check the session.', true); return; }
+        S.freeText = text; closeSheet(); paintDock();
+      } }));
     fb.setAttribute('aria-label', 'Type your own answer' + (S.freeText ? ' (written)' : ''));
+    choiceLabel(fb, {...free, detail:S.freeText}, S.freeText ? '✎ ✓' : '✎');
     opt.append(fb);
   }
-  const go = btn(m.action.label + '\u2026', 'tog-go', () => prepare(Object.assign({ kind: 'multi', picks: Array.from(S.sel).sort((a, b) => a - b), advance: true, text: S.freeText || undefined }, curTarget || {})));
-  go.setAttribute('aria-label', m.action.label + ' with ' + S.sel.size + ' ticked');
-  opt.append(go);
+  const go = btn('', 'tog-go', () => prepare(Object.assign({ kind: 'multi', picks: Array.from(S.sel).sort((a, b) => a - b), advance: true, text: S.freeText || undefined }, curTarget || {})));
+  const count = S.sel.size + (S.freeText ? 1 : 0);
+  go.textContent = 'Review answers (' + count + ')';
+  $('askfoot').hidden = false;
+  $('askfoot').append(go);
 }
 
 // ---- your own words for a "Type something" row: one line, written here, sent only after the confirm sheet
 function openTypeSheet(o) {
-  const box = el('div');
+  const box = el('div', 'answer-sheet');
   box.append(el('h3', null, o.title), el('div', 'sub', o.sub));
   const ta = el('textarea', 'typebox'); ta.id = 'typebox'; ta.rows = 4; ta.maxLength = 1000; ta.placeholder = 'Your own words'; ta.value = o.initial || '';
   ta.autocomplete = 'off'; ta.spellcheck = true;
@@ -2734,9 +2816,10 @@ function openTypeSheet(o) {
   const upd = () => { go.disabled = !one(); };
   ta.addEventListener('input', upd);
   const row = el('div', 'btns'); row.append(btn('Cancel', '', closeSheet), go);
-  box.append(ta, el('div', 'dim', 'One line. It is shown to you again before anything is typed.'), row);
+  ta.setAttribute('aria-label', 'Your answer');
+  box.append(ta, row);
   openSheet(box); upd();
-  setTimeout(() => ta.focus(), 60);
+  ta.focus();
 }
 
 // ---- photos and files: resize on the phone, upload to the host, and put the saved path in the message box.
@@ -2940,7 +3023,10 @@ $('msg').addEventListener('input', () => { if (S.cur) drafts.put(S.cur.host + '|
 $('compose').addEventListener('submit', (e) => {
   e.preventDefault();
   const text = $('msg').value.trim();
-  if (text) prepare({ kind: 'text', text });
+  if (!text) return;
+  if (S.menu?.multi && S.menu.options.some(o => o.free) && S.sel) {
+    prepare({kind:'multi', picks:Array.from(S.sel), advance:true, text, from_box:true, revision:S.menu.revision});
+  } else prepare({ kind: 'text', text, revision:S.menu?.revision });
 });
 
 // ---- slash row: the last 6 skills/commands you used, tappable; MORE opens a searchable list of every one.
@@ -3310,6 +3396,11 @@ function updateTalkChrome() {
     main.classList.toggle('auq-on', auqOn);
     main.classList.toggle('core-on', isCore);
   }
+  if ($('talkQuestion')) {
+    $('talkQuestion').hidden = !auqOn;
+    $('talkQuestion').disabled = busy;
+    st.hidden = auqOn;
+  }
   if (st) {
     st.classList.toggle('core', isCore);
     if (isCore) {
@@ -3455,7 +3546,14 @@ function paintTalk(m) {
   const nextBtn = btn('\u203a', 'mini-btn tstep', () => stepCarPane(1)); nextBtn.id = 'talknext'; nextBtn.setAttribute('aria-label', 'Next project');
   const modeBtn = btn('Core', 'mini-btn', () => toggleCarScreenMode()); modeBtn.id = 'talkmode'; modeBtn.setAttribute('aria-label', 'Switch car screen between Herdr and Core dashboard');
   const endBtn = btn('End car', 'mini-btn bad', confirmEndCarSession); endBtn.id = 'talkend';
-  head.append(prevBtn, st, nextBtn, modeBtn, endBtn);
+  const question = btn('Answer', 'talk-question', () => {
+    const car = S.q?.car;
+    if (car?.active && car.screen !== 'core' && car.pane && (car.status === 'blocked' || car.needs_input))
+      openDetail(car.host || localHost(), car.pane, 'all');
+  });
+  question.id = 'talkQuestion'; question.hidden = true;
+  question.setAttribute('aria-label', 'Read and answer the current question');
+  head.append(prevBtn, st, question, nextBtn, modeBtn, endBtn);
   const tabs = el('nav', 'project-tabs'); tabs.id = 'talktabs'; tabs.hidden = true;
   tabs.setAttribute('aria-label', 'Car project tabs');
   const views = el('nav', 'project-tabs'); views.id = 'coreviews'; views.hidden = true;
