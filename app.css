@@ -104,6 +104,14 @@ button{font:inherit;color:inherit}
 }
 .sec{font-size:13.5px;font-weight:700;letter-spacing:1.1px;text-transform:uppercase;color:var(--dim);margin:8px 2px 0}
 .sec b{color:var(--warn)}
+.vip-heading{display:flex;align-items:center;gap:7px;color:var(--accent)}
+.vip-heading b{margin-right:auto;color:var(--accent)}
+.vip-heading .mini-btn{min-height:34px;padding:0 9px;font-size:14px}
+.vip-list{display:flex;flex:0 0 auto;flex-direction:column;gap:6px;max-height:clamp(136px,34vh,284px);
+  overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;scrollbar-color:var(--dim) transparent}
+.vip-list .item{flex:none;gap:8px;min-height:60px;padding:7px 10px}
+.vip-list .item.working{border-left-color:var(--accent)}
+.vip-list .item.asleep .mini-btn{flex:none;padding:0 10px}
 
 .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 14px}
 .card h2{font-size:16px;color:#fff;margin-bottom:6px}

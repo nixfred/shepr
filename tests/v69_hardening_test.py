@@ -76,10 +76,10 @@ try:
         reads = []
         srv.run_herdr = lambda m, args, **k: {"result": {"agent": {"pane_id": "w1:p1", "workspace_id": "w1", "agent": "agy", "agent_status": "done", "state_change_seq": 5, "cwd": "/tmp/app"}}}
         srv.read_tail = lambda h, p, n, **k: (reads.append(n), "hello from agy\n> ")[1]
-        srv.HOST_WS_CACHE["h1"] = ({"w1": "MyProject"}, {"w1": "w1:t1"})
+        srv.HOST_WS_CACHE["h1"] = srv.WorkspaceInfo({"w1": "MyProject"}, {"w1": "w1:t1"}, {"w1"}, set())
         pv = srv.pane_view({"id": "h1", "machine": None, "kind": "local", "enabled": True}, "w1:p1", 40)
         check("pane_view: reads idle/done agy pane ONCE and populates wlabel",
-              len(reads) == 1 and pv["agent"]["wlabel"] == "MyProject", (reads, pv["agent"]))
+              len(reads) == 1 and pv["agent"]["wlabel"] == "MyProject" and pv["agent"].get("pinned"), (reads, pv["agent"]))
     finally:
         srv.run_herdr, srv.read_tail = orig_run, orig_tail
 
@@ -87,6 +87,15 @@ try:
     orig_run, orig_tail, orig_note, orig_watch = srv.run_herdr, srv.read_tail, srv.note_seen, srv.watch_local
     try:
         ws_fail = {"on": False}
+        config = os.path.join(tmp_state, "pinned.json")
+        prev_dir = os.environ.get("HERDR_PLUGIN_CONFIG_DIR")
+        prev_socket = os.environ.pop("HERDR_SOCKET_PATH", None)
+        os.environ["HERDR_PLUGIN_CONFIG_DIR"] = tmp_state
+        with open(config, "w") as f:
+            json.dump({"pinned": [" pRoJ ", "W2", "closed", " ", None]}, f)
+        spaces = [{"workspace_id": "w1", "label": "Proj", "active_tab_id": "w1:t1", "agent_status": "idle"},
+                  {"workspace_id": "w2", "label": None, "agent_status": "unknown"},
+                  {"workspace_id": "w3", "label": "Regular", "agent_status": "unknown"}]
         watch_seen = []
         def fake_poll_herdr(m, args, **k):
             if args[:2] == ["agent", "list"]:
@@ -97,21 +106,58 @@ try:
             if args[:2] == ["workspace", "list"]:
                 if ws_fail["on"]:
                     raise srv.HerdrError("timeout", "blip")
-                return {"result": {"workspaces": [{"workspace_id": "w1", "label": "Proj", "active_tab_id": "w1:t1", "agent_status": "idle"}]}}
+                return {"result": {"workspaces": spaces}}
             if args[:2] == ["pane", "list"]:
-                return {"result": {"panes": []}}
-            return {}
+                return {"result": {"panes": [{"workspace_id": "w2", "pane_id": "w2:p1", "cwd": "/work/Shell"}]}}
+            if args[:2] == ["tab", "list"]:
+                return {"result": {"tabs": []}}
+            raise AssertionError(args)
         srv.run_herdr = fake_poll_herdr
         srv.read_tail = lambda h, p, n, **k: "idle\n> "
         srv.note_seen = lambda *a, **k: None
         srv.watch_local = lambda host, ags, ws, now, **k: watch_seen.append(len(ags))
         h = {"id": "hub", "machine": None, "kind": "local", "enabled": True}
         _, ag1, ws1, _ = srv._poll_host(h)
+        check("VIP matches trimmed label and workspace id, ignores missing projects",
+              srv.HOST_WS_CACHE["hub"].pinned == {"w1", "w2"})
         ws_fail["on"] = True
         _, ag2, ws2, _ = srv._poll_host(h)
         check("_poll_host: preserves cached workspace map & tab collapse on transient workspace list failure",
               len(ag1) == 1 and len(ag2) == 1 and ws2.get("w1") == "Proj" and watch_seen == [2, 2], (ag1, ag2, ws2, watch_seen))
+        srv._poll_and_publish(h)
+        sample = srv.HOST_SNAP["hub"]
+        check("VIP survives transient failure once per project, asleep VIP is not an agent",
+              len(sample["agents"]) == 1 and sample["agents"][0].get("pinned") and
+              sample["entry"]["counts"] == {"idle": 1} and sample["entry"]["asleep"] == 2 and
+              sample["entry"]["asleep_vips"] == [{"workspace_id": "w2", "label": "Shell"}])
+        check("other hosts and named sessions cannot inherit local VIPs",
+              not srv.workspace_pins("remote", spaces) and not srv.workspace_pins(srv.Session("test"), spaces))
+        ws_fail["on"] = False
+        spaces[0]["tokens"] = {"pin": "1"}
+        spaces[1]["tokens"] = {"pin": " ", "pin_break": "line"}
+        check("remote markers beat the divider", srv.workspace_pins("remote", spaces) == {"w1"})
+        with open(config, "w") as f:
+            json.dump(["regular"], f)
+        srv._poll_and_publish(h)
+        sample = srv.HOST_SNAP["hub"]
+        check("next poll reads bare list and removes stale VIPs even before token refresh",
+              not sample["agents"][0].get("pinned") and sample["entry"]["asleep_vips"] ==
+              [{"workspace_id": "w3", "label": "Regular"}])
+        with open(config, "w") as f:
+            json.dump({"pinned": []}, f)
+        check("unpinning the last VIP clears the list", not srv.workspace_pins(None, spaces))
+        with open(config, "w") as f:
+            f.write("{")
+        check("malformed file falls back to live pins", srv.workspace_pins(None, spaces) == {"w1"})
+        spaces[0]["tokens"] = None
+        check("markerless Herdr divider ends the VIP block", srv.workspace_pins("remote", spaces) == {"w1", "w2"})
     finally:
+        if prev_socket is not None:
+            os.environ["HERDR_SOCKET_PATH"] = prev_socket
+        if prev_dir is None:
+            os.environ.pop("HERDR_PLUGIN_CONFIG_DIR", None)
+        else:
+            os.environ["HERDR_PLUGIN_CONFIG_DIR"] = prev_dir
         srv.run_herdr, srv.read_tail, srv.note_seen, srv.watch_local = orig_run, orig_tail, orig_note, orig_watch
 
     # 7. _asleep_host skips remote tmux workspaces and prefers active_tab_id; plan_wake & _agent_dir reject _pane_only
@@ -133,7 +179,7 @@ try:
         srv.run_herdr = fake_asleep
         items = srv._asleep_host({"id": "hub", "machine": None, "kind": "local", "enabled": True})
         check("_asleep_host: skips remote tmux workspace and picks active_tab_id pane",
-              len(items) == 1 and items[0]["pane"] == "w2:p2", items)
+              len(items) == 1 and items[0]["pane"] == "w2:p2" and items[0]["workspace_id"] == "w2", items)
 
         srv.need_host = lambda h: {"id": "hub", "machine": None, "kind": "local", "enabled": True}
         srv.get_agent = lambda h, p, **k: srv._pane_to_tmux_agent({"pane_id": p, "workspace_id": "w1", "terminal_title_stripped": "box:[tmux]", "cwd": "/tmp"})

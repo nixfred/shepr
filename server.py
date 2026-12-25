@@ -61,6 +61,7 @@ import unicodedata
 import urllib.error
 import urllib.request
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from typing import NamedTuple
 from urllib.parse import parse_qs, unquote, urlsplit
 
 HERE = os.path.dirname(os.path.realpath(__file__))   # realpath: `shepr` is a symlink to this file
@@ -1137,8 +1138,6 @@ def note_seen(host, agents, now, ws=None, published=None):
             print(f"shepr: cannot persist state: {e}", file=sys.stderr)
 
 
-ASLEEP_N = {}   # host id -> how many herdr workspaces have no agent running (the count behind "Asleep")
-
 # ---- the watch: what agents are doing, on top of whether they wait. See watch.py for the reading of Claude Code's session files.
 WATCH_ON = os.environ.get("SHEPR_WATCH", "1") != "0"
 WATCH_EVERY_S = max(5.0, float(os.environ.get("SHEPR_WATCH_S", "60")))
@@ -1366,7 +1365,6 @@ def _poll_tmux(host, now):
         agents, ws = tmux_panes(host["machine"], fresh=True)
     except HerdrError as e:
         return host, None, {}, f"{e.code}: {e.message}"
-    ASLEEP_N[host["id"]] = 0
     agents = [dict(a) for a in agents]
     with LOCK:
         note_seen(host, agents, now, ws)
@@ -1436,7 +1434,60 @@ def select_main_agents(agents, ws_active_tab, tabs=()):
     return picked
 
 
-HOST_WS_CACHE = {}   # host id -> (ws dict, ws_active_tab dict): last-known workspace map so a transient workspace-list blip never disables tab collapse or blanks wlabel
+def local_pins():
+    """Status Lights and Nixr share this file. None means use live Herdr tokens instead."""
+    override = os.environ.get("HERDR_PLUGIN_CONFIG_DIR")
+    base = os.path.expanduser("~/.config/herdr/plugins/config")
+    dirs = [override] if override else [os.path.join(base, n) for n in ("pi.attention-spaces", "pi.attention-first")]
+    for directory in dirs:
+        path = os.path.join(directory, "pinned.json")
+        try:
+            if not os.path.isfile(path):
+                continue
+            with open(path, encoding="utf-8") as f:
+                data = json.loads(f.read(256 * 1024))
+        except (OSError, ValueError, RecursionError):
+            return None
+        entries = data.get("pinned") if isinstance(data, dict) else data
+        if isinstance(entries, list):
+            return {s.strip().casefold() for s in entries if isinstance(s, str) and s.strip()}
+        return None
+    return None
+
+
+def workspace_pins(machine, rows):
+    """Match real workspace ids or labels only. A remote or named session owns its own pins."""
+    if machine is None and (not os.environ.get("HERDR_SOCKET_PATH") or
+                            _same_socket(os.environ["HERDR_SOCKET_PATH"], "~/.config/herdr/herdr.sock")):
+        pins = local_pins()
+        if pins is not None:  # an explicit empty list also wins over not-yet-refreshed tokens
+            return {w["workspace_id"] for w in rows if w["workspace_id"].casefold() in pins
+                    or str(w.get("label") or "").strip().casefold() in pins}
+    marked = set()
+    divider = None
+    for i, w in enumerate(rows):
+        tokens = w.get("tokens")
+        if not isinstance(tokens, dict):
+            continue
+        if isinstance(tokens.get("pin"), str) and tokens["pin"].strip():
+            marked.add(w["workspace_id"])
+        if isinstance(tokens.get("pin_break"), str) and tokens["pin_break"].strip():
+            divider = i
+    # With the marker hidden, Status Lights can publish just a divider after the last VIP.
+    if not marked and divider is not None:
+        return {w["workspace_id"] for w in rows[:divider + 1]}
+    return marked
+
+
+class WorkspaceInfo(NamedTuple):
+    labels: dict
+    active_tabs: dict
+    pinned: set
+    asleep: set
+
+
+HOST_WS_CACHE = {}   # last complete workspace listing per host, including pins across a transient read failure
+NO_WORKSPACES = WorkspaceInfo({}, {}, set(), set())
 
 
 def _prune_runtime_caches(now):
@@ -1477,20 +1528,21 @@ def _poll_host(host):
         wlist = run_herdr(host["machine"], ["workspace", "list"], timeout=9)["result"]["workspaces"]
         if not isinstance(wlist, list):
             raise TypeError("workspaces is not a list")
-        ws = {w["workspace_id"]: w.get("label") for w in wlist if isinstance(w, dict) and w.get("workspace_id")}
-        ws_active_tab = {w["workspace_id"]: w.get("active_tab_id") for w in wlist if isinstance(w, dict) and w.get("active_tab_id")}
-        asleep_ws = {w["workspace_id"] for w in wlist if isinstance(w, dict) and w.get("agent_status") == "unknown"}
+        rows = [w for w in wlist if isinstance(w, dict) and isinstance(w.get("workspace_id"), str) and w["workspace_id"]]
+        ws = {w["workspace_id"]: str(w.get("label") or "").strip() for w in rows}
+        active = {w["workspace_id"]: w["active_tab_id"] for w in rows if w.get("active_tab_id")}
+        asleep = {w["workspace_id"] for w in rows if w.get("agent_status") == "unknown"}
+        pinned = workspace_pins(host["machine"], rows)
         with LOCK:
-            _prev_ws, prev_tabs = HOST_WS_CACHE.get(host["id"], ({}, {}))
+            prev_tabs = HOST_WS_CACHE.get(host["id"], NO_WORKSPACES).active_tabs
             for wid in ws:
-                if wid not in ws_active_tab and wid in prev_tabs:
-                    ws_active_tab[wid] = prev_tabs[wid]
-            HOST_WS_CACHE[host["id"]] = (dict(ws), dict(ws_active_tab))
+                if wid not in active and wid in prev_tabs:
+                    active[wid] = prev_tabs[wid]
+            info = HOST_WS_CACHE[host["id"]] = WorkspaceInfo(ws, active, pinned, asleep)
     except (HerdrError, KeyError, TypeError):
         with LOCK:
-            prev_ws, prev_tabs = HOST_WS_CACHE.get(host["id"], ({}, {}))
-            ws, ws_active_tab = dict(prev_ws), dict(prev_tabs)
-        asleep_ws = None
+            info = HOST_WS_CACHE.get(host["id"], NO_WORKSPACES)
+    ws = dict(info.labels)
     # Surface herdr panes attached to remote/nested tmux sessions (e.g. ssh host tmux attach)
     # that `herdr agent list` omits; let them compete inside select_main_agents() so an active
     # ssh/tmux tab is never hidden by a helper agent while still enforcing strictly 1 row per workspace.
@@ -1499,15 +1551,17 @@ def _poll_host(host):
         if isinstance(plist, list):
             seen_pids = {a["pane_id"] for a in agents}
             for p in plist:
+                # An id-pinned workspace may have no Herdr label. Use its first pane's
+                # directory for display only, never to decide whether it is a VIP.
+                wid = p.get("workspace_id") if isinstance(p, dict) else None
+                if wid in info.pinned and not ws.get(wid):
+                    cwd = str(p.get("cwd") or p.get("foreground_cwd") or "")
+                    ws[wid] = os.path.basename(cwd.rstrip("/")) or wid
                 if _is_herdr_tmux_pane(p) and p["pane_id"] not in seen_pids:
                     seen_pids.add(p["pane_id"])
                     agents.append(_pane_to_tmux_agent(p))
-                    if asleep_ws is not None and p.get("workspace_id"):
-                        asleep_ws.discard(p["workspace_id"])
     except (HerdrError, KeyError, TypeError):
         pass
-    if asleep_ws is not None:
-        ASLEEP_N[host["id"]] = len(asleep_ws)
     all_agents = list(agents)
     tabs = []
     # One inventory for the entire host, only when there are sibling tabs.
@@ -1516,7 +1570,7 @@ def _poll_host(host):
             tabs = run_herdr(host["machine"], ["tab", "list"], timeout=4)["result"]["tabs"]
         except (HerdrError, KeyError, TypeError):
             pass  # older Herdr versions can still use agent names
-    agents = select_main_agents(agents, ws_active_tab, tabs if isinstance(tabs, list) else [])
+    agents = select_main_agents(agents, info.active_tabs, tabs if isinstance(tabs, list) else [])
     for a in [x for x in agents if x["agent_status"] == "blocked"][:64]:
         if a.get("_ask"):
             continue
@@ -1569,11 +1623,20 @@ def _publish():
 
 def _poll_and_publish(h):
     host, agents, ws, err = poll_host(h)
-    entry = {"id": h["id"], "kind": h["kind"], "status": "ok", "error": None, "counts": {}, "asleep": ASLEEP_N.get(h["id"], 0)}
+    entry = {"id": h["id"], "kind": h["kind"], "status": "ok", "error": None, "counts": {}, "asleep": 0}
     shaped = []
     if err:
         entry.update(status="down", error=err)
     else:
+        if h["kind"] != "tmux":
+            info = HOST_WS_CACHE.get(h["id"], NO_WORKSPACES)
+            asleep = info.asleep.difference(a.get("workspace_id") for a in agents)
+            entry["asleep"] = len(asleep)
+            # A shell-only VIP belongs in the project list, never in agent counts or send targets.
+            sleeping_pins = asleep & info.pinned
+            if sleeping_pins:
+                entry["asleep_vips"] = [{"workspace_id": wid, "label": ws.get(wid) or wid}
+                                        for wid in sorted(sleeping_pins)]
         for a in agents:
             entry["counts"][a["agent_status"]] = entry["counts"].get(a["agent_status"], 0) + 1
             shaped.append(shape_agent(h, a, ws))
@@ -1597,8 +1660,10 @@ def poll_all(wait=2.0):
         HOST_ORDER[:] = [h["id"] for h in hosts]
         for hid in [k for k in HOST_SNAP if k not in HOST_ORDER]:
             del HOST_SNAP[hid]
+            HOST_WS_CACHE.pop(hid, None)
         for h in hosts:
             if not h["enabled"]:
+                HOST_WS_CACHE.pop(h["id"], None)
                 HOST_SNAP[h["id"]] = {"agents": [], "entry": {"id": h["id"], "kind": h["kind"], "status": "disabled", "counts": {}, "asleep": 0, "last_ok": None,
                                                              "error": f"saved machine is disabled (herdr machine enable {h['id']})"}}
     futs = []
@@ -1619,6 +1684,8 @@ def shape_agent(host, a, ws):
     cwd = a.get("cwd") or a.get("foreground_cwd") or ""
     sess = (a.get("agent_session") or {}).get("value") or ""
     return {
+        **({"pinned": True} if host.get("kind") != "tmux" and
+           a.get("workspace_id") in HOST_WS_CACHE.get(host["id"], NO_WORKSPACES).pinned else {}),
         **({"tabs": a["_tabs"]} if a.get("_tabs") else {}),
         **({"readonly": True} if host.get("kind") == "tmux" else {}),   # the phone hides every control that would send
         "host": host["id"], "pane": a["pane_id"], "agent": a.get("agent") or "?",
@@ -1940,7 +2007,7 @@ def pane_view(host, pane, n):
         menu["risk"] = dialog_risk(got, menu)
         menu["revision"] = menu_revision(menu)
     with LOCK:
-        ws = dict(HOST_WS_CACHE.get(host["id"], ({}, {}))[0])
+        ws = HOST_WS_CACHE.get(host["id"], NO_WORKSPACES).labels
     return {"text": text, "queued": queued, "lines": n, "menu": menu, "agent": shape_agent(host, a, ws), "at": time.time()}
 
 
@@ -3542,6 +3609,7 @@ def _asleep_host(h):
     """The sleeping projects on one host; raises HerdrError/KeyError/TypeError when the host cannot be read."""
     items = []
     wl = {w["workspace_id"]: w for w in run_herdr(h["machine"], ["workspace", "list"], timeout=9)["result"]["workspaces"] if isinstance(w, dict) and w.get("workspace_id")}
+    pinned = workspace_pins(h["machine"], list(wl.values()))
     panes = run_herdr(h["machine"], ["pane", "list"], timeout=9)["result"]["panes"]
     tmux_ws = {p.get("workspace_id") for p in panes if _is_herdr_tmux_pane(p) and p.get("workspace_id")}
     # Prefer the workspace's active tab pane over inactive tabs when picking the shell to wake.
@@ -3559,7 +3627,8 @@ def _asleep_host(h):
             continue
         done.add(wsid)
         cwd = p.get("foreground_cwd") or p.get("cwd") or ""
-        items.append({"host": h["id"], "pane": p["pane_id"], "label": w.get("label") or os.path.basename(cwd.rstrip("/")) or p["pane_id"],
+        items.append({"host": h["id"], "workspace_id": wsid, "pinned": wsid in pinned,
+                      "pane": p["pane_id"], "label": w.get("label") or os.path.basename(cwd.rstrip("/")) or p["pane_id"],
                       "cwd": cwd})
         if h["kind"] == "local":
             it = items[-1]
@@ -3589,7 +3658,7 @@ def asleep_view():
             items += f.result()
         except (HerdrError, KeyError, TypeError) as e:
             errors.append({"host": h["id"], "error": str(e)[:160]})
-    items.sort(key=lambda i: (-(i["last"] or 0), i["label"].lower()))
+    items.sort(key=lambda i: (not i["pinned"], 0 if i["pinned"] else -(i["last"] or 0), i["label"].casefold(), i["host"]))
     return {"items": items[:400], "errors": errors, "at": time.time()}
 
 

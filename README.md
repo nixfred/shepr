@@ -121,7 +121,7 @@ To remove it, run `omarchy plugin remove nixfred.shepr`. That deletes the plugin
 
 | Tab | What |
 |---|---|
-| **Queue** | Everything, in the order that matters: **Needs you** (longest blocked first), **Finished**, **Working**, then **Sleeping** last (with a **Wake…** button). Sessions are named after your herdr workspace ("Shepr"), falling back to the project directory. Badge shows what needs you. | It refreshes itself every 10 s while the app is open and the moment you come back to it; pull down from the top of any list to refresh on demand.
+| **Queue** | **VIP** projects appear first, sorted by name. Other projects follow under **Needs you** (longest wait first), **Finished**, **Working** and **Sleeping**. The badge counts waiting projects in every section. Pull down to refresh. |
 | **Radar** | Every session on every host as a radar, with the counts (waiting, finished, working, idle) and the longest wait above it (below). |
 | **Subs** | Your Claude and Grok subscriptions (Codex, Google and Kimi too, if you turn them on in Settings > Subs) on one animated page: how much of each plan is used, and whether you are banked, on pace or behind (below). |
 | **Hosts** | Hosts herdr can reach (turn saved ones on or off), tmux sessions on machines that have no herdr (read only), and a scan for more: your tailnet, and a LAN range if you name one. |
@@ -131,8 +131,18 @@ The Queue and Radar show **every host at once**; each session carries a coloured
 
 **Named herdr sessions count too.** Besides herdr's default session, every *running* named session on the same machine (`herdr --session work`) is a host of its own, called `gus/work`, so its agents reach the queue, the badge and the push notifications and you can answer them like any other. It is the same machine, so Shepr treats it as local, not as a remote host. A session that is not running is not shown. `SHEPR_SESSIONS` limits it (below). Sessions on *other* machines are still the machine's default session only.
 
-Every session is called by its **project** (the directory it runs in), with herdr's session title, the last thing it
-worked on, underneath. Two sessions in one project get their pane id so you can tell them apart.
+### VIP projects
+
+Pin or unpin a workspace in Herdr or Nixr. The Queue and Go To pick up changes on refresh. The VIP list
+scrolls independently. Each project appears once, even when a different tab is asking for input. A pinned
+project with no agent stays visible. **Wake…** opens the usual confirmation flow for that workspace.
+
+Shepr reads the local default session's Status Lights pins by workspace ID or label. For other sessions
+and remote machines it uses the pin markers or divider published by that Herdr server. The same name on
+another host has its own pin state. Shepr leaves the pin settings untouched.
+
+The workspace name appears above the session title. An unnamed workspace uses its project directory.
+If two sessions on one host share a name, their pane IDs distinguish them.
 
 ### Moving around
 
@@ -343,8 +353,8 @@ In a Claude session that is waiting for its next prompt, the **Model** chip next
 
 ### Wake a project that is asleep
 
-At the bottom of the Queue, **Asleep (N)** counts herdr projects whose terminal has no agent running. **Wake…**
-opens a searchable list, most recently used first, with **Resume last** or **Start new** at the top and **Claude**, **Codex** or
+At the bottom of the Queue, **Asleep (N)** counts projects with no agent running, including VIPs. **Wake…**
+opens a searchable list with VIPs first and other projects ordered by recent use. Choose **Resume last** or **Fresh session**, then **Claude**, **Codex** or
 **Antigravity** on each project. Tapping one shows exactly what will be typed (`claude --continue`, `codex resume --last`, or a plain
 `claude` / `codex`) and the directory, and nothing runs until you confirm. It refuses unless that terminal is sitting at an
 idle shell prompt, so it can never type into a build, an editor or a running program, and it checks again at the moment you

@@ -8,7 +8,7 @@
      3. No timer, retry or "auto" anything ever sends. A failed send is reported, never repeated.
      4. The private key never leaves the phone: it is generated non-extractable and only signs. */
 'use strict';
-const BUILD = 'v76';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
+const BUILD = 'v77';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
 
 // ---------------------------------------------------------------------------
 // 1. Service worker. Without this, a dead tailnet shows Safari's error page and
@@ -415,7 +415,7 @@ function attentionRow(a) {
   const t = a.tabs?.find(t => t.status === 'blocked');
   if (!t) return a;
   return { host: a.host, pane: t.pane, status: t.status, tabs: a.tabs, wlabel: a.wlabel,
-    project: a.project, workspace: a.workspace, readonly: a.readonly,
+    project: a.project, workspace: a.workspace, readonly: a.readonly, pinned: a.pinned,
     title: t.label + ' is waiting for input', agent: t.label };
 }
 const agents = () => (S.q ? S.q.agents.map(attentionRow) : []);
@@ -443,8 +443,23 @@ const finishedSeen = () => agents().filter((a) => a.status === 'done' && isSeen(
 const byName = (a, b) => a.host.localeCompare(b.host) || nm(a).localeCompare(nm(b)) || (a.pane || '').localeCompare(b.pane || '');
 const sleeping = () => agents().filter((a) => a.status === 'idle' && inHost(a)).sort(byName);
 const working = () => agents().filter((a) => a.status === 'working' && inHost(a)).sort((a, b) => (isQuiet(b) - isQuiet(a)) || byName(a, b));   // the quiet ones first: they are the ones to look at
-// The Queue, in the order that matters: needs you, finished, working, and sleeping last.
-const queueList = () => waiting().concat(finished(), finishedSeen(), working(), sleeping());
+// Group only the project list. Badges, Next waiting and Wake still see every eligible agent.
+const vipNames = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
+const byVipName = (a, b) => vipNames.compare(nm(a), nm(b)) || byName(a, b) ||
+  (a.workspace_id || '').localeCompare(b.workspace_id || '');
+const regular = (a) => !a.pinned;
+function vipProjects(allHosts = false) {
+  const projects = agents().filter((a) => a.pinned && (allHosts || inHost(a)));
+  for (const h of S.q?.hosts || []) {
+    if (h.status !== 'ok' || (!allHosts && S.host && h.id !== S.host)) continue;
+    for (const w of h.asleep_vips || []) {
+      projects.push({ host: h.id, workspace_id: w.workspace_id, wlabel: w.label, status: 'asleep', pinned: true });
+    }
+  }
+  return projects.sort(byVipName);
+}
+const queueList = () => vipProjects().filter(a => a.pane).concat(
+  waiting().concat(finished(), finishedSeen(), working(), sleeping()).filter(regular));
 
 // ---------------------------------------------------------------------------
 // 6. Icon tab bar
@@ -517,7 +532,8 @@ function ageBox(a) {
     const f = fmtAge(a.for_s, a.exact);
     box.textContent = f.main;
     const c = ageClass(a.for_s); if (c) box.classList.add(c);
-    box.append(el('small', null, f.sub || (a.status === 'done' ? 'done' : 'blocked')));
+    const state = a.status === 'done' ? (a.pinned && isSeen(a) ? 'seen' : 'done') : 'blocked';
+    box.append(el('small', null, a.pinned ? state : (f.sub || state)));
   } else if (a.status === 'working' && (isQuiet(a) || a.work_s != null)) {
     // A turn Shepr watched begin says how long it has run; one that has written nothing for a while says THAT instead, in amber.
     const quiet = isQuiet(a), f = fmtAge(quiet ? a.quiet_s : a.work_s, true);
@@ -572,6 +588,16 @@ function itemNode(a, ctx, compact, idx) {
   if (dg) m.append(el('div', 'sub draft', '\u270e ' + dg));
   n.append(m, el('div', 'chev', '\u203a'));
   gesture(n, { tap: () => openDetail(a.host, a.pane, ctx), long: () => openPeek(a, ctx) });
+  return n;
+}
+
+function asleepVip(a) {
+  const n = el('div', 'item asleep'), meta = el('div', 'meta'), t = el('div', 'ttl');
+  if (S.q.hosts.length > 1) t.append(hostPill(a.host));
+  t.append(nm(a));
+  meta.append(t, el('div', 'sub', 'No agent running'));
+  n.append(ageBox(a), meta);
+  if (S.q.writes) n.append(btn('Wake…', 'mini-btn', () => openAsleep(a)));
   return n;
 }
 
@@ -678,6 +704,8 @@ function paintMain() {
     return;
   }
   const keep = m.scrollTop;
+  const oldVIP = $('vips');
+  const vipTop = oldVIP && oldVIP.dataset.host === (S.host || '') ? oldVIP.scrollTop : 0;
   m.textContent = '';
   m.classList.toggle('radarpage', S.tab === 'all');   // the radar page is one fixed screen: the numbers on top, the radar filling the rest
   m.classList.toggle('setpage', S.tab === 'settings');   // Settings is one fixed screen too: four sections behind a bar, each fitting without scrolling
@@ -690,7 +718,8 @@ function paintMain() {
     return;
   }
   if (S.tab === 'waiting') {
-    const w = waiting(), d = finished(), ds = finishedSeen(), sl = sleeping(), wk = working();
+    const vip = vipProjects(), w = waiting().filter(regular), d = finished().filter(regular);
+    const ds = finishedSeen().filter(regular), sl = sleeping().filter(regular), wk = working().filter(regular);
     if (S.q && S.q.writes) {   // the one big button: a brand-new project (name, folder, the start command)
       const nb = btn('', 'newbig', openNewProject); nb.id = 'newproject';
       nb.append(el('span', 'plus', '+'), el('span', 'lbl', 'Start new'), el('span', 'sub2', 'a new project'));
@@ -698,7 +727,20 @@ function paintMain() {
       const lg = ledgerStrip(); if (lg) m.append(lg);
     }
     [filterStrip(), stoppedStrip(), catchUpCard(), pushNudge(), activityStrip()].forEach((n) => { if (n) m.append(n); });
-    if (!w.length && !d.length) {
+    if (vip.length) {
+      const head = section('VIP', vip.length), list = el('div', 'vip-list');
+      head.classList.add('vip-heading');
+      list.id = 'vips'; list.dataset.host = S.host || '';
+      list.setAttribute('role', 'region'); list.setAttribute('aria-label', 'VIP projects');
+      const pending = vip.filter(a => a.status === 'blocked');
+      if (pending.length) head.append(btn(pending.length + ' waiting', 'mini-btn', () =>
+        openDetail(pending[0].host, pending[0].pane, 'waiting')));
+      if (!sl.length && S.q.writes && vip.some(a => a.status === 'idle')) head.append(btn('Wake idle…', 'mini-btn', openWake));
+      vip.forEach((a, i) => list.append(a.pane ? itemNode(a, 'waiting', false, i) : asleepVip(a)));
+      m.append(head, list);
+      list.scrollTop = vipTop;
+    }
+    if (!vip.length && !w.length && !d.length) {
       const e = el('div', 'empty');
       const r = el('div', 'radar tiny'); r.append(el('i'), el('i'), el('i'), el('b'));
       e.append(r, el('b', null, 'Nothing needs you' + (S.host ? ' on ' + S.host : '') + '.'));
@@ -721,7 +763,7 @@ function paintMain() {
     if (asleep && S.q.writes) {
       const h = el('div', 'sec secrow'); h.id = 'asleeprow';
       const t = el('span', null, 'Asleep '); t.append(el('b', null, '(' + asleep + ')')); h.append(t);
-      h.append(btn('Wake\u2026', 'mini-btn', openAsleep));
+      h.append(btn('Wake\u2026', 'mini-btn', () => openAsleep()));
       m.append(h);
     }
   } else if (S.tab === 'all') {
@@ -754,7 +796,7 @@ $('refresh').addEventListener('click', () => { fetchQueue(true); if (S.tab === '
     ind.classList.toggle('spin', !!spin);
   };
   m.addEventListener('touchstart', (e) => {
-    y0 = (m.scrollTop <= 0 && !S.sheetOpen && !S.cur && S.tab !== 'talk' && e.touches.length === 1) ? e.touches[0].clientY : null; pull = 0;
+    y0 = (m.scrollTop <= 0 && !e.target.closest('.vip-list') && !S.sheetOpen && !S.cur && S.tab !== 'talk' && e.touches.length === 1) ? e.touches[0].clientY : null; pull = 0;
   }, { passive: true });
   m.addEventListener('touchmove', (e) => {
     if (y0 == null) return;
@@ -1805,12 +1847,16 @@ function openGoTo(prefill) {
     list.textContent = '';
     const toks = inp.value.toLowerCase().split(/\s+/).filter(Boolean);
     const rank = (a) => (a.status === 'blocked' ? 0 : a.status === 'done' ? 1 : (recent.indexOf(keyOf(a)) >= 0 ? 2 : 3));
-    const hits = agents().filter((a) => {
-      const hay = [a.host, a.wlabel, a.project, a.title, a.workspace, a.pane, a.agent, a.status, a.cwd].join(' ').toLowerCase();
+    const rest = agents().filter(regular).sort((a, b) => rank(a) - rank(b) || ri(a) - ri(b));
+    const hits = vipProjects(true).concat(rest).filter((a) => {
+      const hay = [a.pinned ? 'vip' : '', a.host, a.wlabel, a.project, a.title, a.workspace, a.pane, a.agent, a.status, a.cwd].join(' ').toLowerCase();
       return toks.every((t) => hay.indexOf(t) >= 0);
-    }).sort((a, b) => rank(a) - rank(b) || ri(a) - ri(b));
+    });
     if (!hits.length) list.append(el('div', 'empty', 'Nothing matches.'));
-    hits.slice(0, 60).forEach((a) => {
+    hits.slice(0, 60).forEach((a, i) => {
+      if (!i && a.pinned) list.append(section('VIP'));
+      if (i && hits[i - 1].pinned && !a.pinned) list.append(section('Projects'));
+      if (!a.pane) { list.append(asleepVip(a)); return; }
       const n = itemNode(a, 'all', false, 0).cloneNode(true);   // clone drops the list gestures
       n.classList.remove('enter');
       gesture(n, { tap: () => { closeSheet(); openDetail(a.host, a.pane, 'all'); } });
@@ -1930,7 +1976,7 @@ const agoText = (ts) => {
   for (const [n, u] of [[2592000, 'month'], [604800, 'week'], [86400, 'day'], [3600, 'hour'], [60, 'minute']]) if (s >= n) { const k = Math.floor(s / n); return k + ' ' + u + (k === 1 ? '' : 's') + ' ago'; }
   return 'just now';
 };
-function openAsleep() {
+function openAsleep(target = null) {
   const box = el('div');
   box.style.cssText = 'display:flex;flex-direction:column;min-height:0';
   box.append(el('h3', null, 'Wake a project'),
@@ -1942,6 +1988,7 @@ function openAsleep() {
   const inp = el('input', 'search'); inp.type = 'search'; inp.placeholder = 'Search projects'; inp.autocomplete = 'off'; inp.autocapitalize = 'off'; inp.spellcheck = false;
   const list = el('div', 'golist');
   list.append(el('div', 'empty', 'Looking…'));
+  inp.hidden = !!target;
   box.append(seg, inp, list);
   const row = el('div', 'btns'); row.style.marginTop = '8px';
   row.append(btn('Close', '', closeSheet));
@@ -1955,12 +2002,14 @@ function openAsleep() {
     list.textContent = '';
     const toks = inp.value.toLowerCase().split(/\s+/).filter(Boolean);
     const hits = all.filter((i) => { const hay = (i.label + ' ' + i.cwd + ' ' + i.host).toLowerCase(); return toks.every((t) => hay.indexOf(t) >= 0); });
-    if (!hits.length) list.append(el('div', 'empty', all.length ? 'Nothing matches.' : 'Nothing is asleep.'));
+    if (!hits.length) list.append(el('div', 'empty', target ? 'Project unavailable or already awake. Refresh the Queue.' :
+      all.length ? 'Nothing matches.' : 'Nothing is asleep.'));
     hits.slice(0, 80).forEach((it) => {
       const r = el('div', 'hrow wake');
       const meta = el('div', 'meta');
       const seen = START_AGENTS.filter(([ag]) => it[ag]).map(([ag, name]) => name + ' ' + agoText(it[ag])).join(' · ');
-      const tt = el('div', 'ttl'); if (multiHost()) tt.append(hostPill(it.host)); tt.append(it.label);
+      const tt = el('div', 'ttl'); if (target || multiHost()) tt.append(hostPill(it.host)); tt.append(it.label);
+      if (it.pinned) tt.append(el('span', 'atag', 'VIP'));
       meta.append(tt,
                   el('div', 'sub', (seen ? seen + ' · ' : '') + it.cwd.replace(/^\/home\/[^/]+/, '~')));
       r.append(meta);
@@ -1977,7 +2026,10 @@ function openAsleep() {
   };
   inp.addEventListener('input', draw);
   openSheet(box);
-  api('api/asleep').then((r) => { all = r.items || []; draw(); })
+  api('api/asleep').then((r) => {
+    all = (r.items || []).filter(i => target ? i.host === target.host && i.workspace_id === target.workspace_id : inHost(i));
+    draw();
+  })
     .catch((e) => { list.textContent = ''; list.append(el('div', 'empty', 'Could not list projects: ' + e.message)); });
 }
 

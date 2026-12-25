@@ -148,6 +148,96 @@ const strip = await page.evaluate(() => { const S = window.shepr; S.S.q.agents.s
   S.S.host = 'gus'; S.S.tab = 'waiting'; S.paintMain(); const s = document.getElementById('filterstrip'); return s ? s.textContent : null; });
 check('a visible chip that hides waiting sessions still says "ONLY GUS IS SHOWN, 1 more needs you on vic"', !!strip && /ONLY GUS IS SHOWN/.test(strip) && /1 more needs you on vic/.test(strip));
 
+// VIPs are per workspace, even when a sibling tab needs attention or only a shell remains.
+const beforeVIP = posts.length;
+await page.waitForSelector('#gtoast', { state: 'hidden' });
+await page.waitForSelector('#splash', { state: 'detached' });
+await setBar([{ ...GUS, asleep: 2, asleep_vips: [{ workspace_id: 'w4', label: 'Archive' }] }, H('desk', 'ok')]);
+await page.evaluate(() => {
+  const { S, safeRender } = window.shepr;
+  S.q.agents = [
+    { host: 'desk', pane: 'w1:p1', wlabel: 'Release', status: 'blocked', title: 'Review the plan' },
+    { host: 'gus', pane: 'w1:p1', wlabel: 'Zulu', pinned: true, status: 'working', title: 'Building' },
+    { host: 'gus', pane: 'w2:p1', wlabel: 'alpha', pinned: true, status: 'idle', tabs: [
+      { pane: 'w2:p1', status: 'idle', label: 'Shell' }, { pane: 'w2:p2', status: 'blocked', label: 'Review' }] },
+    { host: 'desk', pane: 'w3:p1', wlabel: 'Design 10', status: 'done', pinned: true, title: 'Ready to review' },
+    { host: 'desk', pane: 'w5:p1', wlabel: 'Design 2', status: 'idle', pinned: true, title: 'Ready' },
+    { host: 'desk', pane: 'w6:p1', wlabel: 'Roadmap', status: 'idle', pinned: true, title: 'Ready' },
+  ];
+  S.q.writes = true;
+  document.querySelector('#main').scrollTop = 0;
+  safeRender();
+});
+const vipKeys = () => page.$$eval('#vips .item', rows => rows.map(r => r.dataset.key || 'asleep'));
+check('VIPs above ordinary items, in name order with the real waiting tab',
+  (await vipKeys()).join() === 'gus|w2:p2,asleep,desk|w5:p1,desk|w3:p1,desk|w6:p1,gus|w1:p1' &&
+  await page.evaluate(() => document.querySelector('#main .item').dataset.key === 'gus|w2:p2' &&
+    document.querySelectorAll('#main .item').length === 7 && document.querySelector('#main > .item').dataset.key === 'desk|w1:p1'));
+for (const [width, height] of [[390, 844], [320, 568], [1600, 1000], [1920, 1080]]) {
+  await page.setViewportSize({ width, height });
+  await page.waitForTimeout(150);
+  check('VIP list scrolls in place and fits at ' + width, await page.evaluate(() => {
+    const list = document.getElementById('vips');
+    list.scrollTop = 60;
+    window.shepr.paintMain();
+    const fresh = document.getElementById('vips');
+    const fits = n => n.scrollWidth <= n.clientWidth && n.getBoundingClientRect().right <= innerWidth;
+    return fresh.scrollTop > 0 && [fresh, document.body, document.getElementById('main'), document.querySelector('.vip-heading')].every(fits)
+      && document.documentElement.scrollHeight <= innerHeight && document.querySelector('.tabs').getBoundingClientRect().bottom <= innerHeight + 1;
+  }));
+  await page.evaluate(() => { document.getElementById('vips').scrollTop = 0; });
+  await page.waitForTimeout(400);
+  await page.screenshot({ path: path.join(OUTD, 'vip-' + width + '.png'), scale: 'css' });
+}
+await page.setViewportSize({ width: 390, height: 844 });
+await hold('.tab[data-view="waiting"]', 700);
+await page.fill('#sheet .search', 'vip');
+check('Go To finds all VIPs, including the shell, with no other projects',
+  await page.locator('#sheet .item').count() === 6 && await page.locator('#sheet .item.asleep').count() === 1);
+await page.click('#sheet .btns button');
+await click('#hostbar .chip[data-host="gus"]');
+check('host filter includes sleeping VIPs and a waiting tab once', (await vipKeys()).join() === 'gus|w2:p2,asleep,gus|w1:p1' &&
+  await page.textContent('#count') === '2' && await page.locator('#main .empty').count() === 0);
+await page.route('**/api/asleep', route => route.fulfill({ json: { items: [
+  { host: 'desk', workspace_id: 'w4', pane: 'w4:p1', label: 'Archive', cwd: '/other' },
+  { host: 'gus', workspace_id: 'w4', pane: 'w4:p2', label: 'Archive', cwd: '/right', pinned: true },
+  { host: 'gus', workspace_id: 'w8', pane: 'w8:p1', label: 'Archive', cwd: '/duplicate' },
+] } }));
+await page.click('#vips .asleep button');
+await page.waitForSelector('#sheet .wake');
+check('Wake rechecks the exact host and workspace, without sending', await page.locator('#sheet .wake').count() === 1 &&
+  (await page.textContent('#sheet .wake')).includes('/right') && posts.length === beforeVIP);
+await page.click('#sheet .btns button');
+const vipQueue = await page.evaluate(() => window.shepr.S.q);
+await page.route('**/api/queue*', r => r.fulfill({ json: vipQueue }));
+await page.route('**/api/pane*', r => {
+  const uri = new URL(r.request().url()), pane = uri.searchParams.get('pane');
+  return r.fulfill({ json: { agent: { host: uri.searchParams.get('host'), pane, status: 'working', agent: 'claude' },
+    text: pane, menu: null } });
+});
+await page.route('**/api/history*', r => r.fulfill({ json: { source: 'pane', text: '' } }));
+await page.click('.vip-heading button:first-of-type');
+await page.waitForSelector('#detail:not([hidden])');
+check('VIP waiting shortcut opens the blocked sibling tab',
+  await page.evaluate(() => window.shepr.S.cur.host === 'gus' && window.shepr.S.cur.pane === 'w2:p2'));
+await page.click('#dnext');
+check('next VIP follows visible order and skips the shell',
+  await page.evaluate(() => window.shepr.S.cur.host === 'gus' && window.shepr.S.cur.pane === 'w1:p1'));
+await Promise.all([page.waitForResponse('**/api/queue*'), page.click('#dback')]);
+await page.waitForFunction(() => !document.getElementById('mini').classList.contains('busy'));
+await page.evaluate(() => {
+  const { S, paintMain } = window.shepr;
+  S.q.writes = false; paintMain();
+});
+check('read-only VIP has no Wake control', await page.locator('#vips .asleep button').count() === 0);
+await page.evaluate(() => {
+  const { S, paintMain } = window.shepr;
+  S.q.hosts[0].asleep_vips = []; S.q.agents.forEach(a => { a.pinned = false; });
+  S.q.writes = true; paintMain();
+});
+check('unpin restores ordinary sections with no empty VIP header', await page.locator('#vips, .vip-heading').count() === 0 &&
+  await page.locator('#main .item').count() === 2);
+
 // ---- a host name is data, never markup (Law 12)
 b = await setBar([GUS, H('<i id=pwn2>x</i>', 'ok')], '<i id=pwn2>x</i>');
 await page.evaluate(() => { const S = window.shepr; S.S.hosts = { saved: [{ id: '<i id=pwn2>x</i>', kind: 'remote', status: 'ok', counts: {}, enabled: true }], scan: { running: false, peers: [] }, writes: true, hub: 'gus' }; });

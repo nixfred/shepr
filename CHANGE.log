@@ -1,6 +1,11 @@
 Shepr change log. Newest first.
 Every outside contribution is listed with the contributor's GitHub profile and, when one could be verified, their X profile.
 
+2026-12-24  app and server  v77: Herdr and Nixr VIP projects
+  - Queue and Go To show each pinned workspace once, in alphabetical order across selected hosts.
+    Waiting tabs still count toward the badge. Shell-only VIPs open the existing Wake picker.
+  - Pin changes appear on refresh. Shepr never writes the host's pin settings.
+
 2026-12-21  app and server  v76: Session status and passive reads
   - Opening or switching a session refreshes its status line. Tap the state badge for details.
   - Polls, previews and question checks read the current screen. History uses a passive snapshot
