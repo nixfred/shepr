@@ -169,8 +169,8 @@ await page.evaluate(() => {
   safeRender();
 });
 const vipKeys = () => page.$$eval('#vips .item', rows => rows.map(r => r.dataset.key || 'asleep'));
-check('VIPs above ordinary items, in name order with the real waiting tab',
-  (await vipKeys()).join() === 'gus|w2:p2,asleep,desk|w5:p1,desk|w3:p1,desk|w6:p1,gus|w1:p1' &&
+check('VIPs above ordinary items with input, working, unread, idle, then shell',
+  (await vipKeys()).join() === 'gus|w2:p2,gus|w1:p1,desk|w3:p1,desk|w5:p1,desk|w6:p1,asleep' &&
   await page.evaluate(() => document.querySelector('#main .item').dataset.key === 'gus|w2:p2' &&
     document.querySelectorAll('#main .item').length === 7 && document.querySelector('#main > .item').dataset.key === 'desk|w1:p1'));
 for (const [width, height] of [[390, 844], [320, 568], [1600, 1000], [1920, 1080]]) {
@@ -196,7 +196,7 @@ check('Go To finds all VIPs, including the shell, with no other projects',
   await page.locator('#sheet .item').count() === 6 && await page.locator('#sheet .item.asleep').count() === 1);
 await page.click('#sheet .btns button');
 await click('#hostbar .chip[data-host="gus"]');
-check('host filter includes sleeping VIPs and a waiting tab once', (await vipKeys()).join() === 'gus|w2:p2,asleep,gus|w1:p1' &&
+check('host filter includes sleeping VIPs and a waiting tab once', (await vipKeys()).join() === 'gus|w2:p2,gus|w1:p1,asleep' &&
   await page.textContent('#count') === '2' && await page.locator('#main .empty').count() === 0);
 await page.route('**/api/asleep', route => route.fulfill({ json: { items: [
   { host: 'desk', workspace_id: 'w4', pane: 'w4:p1', label: 'Archive', cwd: '/other' },
@@ -237,6 +237,80 @@ await page.evaluate(() => {
 });
 check('unpin restores ordinary sections with no empty VIP header', await page.locator('#vips, .vip-heading').count() === 0 &&
   await page.locator('#main .item').count() === 2);
+
+// Unsorted on purpose. Reading, repinning and changing tabs must all use the same
+// per-project decision. Event sequences from different hosts are incomparable.
+const ordered = await page.evaluate(() => {
+  const { S, safeRender, seenStore } = window.shepr;
+  S.host = null;
+  S.q.hosts[0].asleep_projects = [{ workspace_id: 'w20', label: 'Shell 2' }];
+  const agent = (id, wlabel, status, extra = {}) =>
+    ({ host: 'gus', pane: 'w' + id + ':p1', wlabel, status, seq: id, title: wlabel, ...extra });
+  S.q.agents = [
+    agent(1, 'Zulu', 'working', { quiet_s: 2000 }),
+    agent(2, 'Newer', 'done', { since: 90 }),
+    agent(3, 'Shell 10', 'idle', { ssh: true }),
+    agent(4, 'Map 10', 'done', { completion_seq: 44 }),
+    agent(5, 'Map 2', 'idle', { host: 'desk' }),
+    agent(6, 'alpha', 'idle', { tabs: [
+      { pane: 'w6:p1', status: 'idle', label: 'Main' },
+      { pane: 'w6:p2', status: 'done', seq: 42, completion_seq: 20, since: 80, label: 'Result' },
+      { pane: 'w6:p3', status: 'working', label: 'Build' },
+      { pane: 'w6:p4', status: 'done', seq: 43, completion_seq: 30, since: 80, label: 'Result two' }] }),
+    agent(7, 'Apple', 'blocked', { since: 60, seq: 1 }),
+    agent(8, 'Zoo', 'blocked', { since: 70, tabs: [
+      { pane: 'w8:p1', status: 'blocked', since: 70, seq: 8, label: 'Main' },
+      { pane: 'w8:p2', status: 'blocked', since: 40, seq: 15, label: 'Older' }] }),
+    agent(9, 'Zebra', 'blocked', { since: 60, seq: 999, host: 'desk' }),
+    agent(10, 'Oldest', 'done', { since: 10, ssh: true }),
+  ];
+  seenStore.mark('gus|w4:p1', 44);
+  const order = () => {
+    safeRender();
+    return [...document.querySelectorAll('#main .item')].map(n => n.dataset.key || 'shell').join();
+  };
+  const ordinary = order();
+  for (const a of S.q.agents) a.pinned = true;
+  const h = S.q.hosts[0];
+  h.asleep_vips = h.asleep_projects; h.asleep_projects = [];
+  const vip = order();
+  const build = S.q.agents.find(a => a.pane === 'w6:p1');
+  build.tabs[2].status = 'idle';
+  const stopped = order();
+  seenStore.mark('gus|w6:p2', 20);
+  const viewed = order();
+  seenStore.mark('gus|w6:p4', 30);
+  const both = order();
+  build.tabs[1].completion_seq = 50;
+  const fresh = order();
+  return { ordinary, vip, stopped, viewed, both, fresh };
+});
+const expected = 'gus|w8:p2,desk|w9:p1,gus|w7:p1,gus|w6:p3,gus|w1:p1,gus|w10:p1,gus|w2:p1,desk|w5:p1,gus|w4:p1,shell,gus|w3:p1';
+check('ordinary rows use oldest request, working A-Z, oldest new, viewed + idle A-Z, shell + SSH A-Z', ordered.ordinary === expected);
+check('repinning preserves identical order and completion history', ordered.vip === expected);
+check('working sibling leaves results unread, using completion sequence to break a tie',
+  ordered.stopped.includes('gus|w10:p1,gus|w6:p2,gus|w2:p1'));
+check('reading one result leaves the sibling new', ordered.viewed.includes('gus|w10:p1,gus|w6:p4,gus|w2:p1'));
+check('reading both restores name order until a new completion',
+  ordered.both.includes('gus|w2:p1,gus|w6:p2,desk|w5:p1') && ordered.fresh === ordered.stopped);
+await hold('.tab[data-view="waiting"]', 700);
+check('Go To shares the project order, including SSH and shell rows',
+  await page.$$eval('#sheet .item', rows => rows.map(r => r.dataset.key || 'shell').join()) === ordered.fresh);
+await page.route('**/api/pane*', r => {
+  const pane = new URL(r.request().url()).searchParams.get('pane');
+  return r.fulfill({ json: { agent: { host: 'gus', pane, status: 'done', agent: 'claude',
+    seq: pane === 'w10:p1' ? 10 : 42, completion_seq: pane === 'w10:p1' ? 10 : 50 }, text: pane, menu: null } });
+});
+await page.click('#sheet .item[data-key="gus|w10:p1"]');
+await page.waitForFunction(() => window.shepr.seenStore.all()['gus|w10:p1']?.seq === 10);
+await page.click('#dnext');
+check('reading an SSH result does not skip the next unread project when the first moves to viewed',
+  await page.evaluate(() => window.shepr.S.cur?.pane === 'w6:p2'));
+await page.waitForFunction(() => window.shepr.seenStore.all()['gus|w6:p2']?.seq === 50);
+check('the tab opened from Go To records only its own completion sequence',
+  await page.evaluate(() => window.shepr.seenStore.all()['gus|w6:p4']?.seq === 30));
+await Promise.all([page.waitForResponse('**/api/queue*'), page.click('#dback')]);
+await page.waitForFunction(() => !document.getElementById('mini').classList.contains('busy'));
 
 // ---- a host name is data, never markup (Law 12)
 b = await setBar([GUS, H('<i id=pwn2>x</i>', 'ok')], '<i id=pwn2>x</i>');

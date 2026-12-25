@@ -8,7 +8,7 @@
      3. No timer, retry or "auto" anything ever sends. A failed send is reported, never repeated.
      4. The private key never leaves the phone: it is generated non-extractable and only signs. */
 'use strict';
-const BUILD = 'v77';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
+const BUILD = 'v78';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
 
 // ---------------------------------------------------------------------------
 // 1. Service worker. Without this, a dead tailnet shows Safari's error page and
@@ -123,6 +123,7 @@ const S = {
   cur: null,          // {host, pane} of the open session
   prevKey: null,      // the session you were on before this one (hold the title to flip back)
   ctx: 'waiting',     // which list the open session came from; prev/next walk it
+  navSeen: null,        // read history when the list was opened, so Next doesn't skip a result
   idx: 0,
   keybuf: [],
   tailText: null,
@@ -408,17 +409,6 @@ function safeRender() {
     if (!S.drawErr) { S.drawErr = true; notify('Shepr could not draw this screen (' + ((e && e.message) || 'error') + '). Reload Shepr; if it stays, the app and the host may be different versions.', true, ['Reload', () => location.reload()], true); }
   }
 }
-// Keep the server's selected project untouched for details and drafts. If it
-// isn't blocked, let a real waiting tab represent the project in the Queue.
-function attentionRow(a) {
-  if (a.status === 'blocked') return a;
-  const t = a.tabs?.find(t => t.status === 'blocked');
-  if (!t) return a;
-  return { host: a.host, pane: t.pane, status: t.status, tabs: a.tabs, wlabel: a.wlabel,
-    project: a.project, workspace: a.workspace, readonly: a.readonly, pinned: a.pinned,
-    title: t.label + ' is waiting for input', agent: t.label };
-}
-const agents = () => (S.q ? S.q.agents.map(attentionRow) : []);
 const byKey = (k) => agents().find((a) => keyOf(a) === k);
 if (!store.get('shepr.all2')) { store.set('shepr.all2', true); store.set('shepr.host', null); }
 const inHost = (a) => !S.host || a.host === S.host;
@@ -426,9 +416,8 @@ const inHost = (a) => !S.host || a.host === S.host;
 const HOST_COLORS = ['#4dd0ff', '#c084fc', '#f472b6', '#5eead4', '#93c5fd', '#fdba74'];
 function hostColor(id) { const hs = (S.q && S.q.hosts) || [], i = hs.findIndex((h) => h.id === id); return HOST_COLORS[(i < 0 ? 0 : i) % HOST_COLORS.length]; }
 function hostPill(id) { const p = el('span', 'hpill', id); p.style.setProperty('--hc', hostColor(id)); return p; }
-const waiting = () => agents().filter((a) => a.status === 'blocked' && inHost(a));
 // A finished session you have opened is "looked at": it stays listed, but no longer says it is unread. Kept on this phone, per finish
-// (the state_change_seq), so the next time it finishes it is unread again.
+// using Herdr's completion sequence, with the old state sequence as a fallback.
 const seenStore = {
   all() { const d = store.get('shepr.seen', {}); return d && typeof d === 'object' && !Array.isArray(d) ? d : {}; },
   mark(k, seq) { const d = this.all(); if (d[k] && d[k].seq === seq) return; d[k] = { seq, at: Date.now() }; const ks = Object.keys(d).sort((x, y) => d[y].at - d[x].at); ks.slice(80).forEach((x) => delete d[x]); store.set('shepr.seen', d); this.mirror(d); },
@@ -437,29 +426,63 @@ const seenStore = {
   mirror(d) { kv('set', 'seen', d || this.all()).catch(() => {}); },
 };
 seenStore.mirror();   // once at start, so what was opened before this build reaches the worker too
-const isSeen = (a) => a.status === 'done' && (seenStore.all()[keyOf(a)] || {}).seq === a.seq;
-const finished = () => agents().filter((a) => a.status === 'done' && !isSeen(a) && inHost(a));
-const finishedSeen = () => agents().filter((a) => a.status === 'done' && isSeen(a) && inHost(a));
-const byName = (a, b) => a.host.localeCompare(b.host) || nm(a).localeCompare(nm(b)) || (a.pane || '').localeCompare(b.pane || '');
-const sleeping = () => agents().filter((a) => a.status === 'idle' && inHost(a)).sort(byName);
-const working = () => agents().filter((a) => a.status === 'working' && inHost(a)).sort((a, b) => (isQuiet(b) - isQuiet(a)) || byName(a, b));   // the quiet ones first: they are the ones to look at
-// Group only the project list. Badges, Next waiting and Wake still see every eligible agent.
-const vipNames = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
-const byVipName = (a, b) => vipNames.compare(nm(a), nm(b)) || byName(a, b) ||
-  (a.workspace_id || '').localeCompare(b.workspace_id || '');
-const regular = (a) => !a.pinned;
-function vipProjects(allHosts = false) {
-  const projects = agents().filter((a) => a.pinned && (allHosts || inHost(a)));
+const completion = a => a.completion_seq ?? a.seq;
+const isSeen = (a, seen = seenStore.all()) => a.status === 'done' && completion(a) != null &&
+  seen[keyOf(a)]?.seq === completion(a);
+
+// Nixr uses one order for both lists. Compare event clocks across hosts, but
+// only compare Herdr sequence numbers on the host that issued them.
+const GROUP = { input: 0, working: 1, unread: 2, other: 3, prompt: 4 };
+const names = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
+const projectID = a => a.workspace_id || a.pane?.split(':')[0] || '';
+const byName = (a, b) => names.compare(nm(a), nm(b)) || a.host.localeCompare(b.host) ||
+  projectID(a).localeCompare(projectID(b));
+const since = a => a.since ?? (a.for_s != null ? (S.q.now || 0) - a.for_s : Infinity);
+const eventSeq = a => (a.status === 'done' ? completion(a) : a.seq) || Infinity;
+const byEvent = (a, b) => since(a) - since(b) || a.host.localeCompare(b.host) || eventSeq(a) - eventSeq(b);
+function compareRows(a, b) {
+  return a.group - b.group ||
+    ((a.group === GROUP.input || a.group === GROUP.unread) && byEvent(a, b)) || byName(a, b);
+}
+function tabRow(a, t) {
+  if (t.pane === a.pane) return a;
+  return { ...t, host: a.host, tabs: a.tabs, wlabel: a.wlabel, project: a.project,
+    workspace: a.workspace, workspace_id: a.workspace_id, readonly: a.readonly, pinned: a.pinned,
+    title: t.status === 'blocked' ? t.label + ' is waiting for input' : t.label, agent: t.label };
+}
+function projectRow(a, seen) {
+  // The selected pane stays intact for details, drafts and sends. Only the
+  // list chooses a representative, and reading one tab leaves its siblings new.
+  const rows = [a];
+  for (const t of a.tabs || []) if (t.pane !== a.pane) rows.push(tabRow(a, t));
+  const request = rows.filter(t => t.status === 'blocked').sort(byEvent)[0];
+  if (request) return { ...request, group: GROUP.input };
+  const busy = rows.find(t => t.status === 'working');
+  if (busy) return { ...busy, group: GROUP.working };
+  const done = rows.filter(t => t.status === 'done');
+  const unread = done.filter(t => !isSeen(t, seen)).sort(byEvent)[0];
+  if (unread) return { ...unread, group: GROUP.unread };
+  const prompt = a.ssh || a.agent === 'tmux' || a.agent === 'ssh';
+  return { ...(done[0] || a), group: prompt ? GROUP.prompt : GROUP.other };
+}
+function agents(seen = seenStore.all()) {
+  return (S.q?.agents || []).map(a => projectRow(a, seen)).sort(compareRows);
+}
+const finished = () => agents().filter(a => a.group === GROUP.unread && inHost(a));
+const finishedSeen = () => agents().filter(a => a.status === 'done' && a.group !== GROUP.unread && inHost(a));
+const sleeping = () => agents().filter(a => a.status === 'idle' && !a.readonly && a.group !== GROUP.prompt && inHost(a));
+const byProject = (a, b) => Number(!!b.pinned) - Number(!!a.pinned) || compareRows(a, b);
+function projectList(allHosts = false) {
+  const projects = agents().filter(a => allHosts || inHost(a));
   for (const h of S.q?.hosts || []) {
     if (h.status !== 'ok' || (!allHosts && S.host && h.id !== S.host)) continue;
-    for (const w of h.asleep_vips || []) {
-      projects.push({ host: h.id, workspace_id: w.workspace_id, wlabel: w.label, status: 'asleep', pinned: true });
+    for (const [list, pinned] of [[h.asleep_vips, true], [h.asleep_projects, false]]) {
+      for (const w of list || []) projects.push({ host: h.id, workspace_id: w.workspace_id,
+        wlabel: w.label, status: 'asleep', pinned, group: GROUP.prompt });
     }
   }
-  return projects.sort(byVipName);
+  return projects.sort(byProject);
 }
-const queueList = () => vipProjects().filter(a => a.pane).concat(
-  waiting().concat(finished(), finishedSeen(), working(), sleeping()).filter(regular));
 
 // ---------------------------------------------------------------------------
 // 6. Icon tab bar
@@ -528,19 +551,19 @@ function paintTabs() {
 // ---------------------------------------------------------------------------
 function ageBox(a) {
   const box = el('div', 'age');
+  const state = a.status === 'done' ? (a.group === GROUP.unread ? 'new' : 'seen') : a.status;
   if (a.for_s != null) {
     const f = fmtAge(a.for_s, a.exact);
     box.textContent = f.main;
     const c = ageClass(a.for_s); if (c) box.classList.add(c);
-    const state = a.status === 'done' ? (a.pinned && isSeen(a) ? 'seen' : 'done') : 'blocked';
-    box.append(el('small', null, a.pinned ? state : (f.sub || state)));
+    box.append(el('small', null, a.pinned || a.status === 'done' ? state : (f.sub || state)));
   } else if (a.status === 'working' && (isQuiet(a) || a.work_s != null)) {
     // A turn Shepr watched begin says how long it has run; one that has written nothing for a while says THAT instead, in amber.
     const quiet = isQuiet(a), f = fmtAge(quiet ? a.quiet_s : a.work_s, true);
     box.textContent = f.main; box.classList.add(quiet ? 'quiet' : 'busy');
     box.append(el('small', null, quiet ? 'quiet' : 'working'));
   } else {
-    box.append(el('span', 'sdot ' + a.status), el('small', null, a.status));
+    box.append(el('span', 'sdot ' + a.status), el('small', null, state));
   }
   return box;
 }
@@ -591,7 +614,7 @@ function itemNode(a, ctx, compact, idx) {
   return n;
 }
 
-function asleepVip(a) {
+function shellRow(a) {
   const n = el('div', 'item asleep'), meta = el('div', 'meta'), t = el('div', 'ttl');
   if (S.q.hosts.length > 1) t.append(hostPill(a.host));
   t.append(nm(a));
@@ -718,8 +741,12 @@ function paintMain() {
     return;
   }
   if (S.tab === 'waiting') {
-    const vip = vipProjects(), w = waiting().filter(regular), d = finished().filter(regular);
-    const ds = finishedSeen().filter(regular), sl = sleeping().filter(regular), wk = working().filter(regular);
+    const projects = projectList(), vip = projects.filter(a => a.pinned);
+    const groups = [[], [], [], [], []];
+    for (const a of projects) if (!a.pinned) groups[a.group].push(a);
+    const [w, wk, d, other, prompts] = groups;
+    const idle = other.some(a => a.status === 'idle' && !a.readonly);
+    const row = (a, i) => a.pane ? itemNode(a, 'waiting', false, i) : shellRow(a);
     if (S.q && S.q.writes) {   // the one big button: a brand-new project (name, folder, the start command)
       const nb = btn('', 'newbig', openNewProject); nb.id = 'newproject';
       nb.append(el('span', 'plus', '+'), el('span', 'lbl', 'Start new'), el('span', 'sub2', 'a new project'));
@@ -735,8 +762,8 @@ function paintMain() {
       const pending = vip.filter(a => a.status === 'blocked');
       if (pending.length) head.append(btn(pending.length + ' waiting', 'mini-btn', () =>
         openDetail(pending[0].host, pending[0].pane, 'waiting')));
-      if (!sl.length && S.q.writes && vip.some(a => a.status === 'idle')) head.append(btn('Wake idle…', 'mini-btn', openWake));
-      vip.forEach((a, i) => list.append(a.pane ? itemNode(a, 'waiting', false, i) : asleepVip(a)));
+      if (!idle && S.q.writes && vip.some(a => a.status === 'idle' && a.group === GROUP.other && !a.readonly)) head.append(btn('Wake idle…', 'mini-btn', openWake));
+      vip.forEach((a, i) => list.append(row(a, i)));
       m.append(head, list);
       list.scrollTop = vipTop;
     }
@@ -746,26 +773,22 @@ function paintMain() {
       e.append(r, el('b', null, 'Nothing needs you' + (S.host ? ' on ' + S.host : '') + '.'));
       m.append(e);
     }
-    if (w.length) { m.append(section(w.every(a => a.for_s != null) ? 'Needs you \u00b7 longest first' : 'Needs you', w.length)); w.forEach((a, i) => m.append(itemNode(a, 'waiting', false, i))); }
-    if (d.length) { m.append(section('Finished, not yet looked at', d.length)); d.forEach((a, i) => m.append(itemNode(a, 'waiting', false, i))); }
-    if (ds.length) { m.append(section('Finished, looked at', ds.length)); ds.forEach((a, i) => m.append(itemNode(a, 'waiting', false, i))); }
-    if (wk.length) { m.append(section('Working', wk.length)); wk.forEach((a, i) => m.append(itemNode(a, 'waiting', false, i))); }
-    if (sl.length) {
-      const h = el('div', 'sec secrow');
-      const t = el('span', null, 'Sleeping '); t.append(el('b', null, '(' + sl.length + ')')); h.append(t);
-      if (S.q.writes) h.append(btn('Wake\u2026', 'mini-btn', openWake));
+    function addGroup(title, items, action) {
+      if (!items.length) return;
+      const h = section(title, items.length);
+      if (items === prompts) h.id = 'asleeprow';
+      if (action && S.q.writes) {
+        h.classList.add('secrow');
+        h.append(btn('Wake…', 'mini-btn', action));
+      }
       m.append(h);
-      sl.forEach((a, i) => m.append(itemNode(a, 'waiting', false, i)));
+      items.forEach((a, i) => m.append(row(a, i)));
     }
-    // Projects with no agent running at all (a terminal sitting at a shell prompt). One row, because there can be
-    // dozens; the picker behind it is searchable and puts the most recently used first.
-    const asleep = (S.q.hosts || []).filter((h) => !S.host || h.id === S.host).reduce((n, h) => n + (h.asleep || 0), 0);
-    if (asleep && S.q.writes) {
-      const h = el('div', 'sec secrow'); h.id = 'asleeprow';
-      const t = el('span', null, 'Asleep '); t.append(el('b', null, '(' + asleep + ')')); h.append(t);
-      h.append(btn('Wake\u2026', 'mini-btn', () => openAsleep()));
-      m.append(h);
-    }
+    addGroup(w.every(a => a.for_s != null) ? 'Needs you · longest first' : 'Needs you', w);
+    addGroup('Working', wk);
+    addGroup('Finished · new', d);
+    addGroup('Viewed & idle', other, idle && openWake);
+    addGroup('Shell & SSH', prompts, prompts.some(a => !a.pane) && (() => openAsleep()));
   } else if (S.tab === 'all') {
     m.append(radarNode(agents().filter(inHost)));   // the Queue already lists every session by state; this shows the fleet at a glance
   } else if (S.tab === 'subs') {
@@ -1841,25 +1864,21 @@ function openGoTo(prefill) {
   const row = el('div', 'btns'); row.style.marginTop = '8px';
   row.append(btn('Close', '', closeSheet));
   box.append(row);
-  const recent = store.get('shepr.recent', []);
-  const ri = (a) => { const i = recent.indexOf(keyOf(a)); return i < 0 ? 99 : i; };
   const draw = () => {
     list.textContent = '';
     const toks = inp.value.toLowerCase().split(/\s+/).filter(Boolean);
-    const rank = (a) => (a.status === 'blocked' ? 0 : a.status === 'done' ? 1 : (recent.indexOf(keyOf(a)) >= 0 ? 2 : 3));
-    const rest = agents().filter(regular).sort((a, b) => rank(a) - rank(b) || ri(a) - ri(b));
-    const hits = vipProjects(true).concat(rest).filter((a) => {
+    const hits = projectList(true).filter((a) => {
       const hay = [a.pinned ? 'vip' : '', a.host, a.wlabel, a.project, a.title, a.workspace, a.pane, a.agent, a.status, a.cwd].join(' ').toLowerCase();
       return toks.every((t) => hay.indexOf(t) >= 0);
     });
     if (!hits.length) list.append(el('div', 'empty', 'Nothing matches.'));
-    hits.slice(0, 60).forEach((a, i) => {
+    hits.forEach((a, i) => {
       if (!i && a.pinned) list.append(section('VIP'));
       if (i && hits[i - 1].pinned && !a.pinned) list.append(section('Projects'));
-      if (!a.pane) { list.append(asleepVip(a)); return; }
+      if (!a.pane) { list.append(shellRow(a)); return; }
       const n = itemNode(a, 'all', false, 0).cloneNode(true);   // clone drops the list gestures
       n.classList.remove('enter');
-      gesture(n, { tap: () => { closeSheet(); openDetail(a.host, a.pane, 'all'); } });
+      gesture(n, { tap: () => { closeSheet(); openDetail(a.host, a.pane, 'go'); } });
       list.append(n);
     });
   };
@@ -2027,7 +2046,9 @@ function openAsleep(target = null) {
   inp.addEventListener('input', draw);
   openSheet(box);
   api('api/asleep').then((r) => {
-    all = (r.items || []).filter(i => target ? i.host === target.host && i.workspace_id === target.workspace_id : inHost(i));
+    all = (r.items || []).filter(i => target ? i.host === target.host && i.workspace_id === target.workspace_id : inHost(i))
+      .sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned) || names.compare(a.label, b.label) ||
+        a.host.localeCompare(b.host) || projectID(a).localeCompare(projectID(b)));
     draw();
   })
     .catch((e) => { list.textContent = ''; list.append(el('div', 'empty', 'Could not list projects: ' + e.message)); });
@@ -2190,13 +2211,8 @@ function openSkipSheet(text, target, opts) {
 // 10. Session view
 // ---------------------------------------------------------------------------
 function navList() {
-  if (S.ctx === 'waiting') {
-    const l = queueList();
-    if (S.cur && S.host && S.cur.host !== S.host) return agents();
-    return l;
-  }
-  if (S.cur && S.host && S.cur.host !== S.host) return agents();
-  return agents().filter(inHost);
+  const allHosts = S.ctx === 'go' || (S.cur && S.host && S.cur.host !== S.host);
+  return agents(S.navSeen || seenStore.all()).filter(a => allHosts || inHost(a)).sort(byProject);
 }
 function projectFor(host, pane) {
   return S.q?.agents.find(a => a.host === host && (a.pane === pane || a.tabs?.some(t => t.pane === pane)));
@@ -2238,10 +2254,9 @@ function openDetail(host, pane, ctx) {
   if (S.cur && (S.cur.host + '|' + S.cur.pane) !== k) S.prevKey = S.cur.host + '|' + S.cur.pane;
   if (tailCtl) { tailCtl.abort(); tailCtl = null; }
   clearTimeout(syncTimer);
+  if (!S.cur) S.navSeen = seenStore.all();
   S.cur = { host, pane }; S.ctx = ctx || S.ctx;
   S.tailText = null; S.menu = null; S.agent = null; S.keybuf = []; S.selSig = null; S.hist = null;
-  const rec = store.get('shepr.recent', []).filter((x) => x !== k);
-  rec.unshift(k); store.set('shepr.recent', rec.slice(0, 12));
   try { history.replaceState(null, '', '#' + encodeURIComponent(host) + '/' + encodeURIComponent(pane)); } catch (e) { /* ignore */ }
   const d = $('detail');
   if (d.hidden) { d.hidden = false; } else { d.style.animation = 'none'; void d.offsetWidth; d.style.animation = S.slideFrom === 'left' ? 'slideinl .28s cubic-bezier(.2,.9,.3,1)' : ''; }
@@ -2261,7 +2276,7 @@ function closeDetail() {
   clearTimeout(syncTimer);
   tailSeq += 1; tailBusy = false; tailWanted = false;
   S.hist = null; S.keybuf = []; $('msg').value = ''; paintStage();
-  $('detail').hidden = true; S.cur = null;
+  $('detail').hidden = true; S.cur = null; S.navSeen = null;
   try { history.replaceState(null, '', location.pathname + location.search); } catch (e) { /* ignore */ }
   fetchQueue(true);
 }
@@ -2351,9 +2366,7 @@ function paintDetailChrome() {
   if (!S.cur) return;
   const project = projectFor(S.cur.host, S.cur.pane);
   const selected = project?.tabs?.find(t => t.pane === S.cur.pane);
-  const qA = selected && project.pane !== S.cur.pane
-    ? { host: S.cur.host, pane: selected.pane, status: selected.status, wlabel: nm(project), title: selected.label }
-    : project;
+  const qA = selected ? tabRow(project, selected) : project;
   paintProjectTabs($('detailtabs'), project?.tabs, S.cur.pane, (pane) => {
     if (!S.sheetOpen && S.cur && projectFor(S.cur.host, pane) === projectFor(S.cur.host, S.cur.pane)) openDetail(S.cur.host, pane);
   });
@@ -2378,7 +2391,7 @@ function paintDetailChrome() {
     $('dstate').removeAttribute('aria-label');
     $('dstate').textContent = (tailBusy && S.tailText === null) ? 'LOADING' : 'GONE'; $('dstate').className = 'state';
   }
-  if (a && a.status === 'done') seenStore.mark(S.cur.host + '|' + S.cur.pane, a.seq);   // you are looking at it
+  if (S.agent?.status === 'done' && completion(S.agent) != null) seenStore.mark(keyOf(S.cur), completion(S.agent));
   paintModelChip(a); paintChangesBtn(a);
   $('dpos').textContent = i >= 0 ? (i + 1) + '/' + l.length : '–/' + l.length;
   $('dprev').disabled = !(l.length && (i > 0 || (i < 0 && S.idx > 0)));

@@ -111,7 +111,7 @@ button{font:inherit;color:inherit}
   overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;scrollbar-color:var(--dim) transparent}
 .vip-list .item{flex:none;gap:8px;min-height:60px;padding:7px 10px}
 .vip-list .item.working{border-left-color:var(--accent)}
-.vip-list .item.asleep .mini-btn{flex:none;padding:0 10px}
+.item.asleep .mini-btn{flex:none;padding:0 10px}
 
 .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 14px}
 .card h2{font-size:16px;color:#fff;margin-bottom:6px}

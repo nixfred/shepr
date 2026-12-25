@@ -1,6 +1,12 @@
 Shepr change log. Newest first.
 Every outside contribution is listed with the contributor's GitHub profile and, when one could be verified, their X profile.
 
+2026-12-25  app and server  v78: Project order matches Nixr
+  - Both VIP and regular projects show the longest waits first, then working projects,
+    oldest unread results, viewed and idle projects, and finally shell and SSH prompts.
+  - Queue, Go To and the navigation arrows agree. The highest priority tab represents each
+    project, and reading one tab keeps other results unread.
+
 2026-12-24  app and server  v77: Herdr and Nixr VIP projects
   - Queue and Go To show each pinned workspace once, in alphabetical order across selected hosts.
     Waiting tabs still count toward the badge. Shell-only VIPs open the existing Wake picker.

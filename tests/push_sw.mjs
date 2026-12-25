@@ -29,6 +29,8 @@ const ag = (pane, status, seq, w) => ({ host: 'gus', pane, status, seq, wlabel: 
 const two = { agents: [ag('w1:p1', 'done', 3, 'alpha'), ag('w2:p1', 'done', 9, 'bravo'), ag('w3:p1', 'working', 1, 'charlie')] };
 const d1 = say(two, { 'gus|w1:p1': { seq: 3 } });
 check('lock screen: a finished session you already opened is not announced again', d1.title === 'bravo finished' && d1.body === 'bravo');
+const redraw = { agents: [{ ...ag('w1:p1', 'done', 17, 'alpha'), completion_seq: 3 }] };
+check('lock screen: a state refresh preserves a viewed completion', say(redraw, { 'gus|w1:p1': { seq: 3 } }).title === 'Shepr');
 const d2 = say(two, { 'gus|w1:p1': { seq: 3 }, 'gus|w2:p1': { seq: 9 } });
 check('lock screen: when every finished session was opened, it says nothing is waiting, with no names', d2.title === 'Shepr' && /Nothing is waiting/.test(d2.body) && !/alpha|bravo/.test(JSON.stringify(d2)));
 const d3 = say(two, { 'gus|w1:p1': { seq: 2 } });

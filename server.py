@@ -1423,8 +1423,13 @@ def select_main_agents(agents, ws_active_tab, tabs=()):
             tid = a.get("tab_id")
             if isinstance(tid, str) and tid and tid not in members:
                 order_idx, name = tab_info.get((val, tid), (len(tab_info), ""))
-                members[tid] = (order_idx, {"pane": a["pane_id"], "label": name or a.get("agent") or tid,
-                                            "status": a.get("agent_status") or "unknown"})
+                tab = {"pane": a["pane_id"], "label": name or a.get("agent") or tid,
+                       "status": a.get("agent_status") or "unknown"}
+                if a.get("state_change_seq") is not None:
+                    tab["seq"] = a["state_change_seq"]
+                if a.get("completion_seq") is not None:
+                    tab["completion_seq"] = a["completion_seq"]
+                members[tid] = (order_idx, tab)
         if len(members) > 1 and winner.get("tab_id"):
             winner["_tabs"] = [item for _, item in sorted(members.values(), key=lambda v: (v[0], _pane_num_key(v[1]["pane"])))]
         hb = sum(1 for x in group[1:] if x.get("agent_status") == "blocked")
@@ -1488,6 +1493,44 @@ class WorkspaceInfo(NamedTuple):
 
 HOST_WS_CACHE = {}   # last complete workspace listing per host, including pins across a transient read failure
 NO_WORKSPACES = WorkspaceInfo({}, {}, set(), set())
+SSH_CACHE = {}
+
+
+def _ssh_workspaces(host, agents, panes):
+    """Only mixed workspaces need a check. Shell-only workspaces already sort last.
+
+    Use Herdr's own read-only process info. Limit time spent on remote lookups
+    and reuse results while the same terminal stays at the same revision.
+    """
+    busy = {a.get("workspace_id") for a in agents if a["agent_status"] in ("blocked", "working")}
+    mixed = {a.get("workspace_id") for a in agents} - busy - {None}
+    ssh = {a.get("workspace_id") for a in agents if a.get("agent") in ("ssh", "tmux")}
+    ids = {a["pane_id"] for a in agents}
+    now = time.monotonic()
+    cache = SSH_CACHE.get(host["id"], {})
+    keep = {}
+    for p in panes:
+        if not isinstance(p, dict) or p.get("agent"):
+            continue
+        wid, pid = p.get("workspace_id"), p.get("pane_id")
+        if wid not in mixed or wid in ssh or not isinstance(pid, str) or pid in ids or not PANE_RE.fullmatch(pid):
+            continue
+        key = (pid, p.get("terminal_id"), p.get("revision"))
+        hit = cache.get(key)
+        if not hit or hit[0] <= now:
+            if time.monotonic() - now >= 0.5:
+                continue
+            try:
+                result = run_herdr(host["machine"], ["pane", "process-info", "--pane", pid], timeout=1)
+                fg = result["result"]["process_info"].get("foreground_processes") or []
+                hit = (now + 30, any(os.path.basename(proc.get("name") or "") == "ssh" for proc in fg))
+            except (HerdrError, KeyError, TypeError, AttributeError):
+                hit = (now + 10, False)
+        keep[key] = hit
+        if hit[1]:
+            ssh.add(wid)
+    SSH_CACHE[host["id"]] = keep
+    return ssh
 
 
 def _prune_runtime_caches(now):
@@ -1546,20 +1589,22 @@ def _poll_host(host):
     # Surface herdr panes attached to remote/nested tmux sessions (e.g. ssh host tmux attach)
     # that `herdr agent list` omits; let them compete inside select_main_agents() so an active
     # ssh/tmux tab is never hidden by a helper agent while still enforcing strictly 1 row per workspace.
+    ssh = set()
     try:
         plist = run_herdr(host["machine"], ["pane", "list"], timeout=9)["result"]["panes"]
         if isinstance(plist, list):
             seen_pids = {a["pane_id"] for a in agents}
             for p in plist:
-                # An id-pinned workspace may have no Herdr label. Use its first pane's
+                # A workspace may have no Herdr label. Use its first pane's
                 # directory for display only, never to decide whether it is a VIP.
                 wid = p.get("workspace_id") if isinstance(p, dict) else None
-                if wid in info.pinned and not ws.get(wid):
+                if wid in ws and not ws[wid]:
                     cwd = str(p.get("cwd") or p.get("foreground_cwd") or "")
                     ws[wid] = os.path.basename(cwd.rstrip("/")) or wid
                 if _is_herdr_tmux_pane(p) and p["pane_id"] not in seen_pids:
                     seen_pids.add(p["pane_id"])
                     agents.append(_pane_to_tmux_agent(p))
+            ssh = _ssh_workspaces(host, agents, plist)
     except (HerdrError, KeyError, TypeError):
         pass
     all_agents = list(agents)
@@ -1571,6 +1616,9 @@ def _poll_host(host):
         except (HerdrError, KeyError, TypeError):
             pass  # older Herdr versions can still use agent names
     agents = select_main_agents(agents, info.active_tabs, tabs if isinstance(tabs, list) else [])
+    for a in agents:
+        if a.get("workspace_id") in ssh:
+            a["_ssh"] = True
     for a in [x for x in agents if x["agent_status"] == "blocked"][:64]:
         if a.get("_ask"):
             continue
@@ -1632,11 +1680,11 @@ def _poll_and_publish(h):
             info = HOST_WS_CACHE.get(h["id"], NO_WORKSPACES)
             asleep = info.asleep.difference(a.get("workspace_id") for a in agents)
             entry["asleep"] = len(asleep)
-            # A shell-only VIP belongs in the project list, never in agent counts or send targets.
-            sleeping_pins = asleep & info.pinned
-            if sleeping_pins:
-                entry["asleep_vips"] = [{"workspace_id": wid, "label": ws.get(wid) or wid}
-                                        for wid in sorted(sleeping_pins)]
+            # Shell projects sort alongside SSH prompts. Keep them out of agent counts
+            # and send targets. Retain the VIP list for phones still running v77.
+            for key, ids in (("asleep_vips", asleep & info.pinned), ("asleep_projects", asleep - info.pinned)):
+                if ids:
+                    entry[key] = [{"workspace_id": wid, "label": ws.get(wid) or wid} for wid in sorted(ids)]
         for a in agents:
             entry["counts"][a["agent_status"]] = entry["counts"].get(a["agent_status"], 0) + 1
             shaped.append(shape_agent(h, a, ws))
@@ -1661,9 +1709,11 @@ def poll_all(wait=2.0):
         for hid in [k for k in HOST_SNAP if k not in HOST_ORDER]:
             del HOST_SNAP[hid]
             HOST_WS_CACHE.pop(hid, None)
+            SSH_CACHE.pop(hid, None)
         for h in hosts:
             if not h["enabled"]:
                 HOST_WS_CACHE.pop(h["id"], None)
+                SSH_CACHE.pop(h["id"], None)
                 HOST_SNAP[h["id"]] = {"agents": [], "entry": {"id": h["id"], "kind": h["kind"], "status": "disabled", "counts": {}, "asleep": 0, "last_ok": None,
                                                              "error": f"saved machine is disabled (herdr machine enable {h['id']})"}}
     futs = []
@@ -1687,9 +1737,11 @@ def shape_agent(host, a, ws):
         **({"pinned": True} if host.get("kind") != "tmux" and
            a.get("workspace_id") in HOST_WS_CACHE.get(host["id"], NO_WORKSPACES).pinned else {}),
         **({"tabs": a["_tabs"]} if a.get("_tabs") else {}),
+        **({"ssh": True} if a.get("_ssh") else {}),
         **({"readonly": True} if host.get("kind") == "tmux" else {}),   # the phone hides every control that would send
         "host": host["id"], "pane": a["pane_id"], "agent": a.get("agent") or "?",
         "status": a["agent_status"], "seq": a.get("state_change_seq"),
+        "workspace_id": a.get("workspace_id"), "completion_seq": a.get("completion_seq"),
         "title": a.get("terminal_title_stripped") or a.get("terminal_title") or a["pane_id"],
         "cwd": cwd, "project": os.path.basename(cwd.rstrip("/")) or cwd or "?",
         "workspace": ws.get(a.get("workspace_id")) or a.get("workspace_id"),
@@ -1729,6 +1781,21 @@ def shell_build():
 BOOT_BUILD = shell_build()   # the app version this server process started with (the live shell_build() follows the files on disk)
 
 
+def _queue_age(host, row, now):
+    """The poller tracks every pane. Copy the current event age even for background tabs."""
+    key = f"{host}|{row['pane']}|{row.get('seq')}"
+    if row["status"] in ("blocked", "done"):
+        s = STATE["seen"].get(f"{key}|{row['status']}")
+        if s:
+            row.update(since=s["t"], exact=s["exact"], basis=s["basis"], for_s=max(0, int(now - s["t"])))
+    elif row["status"] == "working":
+        w = WORKING.get(key)
+        if w and w["exact"]:
+            row["work_s"] = max(0, int(now - w["t"]))
+        if row.get("active_at"):
+            row["quiet_s"] = max(0, int(now - max(row["active_at"], w["t"] if w and w["exact"] else row["active_at"])))
+
+
 def build_queue():
     now = time.time()
     with LOCK:
@@ -1741,16 +1808,11 @@ def build_queue():
             if ag and now - (r.get("t") or 0) <= 3600:
                 risk_by.setdefault((ag["host"], ag["pane"]), {"level": r.get("level"), "what": r.get("what"), "t": r.get("t")})
         for a in agents:
-            if a["status"] in ("blocked", "done"):
-                s = STATE["seen"].get(f"{a['host']}|{a['pane']}|{a['seq']}|{a['status']}")
-                if s:
-                    a.update(since=s["t"], exact=s["exact"], basis=s["basis"], for_s=max(0, int(now - s["t"])))
-            elif a["status"] == "working":
-                w = WORKING.get(f"{a['host']}|{a['pane']}|{a['seq']}")
-                if w and w["exact"]:
-                    a["work_s"] = max(0, int(now - w["t"]))
-                if a.get("active_at"):
-                    a["quiet_s"] = max(0, int(now - max(a["active_at"], w["t"] if w and w["exact"] else a["active_at"])))
+            _queue_age(a["host"], a, now)
+            if a.get("tabs"):
+                a["tabs"] = [dict(t) for t in a["tabs"]]
+                for t in a["tabs"]:
+                    _queue_age(a["host"], t, now)
             if (a["host"], a["pane"]) in risk_by:
                 a["risk"] = risk_by[(a["host"], a["pane"])]
             a.pop("active_at", None)
@@ -3641,7 +3703,7 @@ def _asleep_host(h):
 
 
 def asleep_view():
-    """Every project with no agent running, newest conversation first, across all enabled hosts. Hosts are read in parallel,
+    """Every project with no agent running, VIPs first, across all enabled hosts. Hosts are read in parallel,
     and one the poller already knows is down is reported at once instead of costing two 9 s ssh timeouts."""
     items, errors, futs = [], [], {}
     for h in discover_hosts():
@@ -3658,7 +3720,7 @@ def asleep_view():
             items += f.result()
         except (HerdrError, KeyError, TypeError) as e:
             errors.append({"host": h["id"], "error": str(e)[:160]})
-    items.sort(key=lambda i: (not i["pinned"], 0 if i["pinned"] else -(i["last"] or 0), i["label"].casefold(), i["host"]))
+    items.sort(key=lambda i: (not i["pinned"], i["label"].casefold(), i["host"], i["workspace_id"]))
     return {"items": items[:400], "errors": errors, "at": time.time()}
 
 

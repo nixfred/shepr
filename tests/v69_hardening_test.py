@@ -129,7 +129,8 @@ try:
         check("VIP survives transient failure once per project, asleep VIP is not an agent",
               len(sample["agents"]) == 1 and sample["agents"][0].get("pinned") and
               sample["entry"]["counts"] == {"idle": 1} and sample["entry"]["asleep"] == 2 and
-              sample["entry"]["asleep_vips"] == [{"workspace_id": "w2", "label": "Shell"}])
+              sample["entry"]["asleep_vips"] == [{"workspace_id": "w2", "label": "Shell"}] and
+              sample["entry"]["asleep_projects"] == [{"workspace_id": "w3", "label": "Regular"}])
         check("other hosts and named sessions cannot inherit local VIPs",
               not srv.workspace_pins("remote", spaces) and not srv.workspace_pins(srv.Session("test"), spaces))
         ws_fail["on"] = False
@@ -151,6 +152,47 @@ try:
         check("malformed file falls back to live pins", srv.workspace_pins(None, spaces) == {"w1"})
         spaces[0]["tokens"] = None
         check("markerless Herdr divider ends the VIP block", srv.workspace_pins("remote", spaces) == {"w1", "w2"})
+
+        # One workspace with an idle main tab, a result and a request. Each
+        # eligible tab keeps its own sequence and clock, even between polls.
+        inputs = [{"workspace_id": "w1", "pane_id": f"w1:p{i}", "tab_id": f"t{i}",
+                   "agent_status": state, "state_change_seq": i, "completion_seq": 15 if i == 2 else None}
+                  for i, state in enumerate(("idle", "done", "blocked"), 1)]
+        base = srv.select_main_agents(inputs, {"w1": "t1"})[0]
+        initial = srv.SNAP["agents"]
+        try:
+            srv.SNAP["agents"] = [srv.shape_agent(h, base, ws1)]
+            for i, state in [(2, "done"), (3, "blocked")]:
+                srv.STATE["seen"][f"hub|w1:p{i}|{i}|{state}"] = {"t": 100 + i, "exact": True, "basis": "observed"}
+            row = srv.build_queue()["agents"][0]
+            tabs = row["tabs"]
+            check("background tabs retain state, completion and first-seen time independently",
+                  row["status"] == "idle" and row["workspace_id"] == "w1" and
+                  tabs[1]["seq"] == 2 and tabs[1]["completion_seq"] == 15 and
+                  tabs[1]["since"] == 102 and tabs[2]["since"] == 103 and
+                  "since" not in base["_tabs"][1])
+        finally:
+            srv.SNAP["agents"] = initial
+            for i, state in [(2, "done"), (3, "blocked")]:
+                srv.STATE["seen"].pop(f"hub|w1:p{i}|{i}|{state}", None)
+
+        probes = []
+        def process_info(machine, args, **kw):
+            probes.append(args)
+            return {"result": {"process_info": {"foreground_processes": [{"name": "/usr/bin/ssh"}]}}}
+        srv.run_herdr = process_info
+        panes = [{"pane_id": "w1:p4", "workspace_id": "w1", "terminal_id": "term", "revision": 2},
+                 {"pane_id": "w2:p1", "workspace_id": "w2"}]
+        check("busy projects and shell-only workspaces require no SSH probe",
+              not srv._ssh_workspaces(h, inputs, panes) and not probes)
+        check("SSH in another tab marks a mixed workspace once per revision",
+              srv._ssh_workspaces(h, inputs[:1], panes) == {"w1"} and
+              srv._ssh_workspaces(h, inputs[:1], panes) == {"w1"} and
+              probes == [["pane", "process-info", "--pane", "w1:p4"]])
+        panes[0]["revision"] += 1
+        srv.run_herdr = lambda *args, **kwargs: {"result": {"process_info": {"foreground_processes": [{"name": "bash"}]}}}
+        check("leaving SSH clears the prompt priority on the next revision",
+              not srv._ssh_workspaces(h, inputs[:1], panes))
     finally:
         if prev_socket is not None:
             os.environ["HERDR_SOCKET_PATH"] = prev_socket

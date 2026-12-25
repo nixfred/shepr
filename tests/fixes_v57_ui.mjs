@@ -145,12 +145,12 @@ try {
     const S = window.shepr.S;
     S.q.hosts = [
       { id: 'hub', kind: 'local', status: 'ok', counts: { blocked: 1, done: 1 } },
-      { id: 'lab', kind: 'tmux', status: 'ok', counts: { working: 1 } },
+      { id: 'lab', kind: 'tmux', status: 'ok', counts: { idle: 1 } },
     ];
     S.q.agents = [
       { host: 'hub', pane: 'w1:p1', status: 'blocked', agent: 'claude', wlabel: 'projA', project: 'projA', seq: 1 },
       { host: 'hub', pane: 'w2:p1', status: 'done', agent: 'claude', wlabel: 'projB', project: 'projB', seq: 2 },
-      { host: 'lab', pane: 'w1:p1', status: 'working', agent: 'tmux', readonly: true, wlabel: 'work', project: 'work', seq: 3 },
+      { host: 'lab', pane: 'w1:p1', status: 'idle', agent: 'tmux', readonly: true, wlabel: 'work', project: 'work', seq: null },
     ];
     window.shepr.paintMain();
   });

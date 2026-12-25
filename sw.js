@@ -2,7 +2,7 @@
    Goal: when the tailnet is unreachable, the user sees YOUR app with YOUR message,
    not Safari's error page. It is NOT a general offline database. */
 
-const VERSION = 'shepr-v77';
+const VERSION = 'shepr-v78';
 // The app shell: everything needed to paint a useful screen with no network.
 const SHELL = ['./', 'index.html', 'app.css', 'app.js', 'manifest.webmanifest', 'icons/icon-180.png', 'icons/icon-192.png'];
 
@@ -143,7 +143,7 @@ async function swQueue() {
 // app mirrors what you have opened into IndexedDB under 'seen' ({"host|pane": {seq}}). Without it the lock screen counted sessions you had read.
 function swDescribe(q, seen) {
   const mine = seen && typeof seen === 'object' && !Array.isArray(seen) ? seen : {};
-  const unread = (a) => { const e = mine[a.host + '|' + a.pane]; return !(e && e.seq === a.seq); };
+  const unread = (a) => { const e = mine[a.host + '|' + a.pane]; return !(e && e.seq === (a.completion_seq ?? a.seq)); };
   const name = (a) => a.wlabel || a.project || 'a session';
   const list = (l) => { const n = [...new Set(l.map(name))]; return n.slice(0, 3).join(', ') + (n.length > 3 ? ' +' + (n.length - 3) : ''); };
   const blocked = q.agents.flatMap(a => {

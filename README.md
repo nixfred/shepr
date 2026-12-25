@@ -121,7 +121,7 @@ To remove it, run `omarchy plugin remove nixfred.shepr`. That deletes the plugin
 
 | Tab | What |
 |---|---|
-| **Queue** | **VIP** projects appear first, sorted by name. Other projects follow under **Needs you** (longest wait first), **Finished**, **Working** and **Sleeping**. The badge counts waiting projects in every section. Pull down to refresh. |
+| **Queue** | **VIP** projects appear first. Both lists put requests for input first, then running work, new results, viewed or idle projects and finally shell or SSH prompts. The badge counts waiting projects in every section. Pull down to refresh. |
 | **Radar** | Every session on every host as a radar, with the counts (waiting, finished, working, idle) and the longest wait above it (below). |
 | **Subs** | Your Claude and Grok subscriptions (Codex, Google and Kimi too, if you turn them on in Settings > Subs) on one animated page: how much of each plan is used, and whether you are banked, on pace or behind (below). |
 | **Hosts** | Hosts herdr can reach (turn saved ones on or off), tmux sessions on machines that have no herdr (read only), and a scan for more: your tailnet, and a LAN range if you name one. |
@@ -131,7 +131,20 @@ The Queue and Radar show **every host at once**; each session carries a coloured
 
 **Named herdr sessions count too.** Besides herdr's default session, every *running* named session on the same machine (`herdr --session work`) is a host of its own, called `gus/work`, so its agents reach the queue, the badge and the push notifications and you can answer them like any other. It is the same machine, so Shepr treats it as local, not as a remote host. A session that is not running is not shown. `SHEPR_SESSIONS` limits it (below). Sessions on *other* machines are still the machine's default session only.
 
-### VIP projects
+### Project order
+
+The Queue and Go To use the same order inside **VIP** and the regular project list.
+
+1. **Needs you** starts with the longest unanswered request.
+2. **Working** lists running projects A to Z.
+3. **Finished · new** starts with the oldest result you haven't opened on this phone.
+4. **Viewed & idle** lists read results and idle agents together A to Z.
+5. **Shell & SSH** lists shell prompts and SSH sessions together A to Z.
+
+The highest priority tab supplies the row and opens when you tap it. If one tab is working and
+another has a new result, that result stays unread. Opening one result leaves the other tabs alone.
+The arrows follow project order and skip workspaces without an agent or a viewable terminal.
+The waiting badge always goes to the oldest request across all hosts, including regular projects.
 
 Pin or unpin a workspace in Herdr or Nixr. The Queue and Go To pick up changes on refresh. The VIP list
 scrolls independently. Each project appears once, even when a different tab is asking for input. A pinned
@@ -327,7 +340,7 @@ shows five more things.
   prompts on, the same check runs on the dialog: the confirm sheet says what the approval would allow, and Send stays dead for 2.5
   seconds instead of 0.7.
 - **Quiet, and everything stopped.** A working agent whose session has written nothing for 15 minutes (`SHEPR_QUIET_MIN`) is
-  marked **quiet**, in amber, first among the working: a long step, or a stuck one, either way worth a look. Otherwise a working
+  marked **quiet** in amber and keeps its place in alphabetical order. Otherwise a working
   row says how long its turn has run. And when nothing is working any more while something waits on you, the top of the Queue
   says **EVERYTHING HAS STOPPED**, since when, and how many are waiting.
 - **Activity, and while you were away.** A strip in the Queue draws the last 24 hours as ticks; the sheet behind it lists what
@@ -353,8 +366,9 @@ In a Claude session that is waiting for its next prompt, the **Model** chip next
 
 ### Wake a project that is asleep
 
-At the bottom of the Queue, **Asleep (N)** counts projects with no agent running, including VIPs. **Wake…**
-opens a searchable list with VIPs first and other projects ordered by recent use. Choose **Resume last** or **Fresh session**, then **Claude**, **Codex** or
+Tap **Wake…** on a shell project to choose an agent for that workspace. The **Shell & SSH** heading
+also offers a searchable list with VIPs first and names sorted A to Z within each group.
+Choose **Resume last** or **Fresh session**, then **Claude**, **Codex** or
 **Antigravity** on each project. Tapping one shows exactly what will be typed (`claude --continue`, `codex resume --last`, or a plain
 `claude` / `codex`) and the directory, and nothing runs until you confirm. It refuses unless that terminal is sitting at an
 idle shell prompt, so it can never type into a build, an editor or a running program, and it checks again at the moment you
@@ -386,7 +400,7 @@ Existing folder can start it. Three things are its own:
 
 ### Wake
 
-**Sleeping > Wake…** lists the idle sessions (all ticked) and one message (default "Continue where you left off.").
+**Viewed & idle > Wake…** lists the idle sessions (all ticked) and one message (default "Continue where you left off.").
 **Review** shows every target and the exact text; **Wake them** sends one prompt each, half a second apart. It only
 ever touches **idle or finished** sessions: a blocked one is a question waiting on you, and is refused outright, so
 this can never answer or approve a dialog. A session that moved on since you looked is skipped. It declines while

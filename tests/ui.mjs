@@ -141,11 +141,11 @@ const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', arg
   check('reload keeps this phone paired (key survives)', (await page.$$('.item')).length >= 3);
   check('page does not scroll (Law 17)', await page.evaluate(() => document.documentElement.scrollHeight <= innerHeight + 1));
 
-  // ---- queue order: needs you, then working, then sleeping last
+  // ---- the isolated session has waiting, working and idle agents
   const secs = await page.$$eval('#main .sec', (n) => n.map((x) => x.textContent.trim().split(' ')[0]));
   console.log('   sections:', secs.join(' > '));
-  const tail = secs.filter((x) => x !== 'Asleep');   // the Asleep row (projects with no agent) always comes last of all
-  check('queue order: Needs you before Working before Sleeping, then Asleep', secs.indexOf('Needs') === 0 && tail.indexOf('Sleeping') === tail.length - 1 && (tail.indexOf('Working') === -1 || tail.indexOf('Working') < tail.indexOf('Sleeping')) && (secs.indexOf('Asleep') === -1 || secs.indexOf('Asleep') === secs.length - 1));
+  const tail = secs.filter((x) => x !== 'Shell');
+  check('queue order: Needs you, Working, Viewed & idle, then any shells', secs.indexOf('Needs') === 0 && tail.indexOf('Viewed') === tail.length - 1 && (tail.indexOf('Working') === -1 || tail.indexOf('Working') < tail.indexOf('Viewed')) && (secs.indexOf('Shell') === -1 || secs.indexOf('Shell') === secs.length - 1));
   const statuses = await page.$$eval('#main .item', (n) => n.map((x) => x.classList.contains('blocked') ? 'b' : x.classList.contains('working') ? 'w' : 'i').join(''));
   check('rows are ordered blocked, then working, then sleeping', /^b+w*i*$/.test(statuses));
 
@@ -496,7 +496,8 @@ const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', arg
     await tap(page, '.tab[data-view=waiting]'); await page.waitForTimeout(300);
     await page.waitForFunction(() => (window.shepr.S.q.hosts || []).some((h) => h.asleep >= 2), null, { timeout: 15000 }).catch(async () => { await page.click('#refresh'); await page.waitForTimeout(4000); });
     await page.waitForSelector('#asleeprow .mini-btn', { timeout: 8000 });
-    check('asleep: the queue has one "Asleep (N)" row with a Wake button, not a row per project', /Asleep/.test(await page.textContent('#asleeprow')) && (await page.$$('#main .item')).length < 12);
+    check('asleep: shell projects appear below a single section with a Wake button',
+      /Shell & SSH/.test(await page.textContent('#asleeprow')) && (await page.$$('#main .item.asleep')).length >= 2);
     await page.screenshot({ path: `${OUT}/a1-asleep-row.png` });
     await page.click('#asleeprow .mini-btn');
     await page.waitForSelector('#sheet:not([hidden]) .hrow', { timeout: 8000 }).catch(async (e) => { console.log('   picker sheet text:', JSON.stringify((await page.textContent('#sheet')).slice(0, 200))); throw e; });
@@ -1134,13 +1135,13 @@ const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', arg
 
   // ---- finished sessions you have opened are "looked at", per finish
   {
-    const r = await page.evaluate(() => { const S = window.shepr, a0 = S.S.q.agents[0], fake = Object.assign({}, a0, { pane: 'wZZ:p9', status: 'done', seq: 777, wlabel: 'finisher' }), key = fake.host + '|' + fake.pane;
+    const r = await page.evaluate(() => { const S = window.shepr, a0 = S.S.q.agents[0], fake = { host: a0.host, pane: 'wZZ:p9', status: 'done', seq: 777, wlabel: 'finisher' }, key = fake.host + '|' + fake.pane;
       S.S.q.agents.push(fake); localStorage.removeItem('shepr.seen');
       const before = [S.finished().length, S.finishedSeen().length]; S.seenStore.mark(key, 777); const after = [S.finished().length, S.finishedSeen().length];
       S.paintMain(); const heads = [...document.querySelectorAll('#main .sec')].map((n) => n.textContent);
       fake.seq = 778; const again = [S.finished().length, S.finishedSeen().length];
       S.S.q.agents.pop(); localStorage.removeItem('shepr.seen'); S.paintMain(); return { before, after, heads, again }; });
-    check('looked at: a finished session starts as not yet looked at, and once opened moves to "Finished, looked at"', r.before.join() === '1,0' && r.after.join() === '0,1' && r.heads.some((h) => /Finished, looked at/.test(h)) && !r.heads.some((h) => /not yet looked at/.test(h)));
+    check('looked at: a new result joins viewed and idle sessions when opened', r.before.join() === '1,0' && r.after.join() === '0,1' && r.heads.some((h) => /Viewed & idle/.test(h)) && !r.heads.some((h) => /Finished · new/.test(h)));
     check('looked at: when it finishes again it is unread again', r.again.join() === '1,0');
   }
 
@@ -1575,12 +1576,12 @@ const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', arg
       const row = (a) => document.querySelector('.item[data-key="' + a.host + '|' + a.pane + '"]');
       out.busy = row(w).querySelector('.age').className + '|' + row(w).querySelector('.age').textContent;
       w.quiet_s = lim + 2 * 60; w.risk = { level: 'danger', what: 'discarded local changes (git reset --hard)', t: S.q.now - 480 };
-      if (idle[0]) { idle[0].status = 'working'; idle[0].work_s = 120; }
+      if (idle[0]) { idle[0].status = 'working'; idle[0].work_s = 120; idle[0].wlabel = 'Alpha'; w.wlabel = 'Zulu'; }
       S.q.fleet = { working: 0, blocked: 3, done: 1, stopped_at: S.q.now - 900 };
       window.shepr.paintMain();
       out.quiet = row(w).querySelector('.age').className + '|' + row(w).querySelector('.age').textContent;
       out.risk = row(w).querySelector('.sub.risk') ? row(w).querySelector('.sub.risk').className + '|' + row(w).querySelector('.sub.risk').textContent : null;
-      out.first = idle[0] ? [...document.querySelectorAll('.item.working')][0].dataset.key === w.host + '|' + w.pane : true;
+      out.sorted = !!idle[0] && !!(row(idle[0]).compareDocumentPosition(row(w)) & Node.DOCUMENT_POSITION_FOLLOWING);
       out.stopped = document.getElementById('stopped') ? document.getElementById('stopped').textContent : null;
       out.isq = [window.shepr.isQuiet(w), window.shepr.isQuiet(Object.assign({}, w, { quiet_s: lim - 1 })), window.shepr.isQuiet(Object.assign({}, w, { status: 'idle' }))];
       S.tab = 'all'; window.shepr.paintMain(); out.radar = document.querySelectorAll('.radar .rdot.quiet').length; S.tab = 'waiting'; window.shepr.paintMain();
@@ -1589,7 +1590,7 @@ const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', arg
     check('queue: a working agent whose turn Shepr watched begin says how long it has run', /busy/.test(drawn.busy) && /41m/.test(drawn.busy) && /working/.test(drawn.busy));
     check('queue: one that has written nothing for the host\'s threshold says QUIET, in its own colour, with how long', /quiet/.test(drawn.quiet) && new RegExp((drawn.lim + 2) + 'm').test(drawn.quiet));
     check('queue: quiet is working AND past the threshold, nothing else', drawn.isq.join() === 'true,false,false');
-    check('queue: the quiet one is listed first among the working', drawn.first === true);
+    check('queue: the quiet indicator keeps working projects in name order', drawn.sorted === true);
     check('queue: a row says what its agent ran in the last hour, and when, without the command', /danger/.test(drawn.risk) && /discarded local changes · 8m ago/.test(drawn.risk) && !/reset --hard/.test(drawn.risk));
     check('queue: when nothing is working any more and something waits, the top of the Queue says so', /EVERYTHING HAS STOPPED/.test(drawn.stopped) && /15m ago/.test(drawn.stopped) && /3 waiting on you, 1 finished/.test(drawn.stopped));
     check('radar: a quiet agent\'s dot is marked', drawn.radar === 1);
