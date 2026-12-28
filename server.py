@@ -69,6 +69,8 @@ sys.path.insert(0, HERE)   # usage.py sits beside this file, whichever way it wa
 import usage  # noqa: E402
 import live as shepr_live  # noqa: E402   (the Lock Screen Live Activity: ios/ draws it, this feeds it)
 import watch as shepr_watch  # noqa: E402   (what the agents here have been doing, from Claude Code's own session files)
+import ws_terminal  # noqa: E402   (RFC 6455 live PTY WebSocket bridge for Nixr iOS)
+WS_TICKETS = ws_terminal.TicketStore()
 HERDR = os.environ.get("HERDR_BIN", "herdr")
 LOCAL = os.environ.get("SHEPR_LABEL") or socket.gethostname().split(".")[0]
 READONLY = os.environ.get("SHEPR_READONLY") == "1"
@@ -6091,6 +6093,42 @@ class Handler(SimpleHTTPRequestHandler):
                 if need_host(q.get("host", ""))["kind"] != "local":
                     raise HerdrError("remote_unsupported", "photos and files can only be sent to sessions on this host: the file is stored here")
                 return self.json_out(200, save_upload(raw, re.sub(r"[^a-z]", "", q.get("ext", "").lower())[:5], viewer))
+            if post and u.path == "/api/terminal/ticket":
+                host = need_host(body.get("host", ""))
+                if host.get("kind") == "tmux":
+                    raise HerdrError("tmux_read_only", f"{host['id']} is a tmux host: live PTY attach is not available")
+                pane = body.get("pane_id") or body.get("pane") or ""
+                if not isinstance(pane, str) or not PANE_RE.match(pane):
+                    raise HerdrError("bad_pane", "not a pane id")
+                pr = run_herdr(host["machine"], ["pane", "get", pane], timeout=8)
+                live_pane = (pr.get("result") or {}).get("pane") if isinstance(pr, dict) else None
+                live_tid = live_pane.get("terminal_id") if isinstance(live_pane, dict) else None
+                if not isinstance(live_tid, str) or not ws_terminal.TERMINAL_RE.match(live_tid):
+                    raise HerdrError("no_pane", "pane has no attachable terminal")
+                req_tid = body.get("terminal_id")
+                if req_tid is not None and req_tid != live_tid:
+                    raise HerdrError("stale_pane", "terminal changed on the host; refresh before attaching")
+                mode = body.get("mode", "auto")
+                if mode not in ("auto", "control", "shared", "observe"):
+                    raise HerdrError("bad_request", "invalid terminal mode")
+                if READONLY:
+                    mode = "observe"
+                try:
+                    cols = int(body.get("cols", 80))
+                    rows = int(body.get("rows", 24))
+                except (TypeError, ValueError):
+                    raise HerdrError("bad_request", "cols and rows must be numbers")
+                return self.json_out(200, WS_TICKETS.issue(
+                    device=viewer,
+                    host_id=host["id"],
+                    machine=host["machine"],
+                    is_session=isinstance(host["machine"], Session),
+                    pane_id=pane,
+                    terminal_id=live_tid,
+                    mode=mode,
+                    cols=cols,
+                    rows=rows,
+                ))
             if post and u.path == "/api/send/prepare":
                 return self.json_out(200, build_plan(body))
             if post and u.path == "/api/send/commit":
@@ -6119,10 +6157,51 @@ class Handler(SimpleHTTPRequestHandler):
                 msg += " A failed write may still have landed: read the pane before trying again."
             return self.json_out(500, {"error": "internal", "message": msg})
 
+    def handle_ws_terminal(self, u):
+        net = self.network_gate(False)
+        if net is None:
+            return
+        upgrade = (self.headers.get("Upgrade") or "").strip().lower()
+        conn = (self.headers.get("Connection") or "").lower()
+        ws_key = self.headers.get("Sec-WebSocket-Key") or ""
+        if upgrade != "websocket" or "upgrade" not in conn or not ws_key.strip():
+            return self.json_out(400, {"error": "bad_request", "message": "WebSocket upgrade headers required"})
+        q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        ticket = WS_TICKETS.pop(q.get("ticket", ""))
+        if not ticket:
+            return self.json_out(401, {"error": "unauthorized", "message": "missing, expired, or already-used terminal ticket"})
+        if ticket["device"] not in devices():
+            return self.json_out(403, {"error": "revoked", "message": "device is no longer paired"})
+        try:
+            accept = ws_terminal.ws_accept_key(ws_key)
+        except ValueError:
+            return self.json_out(400, {"error": "bad_request", "message": "invalid Sec-WebSocket-Key"})
+        self.disarm()
+        self.close_connection = True
+        if getattr(self, "_slot", False):
+            self._slot = False
+            IDLE_SLOTS.release()
+        resp = (
+            "HTTP/1.1 101 Switching Protocols\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+        ).encode("ascii")
+        self.wfile.write(resp)
+        self.wfile.flush()
+        ws_terminal.serve_websocket(
+            self.connection,
+            ticket,
+            HERDR,
+            lambda did: did in devices(),
+        )
+
     def do_GET(self):
         u = self._safe_url()
         if u is None:
             return self.json_out(400, {"error": "bad_request", "message": "malformed request URL"})
+        if u.path == "/api/ws/terminal":
+            return self.handle_ws_terminal(u)
         if u.path.startswith("/api/"):
             return self.api(False)
         super().do_GET()
