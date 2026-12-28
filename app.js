@@ -8,7 +8,7 @@
      3. No timer, retry or "auto" anything ever sends. A failed send is reported, never repeated.
      4. The private key never leaves the phone: it is generated non-extractable and only signs. */
 'use strict';
-const BUILD = 'v79';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
+const BUILD = 'v80';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
 
 // ---------------------------------------------------------------------------
 // 1. Service worker. Without this, a dead tailnet shows Safari's error page and
@@ -391,6 +391,7 @@ function fetchQueue(fresh) {
     const newerCar = keepLocalCar ? S.q.car : null;
     S.q = q;
     if (newerCar && S.q) S.q.car = newerCar;
+    observeQueue(q);
     setOnline(!q.cached); safeRender(); if (!q.cached) { appIsStale(q.build); updateBadge(); if (!S.ledgerAt || Date.now() - S.ledgerAt > 60000) loadLedger(); loadActivity(false); afterQueue(); }
     // The app files can be newer than the server process behind them (files are served live, the server only changes when
     // it restarts). New buttons then fail in confusing ways, so say it plainly once.
@@ -417,37 +418,102 @@ const HOST_COLORS = ['#4dd0ff', '#c084fc', '#f472b6', '#5eead4', '#93c5fd', '#fd
 function hostColor(id) { const hs = (S.q && S.q.hosts) || [], i = hs.findIndex((h) => h.id === id); return HOST_COLORS[(i < 0 ? 0 : i) % HOST_COLORS.length]; }
 function hostPill(id) { const p = el('span', 'hpill', id); p.style.setProperty('--hc', hostColor(id)); return p; }
 // A finished session you have opened is "looked at": it stays listed, but no longer says it is unread. Kept on this phone, per finish
-// using Herdr's completion sequence, with the old state sequence as a fallback.
+// using Herdr's completion sequence, with the old state sequence as a fallback (covers both done and working -> idle finishes).
 const seenStore = {
   all() { const d = store.get('shepr.seen', {}); return d && typeof d === 'object' && !Array.isArray(d) ? d : {}; },
-  mark(k, seq) { const d = this.all(); if (d[k] && d[k].seq === seq) return; d[k] = { seq, at: Date.now() }; const ks = Object.keys(d).sort((x, y) => d[y].at - d[x].at); ks.slice(80).forEach((x) => delete d[x]); store.set('shepr.seen', d); this.mirror(d); },
+  mark(k, seq) { const d = this.all(); if (d[k] && d[k].seq === seq) return false; d[k] = { seq, at: Date.now() }; const ks = Object.keys(d).sort((x, y) => d[y].at - d[x].at); ks.slice(200).forEach((x) => delete d[x]); store.set('shepr.seen', d); this.mirror(d); return true; },
   // The notification worker cannot read localStorage, so the same record is kept in IndexedDB for it: the lock screen then names only the
   // finished sessions this list calls unread. Best effort: without it the lock screen counts every finished session, as it used to.
   mirror(d) { kv('set', 'seen', d || this.all()).catch(() => {}); },
 };
 seenStore.mirror();   // once at start, so what was opened before this build reaches the worker too
+// Monotonic last-worked timestamps per project ("host|workspace_id"): projects retired from Active or opened float to the top of Standby.
+const workedStore = {
+  all() { const d = store.get('shepr.worked', {}); return d && typeof d === 'object' && !Array.isArray(d) ? d : {}; },
+  get(k) { const v = this.all()[k]; return typeof v === 'number' && Number.isFinite(v) ? v : 0; },
+  touch(k, now = Date.now()) {
+    if (!k) return 0;
+    const d = this.all();
+    let floor = 0;
+    for (const v of Object.values(d)) if (typeof v === 'number' && v > floor) floor = v;
+    const t = Math.max(now, floor + 1);
+    d[k] = t;
+    const ks = Object.keys(d).sort((x, y) => (d[y] || 0) - (d[x] || 0));
+    ks.slice(300).forEach((x) => delete d[x]);
+    store.set('shepr.worked', d);
+    return t;
+  },
+};
+// Client-side working/blocked -> idle completion tracker so unseen idle finishes stay in Active until viewed.
+const idleDoneStore = {
+  all() { const d = store.get('shepr.idledone', {}); return d && typeof d === 'object' && !Array.isArray(d) ? d : {}; },
+  set(k, seq, at = Date.now()) {
+    const d = this.all();
+    d[k] = { seq, at };
+    const ks = Object.keys(d).sort((x, y) => (d[y]?.at || 0) - (d[x]?.at || 0));
+    ks.slice(200).forEach((x) => delete d[x]);
+    store.set('shepr.idledone', d);
+  },
+  clear(k) { const d = this.all(); if (k in d) { delete d[k]; store.set('shepr.idledone', d); } },
+  matches(a) {
+    if (!a || a.status !== 'idle') return false;
+    const e = this.all()[keyOf(a)];
+    return !!(e && e.seq === a.seq);
+  },
+};
 const completion = a => a.completion_seq ?? a.seq;
 const isSeen = (a, seen = seenStore.all()) => a.status === 'done' && completion(a) != null &&
   seen[keyOf(a)]?.seq === completion(a);
+const isUnseenIdleFinish = (a, seen = seenStore.all()) => {
+  if (!a || a.status !== 'idle') return false;
+  if (!(a.idle_finished || idleDoneStore.matches(a))) return false;
+  return a.seq != null ? seen[keyOf(a)]?.seq !== a.seq : true;
+};
+const isUnseenFinish = (a, seen = seenStore.all()) =>
+  (a.status === 'done' && !isSeen(a, seen)) || isUnseenIdleFinish(a, seen);
 
-// Nixr uses one order for both lists. Compare event clocks across hosts, but
-// only compare Herdr sequence numbers on the host that issued them.
+// Nixr Command / Active / Standby ordering. Compare event clocks across hosts,
+// and only compare Herdr sequence numbers on the host that issued them.
 const GROUP = { input: 0, working: 1, unread: 2, other: 3, prompt: 4 };
 const names = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
 const projectID = a => a.workspace_id || a.pane?.split(':')[0] || '';
+const projectKey = a => (a.host || '') + '|' + projectID(a);
+const isCommand = a => a?.command === true;
+const isBossActiveRow = (a) => {
+  if (!a || isCommand(a)) return false;
+  if (a.boss_active) return true;
+  const list = S.q && Array.isArray(S.q.boss_active) ? S.q.boss_active : null;
+  return !!(list && a.repo_key && list.includes(String(a.repo_key).toLowerCase()));
+};
+const isActiveProject = (a) => !isCommand(a) && (
+  a.group === GROUP.input || a.group === GROUP.working || a.group === GROUP.unread || isBossActiveRow(a)
+);
 const byName = (a, b) => names.compare(nm(a), nm(b)) || a.host.localeCompare(b.host) ||
   projectID(a).localeCompare(projectID(b));
 const since = a => a.since ?? (a.for_s != null ? (S.q.now || 0) - a.for_s : Infinity);
 const eventSeq = a => (a.status === 'done' ? completion(a) : a.seq) || Infinity;
 const byEvent = (a, b) => since(a) - since(b) || a.host.localeCompare(b.host) || eventSeq(a) - eventSeq(b);
+const workedAt = (a, wmap = workedStore.all()) => {
+  const local = Number(wmap[projectKey(a)]) || 0;
+  const remote = a.worked_at ? Number(a.worked_at) * 1000 : 0;
+  return Math.max(local, remote);
+};
 function compareRows(a, b) {
   return a.group - b.group ||
     ((a.group === GROUP.input || a.group === GROUP.unread) && byEvent(a, b)) || byName(a, b);
 }
+function standbyOrdered(list, wmap = workedStore.all()) {
+  return list.slice().sort((a, b) => {
+    const wa = workedAt(a, wmap), wb = workedAt(b, wmap);
+    if (wa !== wb) return wb - wa;
+    return a.group - b.group || byName(a, b);
+  });
+}
 function tabRow(a, t) {
   if (t.pane === a.pane) return a;
   return { ...t, host: a.host, tabs: a.tabs, wlabel: a.wlabel, project: a.project,
-    workspace: a.workspace, workspace_id: a.workspace_id, readonly: a.readonly, pinned: a.pinned,
+    workspace: a.workspace, workspace_id: a.workspace_id, readonly: a.readonly,
+    command: a.command, boss_active: a.boss_active, repo_key: a.repo_key, worked_at: a.worked_at,
     title: t.status === 'blocked' ? t.label + ' is waiting for input' : t.label, agent: t.label };
 }
 function projectRow(a, seen) {
@@ -459,9 +525,9 @@ function projectRow(a, seen) {
   if (request) return { ...request, group: GROUP.input };
   const busy = rows.find(t => t.status === 'working');
   if (busy) return { ...busy, group: GROUP.working };
-  const done = rows.filter(t => t.status === 'done');
-  const unread = done.filter(t => !isSeen(t, seen)).sort(byEvent)[0];
+  const unread = rows.filter(t => isUnseenFinish(t, seen)).sort(byEvent)[0];
   if (unread) return { ...unread, group: GROUP.unread };
+  const done = rows.filter(t => t.status === 'done');
   const prompt = a.ssh || a.agent === 'tmux' || a.agent === 'ssh';
   return { ...(done[0] || a), group: prompt ? GROUP.prompt : GROUP.other };
 }
@@ -471,17 +537,78 @@ function agents(seen = seenStore.all()) {
 const finished = () => agents().filter(a => a.group === GROUP.unread && inHost(a));
 const finishedSeen = () => agents().filter(a => a.status === 'done' && a.group !== GROUP.unread && inHost(a));
 const sleeping = () => agents().filter(a => a.status === 'idle' && !a.readonly && a.group !== GROUP.prompt && inHost(a));
-const byProject = (a, b) => Number(!!b.pinned) - Number(!!a.pinned) || compareRows(a, b);
-function projectList(allHosts = false) {
-  const projects = agents().filter(a => allHosts || inHost(a));
+function partitionProjects(allHosts = false, seen = seenStore.all()) {
+  const rows = agents(seen).filter(a => allHosts || inHost(a));
+  const seenWs = new Set(rows.map(projectKey));
   for (const h of S.q?.hosts || []) {
     if (h.status !== 'ok' || (!allHosts && S.host && h.id !== S.host)) continue;
-    for (const [list, pinned] of [[h.asleep_vips, true], [h.asleep_projects, false]]) {
-      for (const w of list || []) projects.push({ host: h.id, workspace_id: w.workspace_id,
-        wlabel: w.label, status: 'asleep', pinned, group: GROUP.prompt });
+    for (const list of [h.asleep_projects, h.asleep_vips]) {
+      for (const w of list || []) {
+        const pk = h.id + '|' + w.workspace_id;
+        if (seenWs.has(pk)) continue;
+        seenWs.add(pk);
+        rows.push({
+          host: h.id, workspace_id: w.workspace_id, wlabel: w.label, status: 'asleep',
+          command: !!w.command, boss_active: !!w.boss_active, repo_key: w.repo_key, worked_at: w.worked_at,
+          group: GROUP.prompt,
+        });
+      }
     }
   }
-  return projects.sort(byProject);
+  const command = rows.find(isCommand) || null;
+  const active = rows.filter(a => !isCommand(a) && isActiveProject(a)).sort(compareRows);
+  const standby = standbyOrdered(rows.filter(a => !isCommand(a) && !isActiveProject(a)));
+  return { command, active, standby };
+}
+function projectList(allHosts = false, seen = seenStore.all()) {
+  const { command, active, standby } = partitionProjects(allHosts, seen);
+  return (command ? [command] : []).concat(active, standby);
+}
+
+// Observe poll transitions: capture client-side working/blocked -> idle finishes and touch workedStore
+// whenever a project retires from Active into Standby so Standby orders by Last Worked.
+const prevPaneStatus = {};
+let prevActiveSet = null;
+function observeQueue(q) {
+  if (!q || !Array.isArray(q.agents)) return;
+  const now = Date.now();
+  const liveKeys = new Set();
+  const seen = seenStore.all();
+  for (const a of q.agents) {
+    const panes = [a];
+    for (const t of a.tabs || []) if (t.pane !== a.pane) panes.push(tabRow(a, t));
+    for (const p of panes) {
+      const k = keyOf(p);
+      liveKeys.add(k);
+      const prev = prevPaneStatus[k];
+      if (p.status === 'idle') {
+        if (prev && (prev.status === 'working' || prev.status === 'blocked')) {
+          idleDoneStore.set(k, p.seq, now);
+          workedStore.touch(projectKey(p), now);
+        } else if (p.idle_finished) {
+          idleDoneStore.set(k, p.seq, (p.since ? p.since * 1000 : now));
+        } else if (!idleDoneStore.matches(p)) {
+          idleDoneStore.clear(k);
+        }
+      } else {
+        idleDoneStore.clear(k);
+        if (prev && prev.status !== p.status && (p.status === 'working' || p.status === 'blocked' || p.status === 'done')) {
+          workedStore.touch(projectKey(p), now);
+        }
+      }
+      prevPaneStatus[k] = { status: p.status, seq: p.seq };
+    }
+  }
+  for (const k of Object.keys(prevPaneStatus)) if (!liveKeys.has(k)) delete prevPaneStatus[k];
+  const { active, standby } = partitionProjects(true, seen);
+  const curActive = new Set(active.map(projectKey));
+  if (prevActiveSet) {
+    for (const p of standby) {
+      const pk = projectKey(p);
+      if (prevActiveSet.has(pk)) workedStore.touch(pk, now);
+    }
+  }
+  prevActiveSet = curActive;
 }
 
 // ---------------------------------------------------------------------------
@@ -551,19 +678,20 @@ function paintTabs() {
 // ---------------------------------------------------------------------------
 function ageBox(a) {
   const box = el('div', 'age');
-  const state = a.status === 'done' ? (a.group === GROUP.unread ? 'new' : 'seen') : a.status;
-  if (a.for_s != null) {
+  const unread = a.group === GROUP.unread;
+  const state = unread ? 'new' : (a.status === 'done' ? 'seen' : a.status);
+  if (a.for_s != null && (a.status === 'blocked' || a.status === 'done' || unread)) {
     const f = fmtAge(a.for_s, a.exact);
     box.textContent = f.main;
     const c = ageClass(a.for_s); if (c) box.classList.add(c);
-    box.append(el('small', null, a.pinned || a.status === 'done' ? state : (f.sub || state)));
+    box.append(el('small', null, unread || a.status === 'done' ? state : (f.sub || state)));
   } else if (a.status === 'working' && (isQuiet(a) || a.work_s != null)) {
     // A turn Shepr watched begin says how long it has run; one that has written nothing for a while says THAT instead, in amber.
     const quiet = isQuiet(a), f = fmtAge(quiet ? a.quiet_s : a.work_s, true);
     box.textContent = f.main; box.classList.add(quiet ? 'quiet' : 'busy');
     box.append(el('small', null, quiet ? 'quiet' : 'working'));
   } else {
-    box.append(el('span', 'sdot ' + a.status), el('small', null, state));
+    box.append(el('span', 'sdot ' + (unread ? 'done' : a.status)), el('small', null, state));
   }
   return box;
 }
@@ -586,19 +714,21 @@ function draftGlance(text) {
   return ((words.length > 60 ? words.slice(0, 59) + '\u2026' : words) || 'unsent') + tail;
 }
 function itemNode(a, ctx, compact, idx) {
-  const n = el('div', 'item ' + a.status + (compact ? ' compact' : ''));
+  const n = el('div', 'item ' + (a.group === GROUP.unread ? 'done' : a.status) + (compact ? ' compact' : '') + (isCommand(a) ? ' cmd' : ''));
   n.dataset.key = keyOf(a);
   const k = ctx + '/' + keyOf(a);
   if (!S.shown.has(k) && !REDUCED) { n.classList.add('enter'); n.style.setProperty('--i', Math.min(idx || 0, 9)); }
   S.shown.add(k);
   if (compact) {
-    const d = el('div', 'age'); d.append(el('span', 'sdot ' + a.status)); d.style.flexBasis = '18px';
+    const d = el('div', 'age'); d.append(el('span', 'sdot ' + (a.group === GROUP.unread ? 'done' : a.status))); d.style.flexBasis = '18px';
     n.append(d);
   } else n.append(ageBox(a));
   const m = el('div', 'meta');
   const t = el('div', 'ttl');
   if (S.q && S.q.hosts.length > 1) t.append(hostPill(a.host));
   t.append(label(a));
+  if (isCommand(a)) t.append(el('span', 'atag cmd-tag', 'COMMAND'));
+  else if (isBossActiveRow(a) && a.group >= GROUP.other) t.append(el('span', 'atag boss-tag', 'BOSS'));
   if (a.agent && a.agent !== 'claude' && a.agent !== '?') t.append(el('span', 'atag', a.agent));   // Claude is the default; anything else says what it is
   let sub = el('div', 'sub', a.title);
   if (a.status === 'blocked' && a.ask) {   // say WHAT it is waiting on, so a wrong "waiting" is obvious at a glance
@@ -615,9 +745,11 @@ function itemNode(a, ctx, compact, idx) {
 }
 
 function shellRow(a) {
-  const n = el('div', 'item asleep'), meta = el('div', 'meta'), t = el('div', 'ttl');
+  const n = el('div', 'item asleep' + (isCommand(a) ? ' cmd' : '')), meta = el('div', 'meta'), t = el('div', 'ttl');
   if (S.q.hosts.length > 1) t.append(hostPill(a.host));
   t.append(nm(a));
+  if (isCommand(a)) t.append(el('span', 'atag cmd-tag', 'COMMAND'));
+  else if (isBossActiveRow(a)) t.append(el('span', 'atag boss-tag', 'BOSS'));
   meta.append(t, el('div', 'sub', 'No agent running'));
   n.append(ageBox(a), meta);
   if (S.q.writes) n.append(btn('Wake…', 'mini-btn', () => openAsleep(a)));
@@ -727,8 +859,6 @@ function paintMain() {
     return;
   }
   const keep = m.scrollTop;
-  const oldVIP = $('vips');
-  const vipTop = oldVIP && oldVIP.dataset.host === (S.host || '') ? oldVIP.scrollTop : 0;
   m.textContent = '';
   m.classList.toggle('radarpage', S.tab === 'all');   // the radar page is one fixed screen: the numbers on top, the radar filling the rest
   m.classList.toggle('setpage', S.tab === 'settings');   // Settings is one fixed screen too: four sections behind a bar, each fitting without scrolling
@@ -741,11 +871,7 @@ function paintMain() {
     return;
   }
   if (S.tab === 'waiting') {
-    const projects = projectList(), vip = projects.filter(a => a.pinned);
-    const groups = [[], [], [], [], []];
-    for (const a of projects) if (!a.pinned) groups[a.group].push(a);
-    const [w, wk, d, other, prompts] = groups;
-    const idle = other.some(a => a.status === 'idle' && !a.readonly);
+    const { command, active, standby } = partitionProjects(false);
     const row = (a, i) => a.pane ? itemNode(a, 'waiting', false, i) : shellRow(a);
     if (S.q && S.q.writes) {   // the one big button: a brand-new project (name, folder, the start command)
       const nb = btn('', 'newbig', openNewProject); nb.id = 'newproject';
@@ -754,41 +880,48 @@ function paintMain() {
       const lg = ledgerStrip(); if (lg) m.append(lg);
     }
     [filterStrip(), stoppedStrip(), catchUpCard(), pushNudge(), activityStrip()].forEach((n) => { if (n) m.append(n); });
-    if (vip.length) {
-      const head = section('VIP', vip.length), list = el('div', 'vip-list');
-      head.classList.add('vip-heading');
-      list.id = 'vips'; list.dataset.host = S.host || '';
-      list.setAttribute('role', 'region'); list.setAttribute('aria-label', 'VIP projects');
-      const pending = vip.filter(a => a.status === 'blocked');
-      if (pending.length) head.append(btn(pending.length + ' waiting', 'mini-btn', () =>
-        openDetail(pending[0].host, pending[0].pane, 'waiting')));
-      if (!idle && S.q.writes && vip.some(a => a.status === 'idle' && a.group === GROUP.other && !a.readonly)) head.append(btn('Wake idle…', 'mini-btn', openWake));
-      vip.forEach((a, i) => list.append(row(a, i)));
-      m.append(head, list);
-      list.scrollTop = vipTop;
+    // 1. Sticky COMMAND slot pinned above Active and Standby
+    if (command) {
+      const slot = el('div', 'cmd-slot'); slot.id = 'cmdslot';
+      slot.setAttribute('role', 'region'); slot.setAttribute('aria-label', 'Command project');
+      const chead = section('Command'); chead.classList.add('cmd-heading');
+      slot.append(chead, row(command, 0));
+      m.append(slot);
     }
-    if (!vip.length && !w.length && !d.length) {
-      const e = el('div', 'empty');
+    // 2. ACTIVE section: Needs input > Working > Finished unseen > Boss Active (hugs natural height)
+    const ahead = section('Active', active.length); ahead.id = 'active-head'; ahead.classList.add('active-heading');
+    const pending = active.filter(a => a.status === 'blocked');
+    if (pending.length) ahead.append(btn(pending.length + ' waiting', 'mini-btn', () =>
+      openDetail(pending[0].host, pending[0].pane, 'waiting')));
+    m.append(ahead);
+    if (active.length) {
+      const alist = el('div', 'active-list'); alist.id = 'active-list';
+      alist.setAttribute('role', 'region'); alist.setAttribute('aria-label', 'Active projects');
+      active.forEach((a, i) => alist.append(row(a, i)));
+      m.append(alist);
+    } else {
+      const e = el('div', 'empty active-empty');
       const r = el('div', 'radar tiny'); r.append(el('i'), el('i'), el('i'), el('b'));
       e.append(r, el('b', null, 'Nothing needs you' + (S.host ? ' on ' + S.host : '') + '.'));
       m.append(e);
     }
-    function addGroup(title, items, action) {
-      if (!items.length) return;
-      const h = section(title, items.length);
-      if (items === prompts) h.id = 'asleeprow';
-      if (action && S.q.writes) {
-        h.classList.add('secrow');
-        h.append(btn('Wake…', 'mini-btn', action));
+    // 3. Matte divider + STANDBY section ordered by Last Worked recency
+    if (standby.length) {
+      const div = el('div', 'as-divider'); div.setAttribute('aria-hidden', 'true');
+      m.append(div);
+      const shead = section('Standby', standby.length); shead.id = 'standby-head'; shead.classList.add('standby-heading');
+      shead.append(el('span', 'sec-meta', 'Last worked'));
+      const hasIdle = standby.some(a => a.pane && a.status === 'idle' && !a.readonly && a.group !== GROUP.prompt);
+      const hasShell = standby.some(a => !a.pane);
+      if (S.q.writes && (hasIdle || hasShell)) {
+        shead.append(btn('Wake…', 'mini-btn', hasIdle ? openWake : () => openAsleep()));
       }
-      m.append(h);
-      items.forEach((a, i) => m.append(row(a, i)));
+      m.append(shead);
+      const slist = el('div', 'standby-list'); slist.id = 'standby-list';
+      slist.setAttribute('role', 'region'); slist.setAttribute('aria-label', 'Standby projects');
+      standby.forEach((a, i) => slist.append(row(a, i)));
+      m.append(slist);
     }
-    addGroup(w.every(a => a.for_s != null) ? 'Needs you · longest first' : 'Needs you', w);
-    addGroup('Working', wk);
-    addGroup('Finished · new', d);
-    addGroup('Viewed & idle', other, idle && openWake);
-    addGroup('Shell & SSH', prompts, prompts.some(a => !a.pane) && (() => openAsleep()));
   } else if (S.tab === 'all') {
     m.append(radarNode(agents().filter(inHost)));   // the Queue already lists every session by state; this shows the fleet at a glance
   } else if (S.tab === 'subs') {
@@ -1867,20 +2000,30 @@ function openGoTo(prefill) {
   const draw = () => {
     list.textContent = '';
     const toks = inp.value.toLowerCase().split(/\s+/).filter(Boolean);
-    const hits = projectList(true).filter((a) => {
-      const hay = [a.pinned ? 'vip' : '', a.host, a.wlabel, a.project, a.title, a.workspace, a.pane, a.agent, a.status, a.cwd].join(' ').toLowerCase();
+    const { command, active, standby } = partitionProjects(true);
+    const match = (a, bucket) => {
+      const hay = [bucket, a.boss_active ? 'boss' : '', a.host, a.wlabel, a.project, a.title, a.workspace, a.pane, a.agent, a.status, a.cwd].join(' ').toLowerCase();
       return toks.every((t) => hay.indexOf(t) >= 0);
-    });
-    if (!hits.length) list.append(el('div', 'empty', 'Nothing matches.'));
-    hits.forEach((a, i) => {
-      if (!i && a.pinned) list.append(section('VIP'));
-      if (i && hits[i - 1].pinned && !a.pinned) list.append(section('Projects'));
-      if (!a.pane) { list.append(shellRow(a)); return; }
-      const n = itemNode(a, 'all', false, 0).cloneNode(true);   // clone drops the list gestures
-      n.classList.remove('enter');
-      gesture(n, { tap: () => { closeSheet(); openDetail(a.host, a.pane, 'go'); } });
-      list.append(n);
-    });
+    };
+    const buckets = [
+      ['Command', command && match(command, 'command') ? [command] : []],
+      ['Active', active.filter((a) => match(a, 'active'))],
+      ['Standby', standby.filter((a) => match(a, 'standby'))],
+    ];
+    let total = 0;
+    for (const [title, hits] of buckets) {
+      if (!hits.length) continue;
+      total += hits.length;
+      list.append(section(title, title === 'Command' ? null : hits.length));
+      hits.forEach((a) => {
+        if (!a.pane) { list.append(shellRow(a)); return; }
+        const n = itemNode(a, 'all', false, 0).cloneNode(true);   // clone drops the list gestures
+        n.classList.remove('enter');
+        gesture(n, { tap: () => { closeSheet(); openDetail(a.host, a.pane, 'go'); } });
+        list.append(n);
+      });
+    }
+    if (!total) list.append(el('div', 'empty', 'Nothing matches.'));
   };
   inp.addEventListener('input', draw);
   draw();
@@ -2042,7 +2185,8 @@ function openAsleep(target = null) {
       const meta = el('div', 'meta');
       const seen = START_AGENTS.filter(([ag]) => it[ag]).map(([ag, name]) => name + ' ' + agoText(it[ag])).join(' · ');
       const tt = el('div', 'ttl'); if (target || multiHost()) tt.append(hostPill(it.host)); tt.append(it.label);
-      if (it.pinned) tt.append(el('span', 'atag', 'VIP'));
+      if (it.command) tt.append(el('span', 'atag cmd-tag', 'COMMAND'));
+      else if (it.boss_active) tt.append(el('span', 'atag boss-tag', 'BOSS'));
       meta.append(tt,
                   el('div', 'sub', (seen ? seen + ' · ' : '') + it.cwd.replace(/^\/home\/[^/]+/, '~')));
       r.append(meta);
@@ -2061,7 +2205,8 @@ function openAsleep(target = null) {
   openSheet(box);
   api('api/asleep').then((r) => {
     all = (r.items || []).filter(i => target ? i.host === target.host && i.workspace_id === target.workspace_id : inHost(i))
-      .sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned) || names.compare(a.label, b.label) ||
+      .sort((a, b) => Number(!!b.command) - Number(!!a.command) || Number(!!b.boss_active) - Number(!!a.boss_active) ||
+        (Number(b.worked_at) || 0) - (Number(a.worked_at) || 0) || names.compare(a.label, b.label) ||
         a.host.localeCompare(b.host) || projectID(a).localeCompare(projectID(b)));
     draw();
   })
@@ -2226,7 +2371,7 @@ function openSkipSheet(text, target, opts) {
 // ---------------------------------------------------------------------------
 function navList() {
   const allHosts = S.ctx === 'go' || (S.cur && S.host && S.cur.host !== S.host);
-  return agents(S.navSeen || seenStore.all()).filter(a => allHosts || inHost(a)).sort(byProject);
+  return projectList(allHosts, S.navSeen || seenStore.all()).filter(a => !!a.pane);
 }
 function projectFor(host, pane) {
   return S.q?.agents.find(a => a.host === host && (a.pane === pane || a.tabs?.some(t => t.pane === pane)));
@@ -2270,6 +2415,8 @@ function openDetail(host, pane, ctx) {
   clearTimeout(syncTimer);
   if (!S.cur) S.navSeen = seenStore.all();
   S.cur = { host, pane }; S.ctx = ctx || S.ctx;
+  const openedProj = projectFor(host, pane);
+  workedStore.touch(projectKey(openedProj || { host, pane }));
   S.tailText = null; S.menu = null; S.agent = null; S.keybuf = []; S.selSig = null; S.hist = null;
   try { history.replaceState(null, '', '#' + encodeURIComponent(host) + '/' + encodeURIComponent(pane)); } catch (e) { /* ignore */ }
   const d = $('detail');
@@ -2410,7 +2557,13 @@ function paintDetailChrome() {
     $('dstate').removeAttribute('aria-label');
     $('dstate').textContent = (tailBusy && S.tailText === null) ? 'LOADING' : 'GONE'; $('dstate').className = 'state';
   }
-  if (S.agent?.status === 'done' && completion(S.agent) != null) seenStore.mark(keyOf(S.cur), completion(S.agent));
+  if (S.agent && a) {
+    const seq = a.status === 'done' ? completion(a) : (isUnseenIdleFinish(a) ? a.seq : null);
+    if (seq != null && seenStore.mark(keyOf(S.cur), seq)) {
+      idleDoneStore.clear(keyOf(S.cur));
+      workedStore.touch(projectKey(project || a));
+    }
+  }
   paintModelChip(a); paintChangesBtn(a);
   $('dpos').textContent = i >= 0 ? (i + 1) + '/' + l.length : '–/' + l.length;
   $('dprev').disabled = !(l.length && (i > 0 || (i < 0 && S.idx > 0)));
@@ -4249,4 +4402,4 @@ async function boot() {
   hideSplash(false);
 }
 boot();
-window.shepr = { openBurn, ACT, BURN, isQuiet, fmtTok, awayWords, checkAway, noteLook, openActivity, openChanges, burnCard, fetchBurn, loadActivity, safeRender, S, ping, fetchQueue, standalone, signHeaders, renderBlocks, appIsStale, BUILD, liveCut, syncHistory, prepareUpload, loadLedger, fmtDur, paceLive, budgetVerdict, drafts, prefs, PREFS, currentModel, seenStore, isSeen, finished, finishedSeen, paintMain, paintHostbar, budgetGuidance, hostRow, paintTailAge, subCard, switchTab, api, openAsleep, openNewProject, openCarApprove, endCarSession, sendTalk, sendTalkKey, stepCarPane, pollCarStatus };
+window.shepr = { openBurn, ACT, BURN, isQuiet, fmtTok, awayWords, checkAway, noteLook, openActivity, openChanges, burnCard, fetchBurn, loadActivity, safeRender, S, ping, fetchQueue, standalone, signHeaders, renderBlocks, appIsStale, BUILD, liveCut, syncHistory, prepareUpload, loadLedger, fmtDur, paceLive, budgetVerdict, drafts, prefs, PREFS, currentModel, seenStore, workedStore, idleDoneStore, isSeen, isUnseenFinish, isCommand, isActiveProject, standbyOrdered, partitionProjects, observeQueue, finished, finishedSeen, paintMain, paintHostbar, budgetGuidance, hostRow, paintTailAge, subCard, switchTab, api, openAsleep, openNewProject, openCarApprove, endCarSession, sendTalk, sendTalkKey, stepCarPane, pollCarStatus };

@@ -930,9 +930,10 @@ def load_state():
         with open(state_path("seen.json")) as f:
             d = json.load(f)
         d.setdefault("hosts", {}); d.setdefault("seen", {})
+        d.setdefault("idle_done", {}); d.setdefault("worked", {})
         return d
     except (OSError, ValueError):
-        return {"hosts": {}, "seen": {}}
+        return {"hosts": {}, "seen": {}, "idle_done": {}, "worked": {}}
 
 
 def save_state(d):
@@ -1091,10 +1092,28 @@ def _blocked_fp(a):
     return [ask.get("q") or "", int(ask.get("n") or 0), bool(ask.get("menu")), bool(ask.get("multi"))]
 
 
+LAST_STATUS = {}    # (host_id, pane_id) -> last observed agent_status (for detecting working/blocked -> idle finishes)
+WORKED_MAX = 400
+
+
+def touch_worked(host_id, workspace_id, now=None):
+    """Record monotonic last-worked timestamp for a workspace so Standby orders most recently worked first."""
+    if not host_id or not workspace_id:
+        return
+    t = float(time.time() if now is None else now)
+    worked = STATE.setdefault("worked", {})
+    floor = max((float(v) for v in worked.values() if isinstance(v, (int, float))), default=0.0)
+    worked[f"{host_id}|{workspace_id}"] = t if t > floor else round(floor + 0.001, 3)
+    if len(worked) > WORKED_MAX + 50:
+        for k, _ in sorted(worked.items(), key=lambda kv: float(kv[1]))[:-WORKED_MAX]:
+            worked.pop(k, None)
+
+
 def note_seen(host, agents, now, ws=None, published=None):
-    """Record the first time each blocked/done agent was seen in its current state.
-    Tracks all panes on the host so collapsing/switching tabs never loses state or fires
-    spurious done/answered events, while only logging/pushing transitions for published main panes."""
+    """Record the first time each blocked/done agent was seen in its current state, track working/blocked -> idle
+    finishes so unseen idle completions stay in Active until viewed, and persist workspace last-worked recency.
+    Tracks all panes on the host so collapsing/switching tabs never loses state or fires spurious events,
+    while only logging/pushing transitions for published main panes."""
     hid = host["id"]
     hs = STATE["hosts"].setdefault(hid, {"watching_since": now, "last_ok": None})
     prev_ok = hs.get("last_ok")
@@ -1106,25 +1125,57 @@ def note_seen(host, agents, now, ws=None, published=None):
             parts = k.split("|")
             if len(parts) >= 4:
                 prev_blocked[parts[1]] = (k, ent)
+    idle_done = STATE.setdefault("idle_done", {})
     live, migrated, changed = set(), set(), False
-    live_w = set()
+    live_w, live_panes = set(), set()
     for a in agents:
-        is_pub = pub_ids is None or a["pane_id"] in pub_ids
-        if a["agent_status"] == "working":   # when a turn began, for "working 12m" and for "quiet since": kept in memory only
-            wk = f"{hid}|{a['pane_id']}|{a.get('state_change_seq')}"
+        pid = a["pane_id"]
+        live_panes.add(pid)
+        st = a["agent_status"]
+        seq = a.get("state_change_seq")
+        wid = a.get("workspace_id") or (pid.split(":", 1)[0] if ":" in pid else "")
+        prev_st = LAST_STATUS.get((hid, pid))
+        LAST_STATUS[(hid, pid)] = st
+        id_key = f"{hid}|{pid}"
+        is_pub = pub_ids is None or pid in pub_ids
+        if st == "working":   # when a turn began, for "working 12m" and for "quiet since": kept in memory only
+            wk = f"{hid}|{pid}|{seq}"
             live_w.add(wk)
             WORKING.setdefault(wk, {"t": now, "exact": exact_ok})
-        if a["agent_status"] not in ("blocked", "done"):
+            if idle_done.pop(id_key, None) is not None:
+                changed = True
+            if wid and prev_st != "working":
+                touch_worked(hid, wid, now)
+                changed = True
+        elif st == "blocked":
+            if idle_done.pop(id_key, None) is not None:
+                changed = True
+            if wid and prev_st != "blocked":
+                touch_worked(hid, wid, now)
+                changed = True
+        elif st == "idle":
+            if exact_ok and prev_st in ("working", "blocked"):
+                idle_done[id_key] = {"seq": seq, "t": now, "exact": True}
+                if wid:
+                    touch_worked(hid, wid, now)
+                changed = True
+            elif id_key in idle_done and idle_done[id_key].get("seq") != seq:
+                idle_done.pop(id_key, None)
+                changed = True
+        else:
+            if idle_done.pop(id_key, None) is not None:
+                changed = True
+        if st not in ("blocked", "done"):
             continue
-        key = f"{hid}|{a['pane_id']}|{a.get('state_change_seq')}|{a['agent_status']}"
+        key = f"{hid}|{pid}|{seq}|{st}"
         live.add(key)
         if key in STATE["seen"]:
             continue
-        fp = _blocked_fp(a) if a["agent_status"] == "blocked" else None
+        fp = _blocked_fp(a) if st == "blocked" else None
         # S8: if herdr bumped state_change_seq while the exact same blocked dialog stayed up,
         # carry the original wait sighting forward instead of logging a fake "answered" + second push.
-        if a["agent_status"] == "blocked" and a["pane_id"] in prev_blocked:
-            old_k, old_ent = prev_blocked[a["pane_id"]]
+        if st == "blocked" and pid in prev_blocked:
+            old_k, old_ent = prev_blocked[pid]
             old_fp = old_ent.get("fp")
             if old_k != key and fp is not None and old_fp == fp:
                 migrated.add(old_k)
@@ -1139,21 +1190,27 @@ def note_seen(host, agents, now, ws=None, published=None):
             mt = transcript_mtime(a)
             if mt and mt < now:
                 t, basis = mt, "transcript"
-        label = (ws or {}).get(a.get("workspace_id")) or os.path.basename((a.get("cwd") or a.get("foreground_cwd") or "").rstrip("/")) or a["pane_id"]
+        label = (ws or {}).get(a.get("workspace_id")) or os.path.basename((a.get("cwd") or a.get("foreground_cwd") or "").rstrip("/")) or pid
         ent = {"t": t, "exact": exact_ok, "basis": basis, "label": label, "pub": is_pub}
         if fp is not None:
             ent["fp"] = fp
         STATE["seen"][key] = ent
+        if wid and (exact_ok or st == "done"):
+            touch_worked(hid, wid, t if not exact_ok else now)
         if exact_ok and is_pub and not a.get("_auto_trusted"):   # a transition we watched happen on a published main pane
-            PUSH_EVENTS.append(a["agent_status"])
+            PUSH_EVENTS.append(st)
             ask = a.get("_ask") if isinstance(a.get("_ask"), dict) else {}
-            log_event(a["agent_status"], hid, a["pane_id"], label, **({"q": str(ask["q"])[:160]} if a["agent_status"] == "blocked" and ask.get("q") else {}))
+            log_event(st, hid, pid, label, **({"q": str(ask["q"])[:160]} if st == "blocked" and ask.get("q") else {}))
         changed = True
     for key in [k for k in STATE["seen"] if k.startswith(hid + "|") and k not in live and k not in migrated]:
         ent = STATE["seen"].pop(key); changed = True
         if exact_ok and ent.get("exact") and ent.get("pub", True) and key.endswith("|blocked"):   # a wait we watched from its first moment to its last
             record_wait(hid, ent.get("label") or key.split("|")[1], ent["t"], now)
             log_event("answered", hid, key.split("|")[1], ent.get("label") or key.split("|")[1], wait=int(max(0, now - ent["t"])))
+    for ik in [k for k in list(idle_done) if k.startswith(hid + "|") and k.split("|", 1)[1] not in live_panes]:
+        idle_done.pop(ik, None); changed = True
+    for lp in [k for k in list(LAST_STATUS) if k[0] == hid and k[1] not in live_panes]:
+        LAST_STATUS.pop(lp, None)
     for wk in [k for k in WORKING if k.startswith(hid + "|") and k not in live_w]:
         del WORKING[wk]
         QUIET_TOLD.discard(wk)
@@ -1511,15 +1568,172 @@ def workspace_pins(machine, rows):
     return marked
 
 
+COMMAND_NAME = "Command"
+COMMAND_HOST = os.environ.get("SHEPR_COMMAND_HOST", "").strip()
+BOSS_ACTIVE_TTL_S = 6 * 3600
+BOSS_ACTIVE_MAX_BYTES = 262_144
+_BOSS_LOCK = threading.Lock()
+_boss_cache = {"path": None, "sig": None, "entries": ()}
+
+
+def _projects_root_real():
+    shown = os.path.expanduser(PROJECTS_DIR).rstrip("/")
+    try:
+        return os.path.realpath(shown).rstrip("/")
+    except OSError:
+        return shown
+
+
+def boss_active_path():
+    """Shared NAS ledger tracking Command-dispatched Active repositories (.nixr/boss-active.json)."""
+    override = os.environ.get("SHEPR_BOSS_ACTIVE")
+    if override:
+        return os.path.expanduser(override)
+    return os.path.join(_projects_root_real(), ".nixr", "boss-active.json")
+
+
+def _parse_iso_ts(val):
+    if not isinstance(val, str) or not val.strip():
+        return None
+    s = val.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def boss_active_repos(now=None):
+    """Read the shared Boss Active ledger read-only (no symlinks, 256 KiB cap, 6 h TTL). Returns frozenset of lowercase repo keys."""
+    t_now = time.time() if now is None else float(now)
+    path = boss_active_path()
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return frozenset()
+    if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > BOSS_ACTIVE_MAX_BYTES:
+        return frozenset()
+    sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+    with _BOSS_LOCK:
+        if _boss_cache["path"] == path and _boss_cache["sig"] == sig:
+            entries = _boss_cache["entries"]
+        else:
+            entries = ()
+            try:
+                fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+                try:
+                    fst = os.fstat(fd)
+                    if stat.S_ISREG(fst.st_mode) and 0 < fst.st_size <= BOSS_ACTIVE_MAX_BYTES:
+                        with os.fdopen(fd, "rb") as f:
+                            fd = -1
+                            raw = f.read(BOSS_ACTIVE_MAX_BYTES + 1)
+                        if len(raw) <= BOSS_ACTIVE_MAX_BYTES:
+                            data = json.loads(raw.decode("utf-8", "replace"))
+                            repos = data.get("repos") if isinstance(data, dict) else None
+                            if isinstance(repos, list):
+                                parsed = []
+                                for item in repos:
+                                    if not isinstance(item, dict):
+                                        continue
+                                    rk = item.get("repo_key")
+                                    if isinstance(rk, str) and rk.strip():
+                                        parsed.append((rk.strip().lower(), _parse_iso_ts(item.get("updated_at"))))
+                                entries = tuple(parsed)
+                finally:
+                    if fd >= 0:
+                        os.close(fd)
+            except (OSError, ValueError, TypeError):
+                entries = ()
+            _boss_cache.update(path=path, sig=sig, entries=entries)
+    cutoff = t_now - BOSS_ACTIVE_TTL_S
+    return frozenset(rk for rk, ts in entries if ts is None or ts >= cutoff)
+
+
+def repo_key_for(cwd):
+    """Normalize a workspace path into Nixr's canonical lowercase repo_key (e.g. 'nas/projects/shepr')."""
+    if not isinstance(cwd, str) or not cwd.strip():
+        return ""
+    raw = os.path.expanduser(cwd.strip()).rstrip("/")
+    candidates = [raw]
+    try:
+        if os.path.exists(raw):
+            rp = os.path.realpath(raw).rstrip("/")
+            if rp != raw:
+                candidates.insert(0, rp)
+    except OSError:
+        pass
+    shown_root = os.path.expanduser(PROJECTS_DIR).rstrip("/")
+    real_root = _projects_root_real()
+    for cand in candidates:
+        for root in (real_root, shown_root):
+            if root and cand.startswith(root + "/"):
+                rel = cand[len(root) + 1:].strip("/")
+                if rel:
+                    return f"nas/projects/{rel}".lower()
+        m = re.search(r"(?:^|/)nas/Projects/(.+)$", cand, re.I)
+        if m:
+            rel = m.group(1).strip("/")
+            if rel:
+                return f"nas/projects/{rel}".lower()
+    return raw.strip("/").lower()
+
+
+def is_boss_active(cwd, boss_repos):
+    if not cwd or not boss_repos:
+        return False
+    rk = repo_key_for(cwd)
+    if not rk:
+        return False
+    if rk in boss_repos:
+        return True
+    prefix = "nas/projects/"
+    if rk.startswith(prefix):
+        top = prefix + rk[len(prefix):].split("/", 1)[0]
+        return top in boss_repos
+    return False
+
+
+def is_command_workspace(host, label, root_cwd):
+    """Sticky Command workspace: exact label 'Command' rooted at <projects_root>/Command on the Command host.
+    Excludes similarly named projects such as NixNetCommand, NixNet Command HQ, or job.command.*."""
+    if not isinstance(host, dict) or host.get("kind") == "tmux":
+        return False
+    if COMMAND_HOST:
+        if host.get("id") != COMMAND_HOST:
+            return False
+    elif host.get("kind") != "local":
+        return False
+    if str(label or "").strip() != COMMAND_NAME:
+        return False
+    if not isinstance(root_cwd, str) or not root_cwd.strip():
+        return False
+    norm = os.path.normpath(os.path.expanduser(root_cwd.strip()))
+    if os.path.basename(norm) != COMMAND_NAME:
+        return False
+    shown_target = os.path.normpath(os.path.join(os.path.expanduser(PROJECTS_DIR), COMMAND_NAME))
+    real_target = os.path.normpath(os.path.join(_projects_root_real(), COMMAND_NAME))
+    try:
+        real = os.path.realpath(norm) if os.path.exists(norm) else norm
+    except OSError:
+        real = norm
+    return real == real_target or norm == shown_target or repo_key_for(norm) == "nas/projects/command"
+
+
 class WorkspaceInfo(NamedTuple):
     labels: dict
     active_tabs: dict
     pinned: set
     asleep: set
+    roots: dict = {}
+    command: str = ""
 
 
-HOST_WS_CACHE = {}   # last complete workspace listing per host, including pins across a transient read failure
-NO_WORKSPACES = WorkspaceInfo({}, {}, set(), set())
+HOST_WS_CACHE = {}   # last complete workspace listing per host, including roots/command/pins across a transient read failure
+NO_WORKSPACES = WorkspaceInfo({}, {}, set(), set(), {}, "")
 SSH_CACHE = {}
 
 
@@ -1602,17 +1816,22 @@ def _poll_host(host):
         ws = {w["workspace_id"]: str(w.get("label") or "").strip() for w in rows}
         active = {w["workspace_id"]: w["active_tab_id"] for w in rows if w.get("active_tab_id")}
         asleep = {w["workspace_id"] for w in rows if w.get("agent_status") == "unknown"}
+        roots = {w["workspace_id"]: str(w.get("identity_cwd") or "").strip() for w in rows if w.get("identity_cwd")}
         pinned = workspace_pins(host["machine"], rows)
         with LOCK:
-            prev_tabs = HOST_WS_CACHE.get(host["id"], NO_WORKSPACES).active_tabs
+            prev_info = HOST_WS_CACHE.get(host["id"], NO_WORKSPACES)
             for wid in ws:
-                if wid not in active and wid in prev_tabs:
-                    active[wid] = prev_tabs[wid]
-            info = HOST_WS_CACHE[host["id"]] = WorkspaceInfo(ws, active, pinned, asleep)
+                if wid not in active and wid in prev_info.active_tabs:
+                    active[wid] = prev_info.active_tabs[wid]
+                if wid not in roots and wid in prev_info.roots:
+                    roots[wid] = prev_info.roots[wid]
+            cmd_wid = next((wid for wid in ws if is_command_workspace(host, ws.get(wid), roots.get(wid))), "")
+            info = HOST_WS_CACHE[host["id"]] = WorkspaceInfo(ws, active, pinned, asleep, roots, cmd_wid)
     except (HerdrError, KeyError, TypeError):
         with LOCK:
             info = HOST_WS_CACHE.get(host["id"], NO_WORKSPACES)
     ws = dict(info.labels)
+    roots = dict(info.roots)
     # Surface herdr panes attached to remote/nested tmux sessions (e.g. ssh host tmux attach)
     # that `herdr agent list` omits; let them compete inside select_main_agents() so an active
     # ssh/tmux tab is never hidden by a helper agent while still enforcing strictly 1 row per workspace.
@@ -1623,10 +1842,12 @@ def _poll_host(host):
             seen_pids = {a["pane_id"] for a in agents}
             for p in plist:
                 # A workspace may have no Herdr label. Use its first pane's
-                # directory for display only, never to decide whether it is a VIP.
+                # directory for display and root resolution.
                 wid = p.get("workspace_id") if isinstance(p, dict) else None
+                cwd = str(p.get("cwd") or p.get("foreground_cwd") or "") if isinstance(p, dict) else ""
+                if wid and cwd and not roots.get(wid):
+                    roots[wid] = cwd
                 if wid in ws and not ws[wid]:
-                    cwd = str(p.get("cwd") or p.get("foreground_cwd") or "")
                     ws[wid] = os.path.basename(cwd.rstrip("/")) or wid
                 if _is_herdr_tmux_pane(p) and p["pane_id"] not in seen_pids:
                     seen_pids.add(p["pane_id"])
@@ -1634,6 +1855,16 @@ def _poll_host(host):
             ssh = _ssh_workspaces(host, agents, plist)
     except (HerdrError, KeyError, TypeError):
         pass
+    for a in agents:
+        wid = a.get("workspace_id")
+        cwd = str(a.get("cwd") or a.get("foreground_cwd") or "")
+        if wid and cwd and not roots.get(wid):
+            roots[wid] = cwd
+    cmd_wid = next((wid for wid in ws if is_command_workspace(host, ws.get(wid), roots.get(wid))), "")
+    if roots != info.roots or cmd_wid != info.command:
+        with LOCK:
+            cur_info = HOST_WS_CACHE.get(host["id"], info)
+            HOST_WS_CACHE[host["id"]] = WorkspaceInfo(cur_info.labels, cur_info.active_tabs, cur_info.pinned, cur_info.asleep, roots, cmd_wid)
     all_agents = list(agents)
     tabs = []
     # One inventory for the entire host, only when there are sibling tabs.
@@ -1708,10 +1939,15 @@ def _poll_and_publish(h):
             asleep = info.asleep.difference(a.get("workspace_id") for a in agents)
             entry["asleep"] = len(asleep)
             # Shell projects sort alongside SSH prompts. Keep them out of agent counts
-            # and send targets. Retain the VIP list for phones still running v77.
+            # and send targets. Retain asleep_vips key for wire compatibility; UI uses Command/Active/Standby.
+            def _asleep_row(wid):
+                row = {"workspace_id": wid, "label": ws.get(wid) or wid}
+                if wid == info.command:
+                    row["command"] = True
+                return row
             for key, ids in (("asleep_vips", asleep & info.pinned), ("asleep_projects", asleep - info.pinned)):
                 if ids:
-                    entry[key] = [{"workspace_id": wid, "label": ws.get(wid) or wid} for wid in sorted(ids)]
+                    entry[key] = [_asleep_row(wid) for wid in sorted(ids)]
         for a in agents:
             entry["counts"][a["agent_status"]] = entry["counts"].get(a["agent_status"], 0) + 1
             shaped.append(shape_agent(h, a, ws))
@@ -1760,19 +1996,23 @@ def poll_all(wait=2.0):
 def shape_agent(host, a, ws):
     cwd = a.get("cwd") or a.get("foreground_cwd") or ""
     sess = (a.get("agent_session") or {}).get("value") or ""
+    info = HOST_WS_CACHE.get(host["id"], NO_WORKSPACES)
+    wid = a.get("workspace_id")
+    is_cmd = host.get("kind") != "tmux" and bool(wid and wid == info.command)
     return {
+        **({"command": True} if is_cmd else {}),
         **({"pinned": True} if host.get("kind") != "tmux" and
-           a.get("workspace_id") in HOST_WS_CACHE.get(host["id"], NO_WORKSPACES).pinned else {}),
+           wid in info.pinned else {}),
         **({"tabs": a["_tabs"]} if a.get("_tabs") else {}),
         **({"ssh": True} if a.get("_ssh") else {}),
         **({"readonly": True} if host.get("kind") == "tmux" else {}),   # the phone hides every control that would send
         "host": host["id"], "pane": a["pane_id"], "agent": a.get("agent") or "?",
         "status": a["agent_status"], "seq": a.get("state_change_seq"),
-        "workspace_id": a.get("workspace_id"), "completion_seq": a.get("completion_seq"),
+        "workspace_id": wid, "completion_seq": a.get("completion_seq"),
         "title": a.get("terminal_title_stripped") or a.get("terminal_title") or a["pane_id"],
         "cwd": cwd, "project": os.path.basename(cwd.rstrip("/")) or cwd or "?",
-        "workspace": ws.get(a.get("workspace_id")) or a.get("workspace_id"),
-        "wlabel": ws.get(a.get("workspace_id")) or "",   # the name Fred gave the herdr workspace: what the phone calls the session
+        "workspace": ws.get(wid) or wid,
+        "wlabel": ws.get(wid) or "",   # the name Fred gave the herdr workspace: what the phone calls the session
         "session": sess[:8], "focused": bool(a.get("focused")), "ask": a.get("_ask"),
         "active_at": a.get("_active"),   # a working local Claude session: when it last wrote anything (None: not known)
     }
@@ -1821,25 +2061,68 @@ def _queue_age(host, row, now):
             row["work_s"] = max(0, int(now - w["t"]))
         if row.get("active_at"):
             row["quiet_s"] = max(0, int(now - max(row["active_at"], w["t"] if w and w["exact"] else row["active_at"])))
+    elif row["status"] == "idle":
+        ent = STATE.get("idle_done", {}).get(f"{host}|{row['pane']}")
+        if ent and ent.get("seq") == row.get("seq"):
+            row["idle_finished"] = True
+            row.update(since=ent["t"], exact=bool(ent.get("exact")), basis="observed", for_s=max(0, int(now - ent["t"])))
 
 
 def build_queue():
     now = time.time()
+    boss_repos = boss_active_repos(now)
     with LOCK:
         agents = [dict(a) for a in SNAP["agents"]]
         hosts = [dict(h) for h in SNAP["hosts"]]
         ts, polls = SNAP["ts"], SNAP["polls"]
+        worked_map = dict(STATE.get("worked") or {})
         risk_by = {}
         for r in (watch_risks() if WATCH_ON else []):   # newest first: the first one seen for a session is its latest
             ag = SID_AGENT.get(r.get("sid"))
             if ag and now - (r.get("t") or 0) <= 3600:
                 risk_by.setdefault((ag["host"], ag["pane"]), {"level": r.get("level"), "what": r.get("what"), "t": r.get("t")})
+        for h in hosts:
+            info = HOST_WS_CACHE.get(h["id"], NO_WORKSPACES)
+            for list_key in ("asleep_vips", "asleep_projects"):
+                if not h.get(list_key):
+                    continue
+                enriched = []
+                for item in h[list_key]:
+                    w = dict(item)
+                    wid = w.get("workspace_id") or ""
+                    root = info.roots.get(wid, "")
+                    if wid and wid == info.command:
+                        w["command"] = True
+                    if root:
+                        rk = repo_key_for(root)
+                        if rk:
+                            w["repo_key"] = rk
+                        if not w.get("command") and is_boss_active(root, boss_repos):
+                            w["boss_active"] = True
+                    wt = worked_map.get(f"{h['id']}|{wid}") if wid else None
+                    if wt:
+                        w["worked_at"] = wt
+                    enriched.append(w)
+                h[list_key] = enriched
         for a in agents:
             _queue_age(a["host"], a, now)
             if a.get("tabs"):
                 a["tabs"] = [dict(t) for t in a["tabs"]]
                 for t in a["tabs"]:
                     _queue_age(a["host"], t, now)
+            info = HOST_WS_CACHE.get(a["host"], NO_WORKSPACES)
+            wid = a.get("workspace_id") or ""
+            root = (info.roots.get(wid) if wid else "") or a.get("cwd") or ""
+            if wid and wid == info.command:
+                a["command"] = True
+            rk = repo_key_for(root)
+            if rk:
+                a["repo_key"] = rk
+            if not a.get("command") and is_boss_active(root, boss_repos):
+                a["boss_active"] = True
+            wt = worked_map.get(f"{a['host']}|{wid}") if wid else None
+            if wt:
+                a["worked_at"] = wt
             if (a["host"], a["pane"]) in risk_by:
                 a["risk"] = risk_by[(a["host"], a["pane"])]
             a.pop("active_at", None)
@@ -1847,11 +2130,12 @@ def build_queue():
         fleet = {"working": sum(1 for a in real_agents if a["status"] == "working"), "blocked": sum(1 for a in real_agents if a["status"] == "blocked"),
                  "done": sum(1 for a in real_agents if a["status"] == "done"), "stopped_at": FLEET["stopped_at"] if FLEET["had_work"] else None}
     order = {"blocked": 0, "done": 1, "working": 2, "idle": 3}
-    # Longest blocked first. Cross-host order needs wall-clock; within a host the seq breaks ties.
-    agents.sort(key=lambda a: (order.get(a["status"], 4), a.get("since", 0), a.get("seq") or 0,
+    # Longest blocked first, with Command pinned first. Cross-host order needs wall-clock; within a host the seq breaks ties.
+    agents.sort(key=lambda a: (0 if a.get("command") else 1, order.get(a["status"], 4), a.get("since", 0), a.get("seq") or 0,
                                a["host"], a["project"]))
     return {"now": now, "age_s": int(now - ts) if ts else None, "polls": polls, "hosts": hosts,
-            "agents": agents, "writes": not READONLY, "viewer": None, "poll_s": POLL_S, "build": shell_build(), "server_build": BOOT_BUILD,
+            "agents": agents, "boss_active": sorted(boss_repos), "writes": not READONLY, "viewer": None, "poll_s": POLL_S,
+            "build": shell_build(), "server_build": BOOT_BUILD,
             "fleet": fleet, "quiet_min": int(QUIET_S // 60), "watch": WATCH_ON}
 
 
@@ -2158,9 +2442,18 @@ def pane_view(host, pane, n):
     if menu:
         menu["risk"] = dialog_risk(got, menu)
         menu["revision"] = menu_revision(menu)
+    now = time.time()
     with LOCK:
         ws = HOST_WS_CACHE.get(host["id"], NO_WORKSPACES).labels
-    return {"text": text, "queued": queued, "lines": n, "menu": menu, "agent": shape_agent(host, a, ws), "at": time.time()}
+        wid = a.get("workspace_id") or ""
+        if wid:
+            touch_worked(host["id"], wid, now)
+        shaped = shape_agent(host, a, ws)
+        _queue_age(host["id"], shaped, now)
+        wt = STATE.get("worked", {}).get(f"{host['id']}|{wid}") if wid else None
+        if wt:
+            shaped["worked_at"] = wt
+    return {"text": text, "queued": queued, "lines": n, "menu": menu, "agent": shaped, "at": now}
 
 
 def human_keys(keys):
@@ -3767,6 +4060,7 @@ def ago(ts):
 def _asleep_host(h):
     """The sleeping projects on one host; raises HerdrError/KeyError/TypeError when the host cannot be read."""
     items = []
+    boss_repos = boss_active_repos()
     wl = {w["workspace_id"]: w for w in run_herdr(h["machine"], ["workspace", "list"], timeout=9)["result"]["workspaces"] if isinstance(w, dict) and w.get("workspace_id")}
     pinned = workspace_pins(h["machine"], list(wl.values()))
     panes = run_herdr(h["machine"], ["pane", "list"], timeout=9)["result"]["panes"]
@@ -3776,6 +4070,8 @@ def _asleep_host(h):
                      key=lambda p: (0 if (wl.get(p.get("workspace_id")) or {}).get("active_tab_id") and p.get("tab_id") == (wl.get(p.get("workspace_id")) or {}).get("active_tab_id") else 1,
                                     0 if p.get("focused") else 1,
                                     p.get("pane_id") or ""))
+    with LOCK:
+        worked_map = dict(STATE.get("worked") or {})
     done = set()
     for p in ordered:
         if p.get("agent_status") != "unknown" or p.get("agent") or not isinstance(p.get("pane_id"), str):
@@ -3786,9 +4082,16 @@ def _asleep_host(h):
             continue
         done.add(wsid)
         cwd = p.get("foreground_cwd") or p.get("cwd") or ""
+        root = str(w.get("identity_cwd") or "").strip() or cwd
+        label = w.get("label") or os.path.basename(cwd.rstrip("/")) or p["pane_id"]
+        is_cmd = is_command_workspace(h, w.get("label"), root)
+        ba = not is_cmd and is_boss_active(root, boss_repos)
+        wt = worked_map.get(f"{h['id']}|{wsid}")
         items.append({"host": h["id"], "workspace_id": wsid, "pinned": wsid in pinned,
-                      "pane": p["pane_id"], "label": w.get("label") or os.path.basename(cwd.rstrip("/")) or p["pane_id"],
-                      "cwd": cwd})
+                      **({"command": True} if is_cmd else {}),
+                      **({"boss_active": True} if ba else {}),
+                      **({"worked_at": wt} if wt else {}),
+                      "pane": p["pane_id"], "label": label, "cwd": cwd})
         if h["kind"] == "local":
             it = items[-1]
             for ag in AGENTS:
@@ -3800,8 +4103,8 @@ def _asleep_host(h):
 
 
 def asleep_view():
-    """Every project with no agent running, VIPs first, across all enabled hosts. Hosts are read in parallel,
-    and one the poller already knows is down is reported at once instead of costing two 9 s ssh timeouts."""
+    """Every project with no agent running, Command then Active then last worked, across all enabled hosts.
+    Hosts are read in parallel, and one the poller already knows is down is reported at once instead of costing two 9 s ssh timeouts."""
     items, errors, futs = [], [], {}
     for h in discover_hosts():
         if not h["enabled"] or h.get("kind") == "tmux":
@@ -3817,7 +4120,8 @@ def asleep_view():
             items += f.result()
         except (HerdrError, KeyError, TypeError) as e:
             errors.append({"host": h["id"], "error": str(e)[:160]})
-    items.sort(key=lambda i: (not i["pinned"], i["label"].casefold(), i["host"], i["workspace_id"]))
+    items.sort(key=lambda i: (not i.get("command"), not i.get("boss_active"), -(i.get("worked_at") or 0),
+                              i["label"].casefold(), i["host"], i["workspace_id"]))
     return {"items": items[:400], "errors": errors, "at": time.time()}
 
 

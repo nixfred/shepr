@@ -104,13 +104,20 @@ button{font:inherit;color:inherit}
 }
 .sec{font-size:13.5px;font-weight:700;letter-spacing:1.1px;text-transform:uppercase;color:var(--dim);margin:8px 2px 0}
 .sec b{color:var(--warn)}
-.vip-heading{display:flex;align-items:center;gap:7px;color:var(--accent)}
-.vip-heading b{margin-right:auto;color:var(--accent)}
-.vip-heading .mini-btn{min-height:34px;padding:0 9px;font-size:14px}
-.vip-list{display:flex;flex:0 0 auto;flex-direction:column;gap:6px;max-height:clamp(136px,34vh,284px);
-  overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;scrollbar-color:var(--dim) transparent}
-.vip-list .item{flex:none;gap:8px;min-height:60px;padding:7px 10px}
-.vip-list .item.working{border-left-color:var(--accent)}
+.cmd-slot{position:sticky;top:0;z-index:3;display:flex;flex-direction:column;gap:5px;
+  background:var(--bg);padding:4px 0 8px;margin:-4px 0 0;border-bottom:1px solid var(--line)}
+.cmd-heading{margin-top:0;color:var(--accent)}
+.item.cmd{border-left-color:var(--accent)}
+.active-heading,.standby-heading{display:flex;align-items:center;gap:7px}
+.active-heading{color:var(--accent)}
+.active-heading b{margin-right:auto;color:var(--accent)}
+.standby-heading b{color:var(--dim)}
+.sec-meta{margin-left:auto;font-size:11.5px;font-weight:600;letter-spacing:.4px;text-transform:none;color:var(--dim)}
+.active-heading .mini-btn,.standby-heading .mini-btn{min-height:34px;padding:0 9px;font-size:14px}
+.active-list,.standby-list{display:flex;flex:0 0 auto;flex-direction:column;gap:6px}
+.active-list .item.working{border-left-color:var(--accent)}
+.active-empty{padding:16px 12px}
+.as-divider{flex:0 0 auto;height:5px;border-radius:3px;background:#1c2836;margin:4px 0 0}
 .item.asleep .mini-btn{flex:none;padding:0 10px}
 
 .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 14px}
@@ -739,8 +746,10 @@ button{font:inherit;color:inherit}
 .chip.all u{display:none}
 .chip.on u{box-shadow:0 0 10px var(--hc,var(--accent))}
 
-/* Queue rows say when a session is not Claude */
+/* Queue rows say when a session is Command, Boss Active, or not Claude */
 .atag{margin-left:7px;padding:0 6px 1px;border:1px solid #3a4b5e;border-radius:6px;color:var(--dim);font:700 10px/1.3 ui-monospace,Menlo,monospace;letter-spacing:.8px;text-transform:uppercase;vertical-align:2px}
+.atag.cmd-tag{border-color:rgba(0,240,255,.5);background:rgba(0,240,255,.12);color:var(--accent)}
+.atag.boss-tag{border-color:rgba(124,255,0,.4);background:rgba(124,255,0,.1);color:var(--ok)}
 /* the age of what you are reading */
 #dtime.live{color:var(--ok)}
 #dtime.stale{color:var(--warn);font-weight:700}

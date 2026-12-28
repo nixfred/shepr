@@ -512,6 +512,8 @@ Every setting is an environment variable on the server. Nothing needs setting fo
 |---|---|---|
 | `SHEPR_NEW_CMD` | `claude` | The command typed to start a Claude session in Start new and Existing folder. Point it at a shell alias of your own to add flags, for example one that runs `claude` with your preferred options. |
 | `SHEPR_NEW_AGENT` | `claude` | Default agent selected in Start new -> New project (`claude`, `codex`, or `agy`). |
+| `SHEPR_BOSS_ACTIVE` | `<projects>/.nixr/boss-active.json` | Optional override path for the shared Boss Active ledger used to keep dispatched projects in Active (6 h TTL, read-only). |
+| `SHEPR_COMMAND_HOST` | local host | Optional host id owning the sticky Command workspace (`Command` under `SHEPR_PROJECTS`). |
 | `SHEPR_CLAUDE_CMD` / `SHEPR_CODEX_CMD` / `SHEPR_AGY_CMD` | `claude` / `codex` / `agy` | The commands typed to wake a sleeping Claude, Codex or Antigravity project. |
 | `SHEPR_AGY_HOME` | `~/.gemini/antigravity-cli` | Where Antigravity keeps `conversation_summaries.db`, read (read-only) to find the conversation to resume in a folder. |
 | `SHEPR_PROJECTS` | `~/Projects` | The base folder Start new creates in and Existing folder lists. |

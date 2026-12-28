@@ -1,6 +1,20 @@
 Shepr change log. Newest first.
 Every outside contribution is listed with the contributor's GitHub profile and, when one could be verified, their X profile.
 
+2026-12-28  app and server  v80: Command, Active, and Standby queue model
+  - Replaced static VIP/star grouping in the Queue, Go To, and Wake views with Nixr's dynamic
+    Command, Active, and Standby system (leaving Herdr pinned.json untouched on disk).
+  - Sticky COMMAND slot pins the Command workspace above Active and Standby (exact label and
+    <projects>/Command path match, excluding NixNetCommand and similarly named projects) with a
+    COMMAND badge instead of a VIP star.
+  - Active automatically collects projects needing input, working, holding unseen finishes
+    (both working -> done and working -> idle until viewed), or listed in the shared Boss Active
+    ledger (.nixr/boss-active.json, 6 h TTL), sorted attention-first.
+  - Standby holds idle and viewed projects below a calm matte divider, ordered by Last Worked
+    recency so projects just worked on or retired from Active appear at the top of Standby.
+  - Preserved full /api/queue compatibility with NixrMobile iOS and the RFC 6455 PTY WebSocket
+    terminal bridge.
+
 2026-12-28  app and server  v79: Agent picker for New project, interactive idle pickers, and Keys toggle
   - Start new -> New project now lets you pick Claude, Codex, or Antigravity (matching Existing folder
     and Wake a project), with a configurable host default via SHEPR_NEW_AGENT and shell alias preview.
