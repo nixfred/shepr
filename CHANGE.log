@@ -1,6 +1,15 @@
 Shepr change log. Newest first.
 Every outside contribution is listed with the contributor's GitHub profile and, when one could be verified, their X profile.
 
+2026-12-28  app and server  v79: Agent picker for New project, interactive idle pickers, and Keys toggle
+  - Start new -> New project now lets you pick Claude, Codex, or Antigravity (matching Existing folder
+    and Wake a project), with a configurable host default via SHEPR_NEW_AGENT and shell alias preview.
+  - Interactive unnumbered navigation pickers drawn while herdr reports a Claude pane as idle (such as
+    first-run onboarding or /theme) are now recognized as waiting choices on the phone without ever
+    auto-answering them.
+  - Idle and done sessions now show a Keys toggle in the detail toolbar so you can always stage and
+    confirm arrow, Enter, Esc, Tab, and Space keypresses on any interactive CLI screen.
+
 2026-12-25  app and server  v78: Project order matches Nixr
   - Both VIP and regular projects show the longest waits first, then working projects,
     oldest unread results, viewed and idle projects, and finally shell and SSH prompts.

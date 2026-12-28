@@ -722,6 +722,8 @@ TRUST_EXIT_RE = re.compile(r"^no,?\s+exit\b", re.I)
 TRUST_DENY_RE = re.compile(r"\b(?:bash command\b|requesting permission for:|hook\s+pretooluse\b|run this command\?|do you want to proceed\?|tab to amend\b|tab amend\b)", re.I)
 TRUST_OPT_BAD_RE = re.compile(r"\b(?:always allow|don'?t ask again|persist|chat about)\b", re.I)
 TRUST_FOOT_RE = re.compile(r"enter to (?:confirm|continue)|esc to (?:cancel|exit)", re.I)   # Claude's dialog ends with its key hint
+# Claude's interactive pickers (onboarding theme/login picker, /theme, etc.) draw an arrow-navigation footer on the last non-blank line.
+NAV_FOOT_RE = re.compile(r"↑/↓ to navigate\b.*\b(?:enter|return) to (?:continue|confirm|select)\b|(?:enter|return) to (?:continue|confirm|select)\b.*\b↑/↓ to navigate\b", re.I)
 # agy's key hint under every live menu of its own ("↑/↓ Navigate · enter Confirm", "↑/↓ Navigate · tab Amend · ..."). Its status line
 # (one to several lines, the user's own statusLine script) is drawn UNDER the hint, so the hint is not the last line of the screen.
 AGY_FOOT_RE = re.compile(r"^\s*↑/↓ Navigate\b")
@@ -794,9 +796,23 @@ def agy_menu_in(screen):
     return m if m and m["options"] and m["options"][-1]["n"] == int(OPT_RE.match(lines[above]).group(2)) else None
 
 
+def claude_nav_menu_in(screen):
+    """An interactive picker Claude Code draws while herdr still reports the pane as idle (e.g. first-run theme/onboarding
+    or /theme). Requires Claude's arrow-navigation footer on the last non-blank line so idle prompts and ordinary scrollback
+    never match. Shown as blocked for a person to tap and confirm; NEVER returned as a trust dialog and NEVER auto-answered."""
+    lines = screen.rstrip().split("\n")[-40:]
+    if not lines or not NAV_FOOT_RE.search(lines[-1]):
+        return None
+    chunk = "\n".join(lines)
+    m = _parse_numbered_menu(chunk)
+    if m and m.get("options"):
+        return m
+    return parse_bare_nav_menu(chunk)
+
+
 def idle_menu(host, a, fresh=False):
     """What an agent herdr calls idle or done is really waiting on, read off its screen: ("trust", menu) for a folder-trust dialog
-    (Claude Code or Antigravity), ("ask", menu) for a menu of Antigravity's own, else None."""
+    (Claude Code or Antigravity), ("ask", menu) for a menu of Antigravity's or an interactive Claude nav picker, else None."""
     if host.get("kind") == "tmux":
         return None
     codex = a.get("agent") == "codex"
@@ -812,7 +828,16 @@ def idle_menu(host, a, fresh=False):
     try:
         scr = read_tail(host, a["pane_id"], 80 if codex else 40)
         tm = None if codex else trust_menu_in(scr)
-        am = codex_question(scr) if codex else (agy_menu_in(scr) if not tm and a.get("agent") == "agy" else None)
+        if codex:
+            am = codex_question(scr)
+        elif tm:
+            am = None
+        elif a.get("agent") == "agy":
+            am = agy_menu_in(scr)
+        elif a.get("agent") == "claude":
+            am = claude_nav_menu_in(scr)
+        else:
+            am = None
         got = ("trust", tm) if tm else (("ask", am) if am else None)
     except HerdrError:
         got = None
@@ -1832,6 +1857,62 @@ def build_queue():
 # reading a dialog, and planning a send
 # --------------------------------------------------------------------------------------------
 BARE_OPT_RE = re.compile(r"^(\s*)((?:❯|>)\s+)?(\S.*?)\s*$")   # Claude draws its cursor as ❯, agy as >
+BARE_NAV_OPT_RE = re.compile(r"^(\s*)((?:❯|>)\s+)?(?:([✔✓])\s+)?(\S.*?)\s*$")   # cursor + optional current-selection check (e.g. " ❯ ✔ Dark mode")
+_NAV_RULE_CHARS = set("─━═╌┄┈╭╮╰╯-_ .·")
+
+
+def parse_bare_nav_menu(text):
+    """An unnumbered interactive picker with an explicit arrow-navigation footer on the last non-blank line
+    (e.g. Claude Code's onboarding /theme picker: ' ❯ ✔ Dark mode' / '     Light mode' / ... /
+    ' ↑/↓ to navigate · enter to continue'). Allows a preview box between options and footer.
+    Never used for auto-trust; always requires a person to tap and confirm."""
+    lines = text.rstrip().split("\n")[-40:]
+    if not lines or not NAV_FOOT_RE.search(lines[-1]):
+        return None
+    f = len(lines) - 1
+    def _is_rule(s):
+        st = s.strip()
+        return not st or (len(st) >= 4 and set(st) <= _NAV_RULE_CHARS)
+    cur = next((i for i in range(f - 1, max(-1, f - 26), -1)
+                if not _is_rule(lines[i]) and not OPT_RE.match(lines[i])
+                and (m := BARE_NAV_OPT_RE.match(lines[i])) and m.group(2)), None)
+    if cur is None:
+        return None
+    c0 = BARE_NAV_OPT_RE.match(lines[cur]).start(4)
+    def row(i):
+        if _is_rule(lines[i]) or OPT_RE.match(lines[i]):
+            return None
+        m = BARE_NAV_OPT_RE.match(lines[i])
+        return m if m and m.start(4) == c0 and (i == cur or not m.group(2)) else None
+    lo = cur
+    while lo - 1 >= 0 and row(lo - 1):
+        lo -= 1
+    hi = cur
+    while hi + 1 < f and row(hi + 1):
+        hi += 1
+    rows = list(range(lo, hi + 1))
+    if not 2 <= len(rows) <= 15 or f - hi > 14:
+        return None
+    opts = []
+    for k, i in enumerate(rows):
+        label = BARE_NAV_OPT_RE.match(lines[i]).group(4)[:200]
+        opts.append({"n": k + 1, "label": label, "approves": bool(APPROVE_RE.match(label)), "checked": None, "free": False, "idx": k})
+    prompt = []
+    for i in range(lo - 1, max(-1, lo - 10), -1):
+        t = lines[i].strip()
+        if not t:
+            if prompt:
+                break
+            continue
+        if _is_rule(lines[i]):
+            if prompt:
+                break
+            continue
+        prompt.append(t)
+    prompt.reverse()
+    q = " · ".join(prompt[:2])[:200] if prompt else None
+    return {"current": cur - lo + 1, "cur_idx": cur - lo, "options": opts, "multi": False, "question": q,
+            "form": False, "bare": True}
 
 
 def parse_bare_trust_menu(text):
@@ -1942,7 +2023,7 @@ def codex_question(text):
 
 def parse_menu(text):
     m = codex_question(text) or _parse_numbered_menu(text)
-    return m if m else parse_bare_trust_menu(text)
+    return m if m else (parse_bare_trust_menu(text) or parse_bare_nav_menu(text))
 
 
 def _parse_numbered_menu(text):
@@ -2050,7 +2131,14 @@ def pane_view(host, pane, n):
         blocked = True
     if is_idle_trust:
         tm = trust_menu_in(got)
-        am = None if tm or a.get("agent") != "agy" else agy_menu_in(got)
+        if tm:
+            am = None
+        elif a.get("agent") == "agy":
+            am = agy_menu_in(got)
+        elif a.get("agent") == "claude":
+            am = claude_nav_menu_in(got)
+        else:
+            am = None
         hit = ("trust", tm) if tm else (("ask", am) if am else None)
         with LOCK:
             TRUST_CACHE[(host["id"], a["pane_id"])] = (time.time(), hit)
@@ -2086,8 +2174,15 @@ def _dialog_body_lines(text, menu=None):
     if first is None and menu and menu.get("options"):
         first_lbl = menu["options"][0]["label"]
         f = _trust_foot(lines[-22:])
-        end = len(lines) - 22 + f if f is not None and len(lines) >= 22 else (f if f is not None else len(lines))
-        first = next((i for i in range(end - 1, max(-1, end - 22), -1) if BARE_OPT_RE.match(lines[i]) and BARE_OPT_RE.match(lines[i]).group(3) == first_lbl), None)
+        if f is not None:
+            end = len(lines) - 22 + f if len(lines) >= 22 else f
+        else:
+            tail40 = lines[-40:]
+            nf = next((i for i in range(len(tail40) - 1, -1, -1) if tail40[i].strip()), None)
+            end = (len(lines) - len(tail40) + nf) if nf is not None and NAV_FOOT_RE.search(tail40[nf]) else len(lines)
+        first = next((i for i in range(end - 1, max(-1, end - 30), -1)
+                      if (BARE_OPT_RE.match(lines[i]) and BARE_OPT_RE.match(lines[i]).group(3) == first_lbl)
+                      or (BARE_NAV_OPT_RE.match(lines[i]) and BARE_NAV_OPT_RE.match(lines[i]).group(4) == first_lbl)), None)
     if first is None:
         return []
     rule = set("─━═╭╮╰╯-_ ")
@@ -3803,6 +3898,8 @@ def commit_start(plan):
 # a NEW project: a new herdr workspace (its title-bar name), a folder under ~/Projects, and the start command (SHEPR_NEW_CMD) typed in it
 # --------------------------------------------------------------------------------------------
 NEW_CMD = os.environ.get("SHEPR_NEW_CMD", "claude")           # what is typed to start the session; a shell alias of your own works too (set SHEPR_NEW_CMD in the service)
+_NEW_AGENT_RAW = os.environ.get("SHEPR_NEW_AGENT", "claude").strip().lower()
+NEW_AGENT = _NEW_AGENT_RAW if _NEW_AGENT_RAW in AGENTS else "claude"   # default agent for Start new -> New project (claude, codex or agy)
 PROJECTS_DIR = os.environ.get("SHEPR_PROJECTS", "~/Projects")   # where project folders live (tests point it at /tmp)
 DIR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")      # one plain folder name: no slash, no leading dot or dash
 
@@ -3850,9 +3947,22 @@ def plan_new_project(body):
         msg = msg.strip() or None
         if msg and msg.startswith("-"):
             raise HerdrError("bad_message", "the first message cannot start with '-'")
+    raw_agent = body.get("agent")
+    agent = NEW_AGENT if raw_agent in (None, "") else raw_agent
+    if not isinstance(agent, str) or agent not in AGENTS:
+        raise HerdrError("bad_agent", f"agent must be {AGENT_CHOICES}")
     # The message and the folder are data for the shell: each quoted as ONE word, so quotes, $, backticks and ; in them can never run anything.
-    cmd = f"mkdir -p {shell_path(path)} && cd {shell_path(path)} && {NEW_CMD}" + (f" {shlex.quote(msg)}" if msg else "")
-    lines = [("Title-bar name", name), ("Folder", path), ("Host", host["id"])]
+    if agent == "claude":
+        base_cmd = NEW_CMD
+        launch = base_cmd + (f" {shlex.quote(msg)}" if msg else "")
+    elif agent == "agy":
+        base_cmd = AGY_CMD
+        launch = base_cmd + (f" --prompt-interactive {shlex.quote(msg)}" if msg else "")
+    else:
+        base_cmd = CODEX_CMD
+        launch = base_cmd + (f" {shlex.quote(msg)}" if msg else "")
+    cmd = f"mkdir -p {shell_path(path)} && cd {shell_path(path)} && {launch}"
+    lines = [("Title-bar name", name), ("Folder", path), ("Host", host["id"]), ("Starts", AGENTS[agent])]
     if host["kind"] == "local":
         real = os.path.expanduser(path)
         lines[1] = ("Folder", path + ("   (already exists: it will be reused)" if os.path.isdir(real) else "   (will be created)"))
@@ -3864,9 +3974,9 @@ def plan_new_project(body):
     if msg:
         lines.append(("First message", msg))
     lines.append(("Then types", cmd))
-    ex = alias_expansion(NEW_CMD) if host["kind"] == "local" else None
+    ex = alias_expansion(base_cmd) if host["kind"] == "local" else None
     if ex:
-        lines.append((f"{NEW_CMD} runs", ex))
+        lines.append((f"{base_cmd} runs", ex))
     lines.append(("Note", "makes a new herdr project in the background (it will not take over your screen), then types that command into it."))
     plan = {"nonce": secrets.token_urlsafe(18), "host": host["id"], "pane": "", "kind": "new_project",
             "steps": [{"op": "new_project", "label": name, "cmd": cmd, "cwd": None if host["kind"] != "local" else os.path.expanduser(PROJECTS_DIR)}],
@@ -5838,7 +5948,8 @@ class Handler(SimpleHTTPRequestHandler):
                 print(f"shepr: hello from {net}{via} build={(self.headers.get('X-Shepr-Build') or '?')[:12]} ({(self.headers.get('User-Agent') or '')[:70]})", file=sys.stderr, flush=True)
                 return self.json_out(200, {"app": "shepr", "v": 1, "name": LOCAL, "t": time.time(),
                                            "paired": bool(devices()), "can_rebind": can_rebind_who(who),
-                                           "writes": not READONLY, "build": shell_build(), "server_build": BOOT_BUILD})
+                                           "writes": not READONLY, "new_agent": NEW_AGENT,
+                                           "build": shell_build(), "server_build": BOOT_BUILD})
             if u.path == "/api/pair" and post:
                 return self.json_out(200, do_pair(body, self.headers.get("User-Agent"), who=who))
             if u.path == "/api/pair/rebind" and post:

@@ -8,7 +8,7 @@
      3. No timer, retry or "auto" anything ever sends. A failed send is reported, never repeated.
      4. The private key never leaves the phone: it is generated non-extractable and only signs. */
 'use strict';
-const BUILD = 'v78';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
+const BUILD = 'v79';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
 
 // ---------------------------------------------------------------------------
 // 1. Service worker. Without this, a dead tailnet shows Safari's error page and
@@ -1903,7 +1903,7 @@ function openNewProject() {
     tab = t; store.set('shepr.newtab', t);
     bNew.classList.toggle('on', t === 'new'); bOld.classList.toggle('on', t === 'existing');
     body.textContent = '';
-    if (t === 'new') { sub.textContent = 'Makes a new herdr project, creates its folder in ~/Projects, and starts Claude in it. You confirm first.'; newProjectForm(body, first); }
+    if (t === 'new') { sub.textContent = 'Makes a new herdr project, creates its folder in ~/Projects, and starts your chosen agent in it. You confirm first.'; newProjectForm(body, first); }
     else { sub.textContent = 'Opens a folder you already have as a herdr project. Nothing in it is created or changed. You confirm first.'; existingFolderPicker(body); }
   };
   openSheet(box);
@@ -1913,8 +1913,20 @@ function openNewProject() {
 function newProjectForm(box, focusIt) {
   const field = (label, input) => { const f = el('div', 'npf'); f.append(el('div', 'k', label), input); return f; };
   const mk = (ph, max) => { const i = el('input', 'search'); i.type = 'text'; i.placeholder = ph; i.maxLength = max; i.autocomplete = 'off'; i.autocapitalize = 'off'; i.spellcheck = false; return i; };
-  const name = mk('shows on the herdr title bar', 60), dir = mk('folder-name', 80), first = mk('optional: what should Claude start on?', 500);
+  const defAgent = START_AGENTS.some(([k]) => k === (S.hello && S.hello.new_agent)) ? S.hello.new_agent : 'claude';
+  const savedAgent = store.get('shepr.newagent', '');
+  let agent = START_AGENTS.some(([k]) => k === savedAgent) ? savedAgent : defAgent;
+  const name = mk('shows on the herdr title bar', 60), dir = mk('folder-name', 80), first = mk('optional: what should ' + agentName(agent) + ' start on?', 500);
   name.id = 'np-name'; dir.id = 'np-dir'; first.id = 'np-msg';
+  const aseg = el('div', 'seg'); aseg.id = 'np-agent';
+  const abtns = START_AGENTS.map(([k, lbl]) => {
+    const b = btn(lbl, 'mini-btn', () => { agent = k; store.set('shepr.newagent', k); syncAgent(); });
+    b.dataset.agent = k; aseg.append(b); return b;
+  });
+  const syncAgent = () => {
+    abtns.forEach((b) => b.classList.toggle('on', b.dataset.agent === agent));
+    first.placeholder = 'optional: what should ' + agentName(agent) + ' start on?';
+  };
   const hostsOk = ((S.q && S.q.hosts) || []).filter((h) => h.status === 'ok' && h.kind !== 'tmux');
   let sel = null;
   if (hostsOk.length > 1) {
@@ -1924,7 +1936,7 @@ function newProjectForm(box, focusIt) {
   }
   const where = el('div', 'dim'); where.style.cssText = 'font-size:14.5px;margin:2px 2px 10px;overflow-wrap:anywhere';
   let touched = false;
-  const go = btn('Review', 'go', () => prepare({ kind: 'new_project', host: sel ? sel.value : localHost() || (hostsOk[0] && hostsOk[0].id), name: name.value.trim(), dir: dir.value.trim(), message: first.value.trim() || undefined }));
+  const go = btn('Review', 'go', () => prepare({ kind: 'new_project', host: sel ? sel.value : localHost() || (hostsOk[0] && hostsOk[0].id), agent, name: name.value.trim(), dir: dir.value.trim(), message: first.value.trim() || undefined }));
   const upd = () => {
     where.textContent = dir.value ? '~/Projects/' + dir.value : '';
     go.disabled = !(name.value.trim() && DIR_OK.test(dir.value.trim()) && !dir.value.trim().endsWith('.'));
@@ -1932,10 +1944,12 @@ function newProjectForm(box, focusIt) {
   };
   name.addEventListener('input', () => { if (!touched) dir.value = slug(name.value); upd(); });
   dir.addEventListener('input', () => { touched = true; upd(); });
-  box.append(field('Project name', name), field('Folder in ~/Projects', dir), field('First message (optional)', first), ...(sel ? [field('Host', sel)] : []), where);
-  const row = el('div', 'btns');
+  const fields = el('div'); fields.style.cssText = 'flex:1 1 auto;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch';
+  fields.append(field('Project name', name), field('Folder in ~/Projects', dir), field('Agent', aseg), field('First message (optional)', first), ...(sel ? [field('Host', sel)] : []), where);
+  const row = el('div', 'btns'); row.style.flex = 'none';
   row.append(btn('Cancel', '', closeSheet), go);
-  box.append(row);
+  box.append(fields, row);
+  syncAgent();
   upd();
   if (focusIt) setTimeout(() => name.focus(), 50);
 }
@@ -2264,7 +2278,7 @@ function openDetail(host, pane, ctx) {
   $('tail').textContent = 'reading…'; S.tailAt = 0; S.stick = true; paintTailAge();
   $('toast').hidden = true;
   const g = $('gtoast'); if (g) g.hidden = true;   // a toast left over from the list must not cover this session's buttons
-  S.slashOpen = false; $('msg').value = drafts.get(k); autosize(); paintStage(); paintDock(); paintDetailChrome();
+  S.slashOpen = false; S.keysOpen = false; $('msg').value = drafts.get(k); autosize(); paintStage(); paintDock(); paintDetailChrome();
   loadCmds(host);
   tailSeq += 1; tailBusy = false; tailWanted = false;
   loadTail(true);
@@ -2275,7 +2289,7 @@ function closeDetail() {
   if (tailCtl) { tailCtl.abort(); tailCtl = null; }
   clearTimeout(syncTimer);
   tailSeq += 1; tailBusy = false; tailWanted = false;
-  S.hist = null; S.keybuf = []; $('msg').value = ''; paintStage();
+  S.hist = null; S.keybuf = []; S.keysOpen = false; $('msg').value = ''; paintStage();
   $('detail').hidden = true; S.cur = null; S.navSeen = null;
   try { history.replaceState(null, '', location.pathname + location.search); } catch (e) { /* ignore */ }
   fetchQueue(true);
@@ -2326,6 +2340,11 @@ function openModelSheet() {
 }
 $('dmodel').addEventListener('click', openModelSheet);
 $('dchanges').addEventListener('click', openChanges);
+if ($('dkeys')) $('dkeys').addEventListener('click', () => {
+  S.keysOpen = !S.keysOpen;
+  if (!S.keysOpen) { S.keybuf = []; paintStage(); }
+  paintDock();
+});
 
 // Full-screen agents can draw several status rows without a prompt divider.
 // Only recognize a footer near the bottom. Never carry fields between panes.
@@ -2864,7 +2883,15 @@ function paintDock() {
   const m = S.menu;
   const curTarget = S.cur ? { host: S.cur.host, pane: S.cur.pane } : null;
   paintQuestion(m, curTarget, ro, st);
-  key.hidden = ro || !(st === 'blocked' || st === 'working');
+  const autoKeys = st === 'blocked' || st === 'working';
+  const canManualKeys = !ro && !autoKeys && !!(S.agent && S.q && S.q.writes);
+  const dk = $('dkeys');
+  if (dk) {
+    dk.hidden = !canManualKeys;
+    dk.classList.toggle('on', canManualKeys && !!S.keysOpen);
+    dk.setAttribute('aria-pressed', String(canManualKeys && !!S.keysOpen));
+  }
+  key.hidden = ro || !(autoKeys || (canManualKeys && S.keysOpen));
   if (!key.hidden) {
     (st === 'working' ? [KEYS[3]] : KEYS).forEach((k) => key.append(btn(k[0], '', () => stageKey(k[1]))));
   }

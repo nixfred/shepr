@@ -6,7 +6,7 @@ tmp = tempfile.mkdtemp()
 os.environ["SHEPR_STATE"] = os.path.join(tmp, "state")
 os.environ["CLAUDE_HOME"] = os.path.join(tmp, "claude")
 os.environ["CODEX_HOME"] = os.path.join(tmp, "codex")
-for _k in ("SHEPR_NEW_CMD", "SHEPR_CLAUDE_CMD", "SHEPR_CODEX_CMD", "SHEPR_PUSH_ALLOW", "SHEPR_READONLY"): os.environ.pop(_k, None)
+for _k in ("SHEPR_NEW_CMD", "SHEPR_NEW_AGENT", "SHEPR_CLAUDE_CMD", "SHEPR_CODEX_CMD", "SHEPR_AGY_CMD", "SHEPR_PUSH_ALLOW", "SHEPR_READONLY"): os.environ.pop(_k, None)
 proj = os.path.join(tmp, "my proj's")            # a space and an apostrophe in the projects folder
 os.makedirs(proj)
 os.environ["SHEPR_PROJECTS"] = proj
@@ -82,4 +82,31 @@ check("folders_view lists plain folders only, hides dot/trailing-dot names and f
 check("folders_view refuses a remote host", code_of(lambda: srv.folders_view(REMOTE)) == "local_only")
 srv.run_herdr = boom
 check("folders_view offers every folder when herdr cannot be read", sorted(i["dir"] for i in srv.folders_view(HOST)["items"]) == ["alpha", "beta.d"])
+
+# ---- v79: plan_new_project agent selection (claude / codex / agy) + SHEPR_NEW_AGENT default
+srv.run_herdr = fake_run; wss["workspaces"] = []; panes["panes"] = []
+np_default = srv.plan_new_project({"host": "gus", "name": "Demo", "dir": "demo"})
+check("new_project defaults to claude when agent omitted and SHEPR_NEW_AGENT unset",
+      shlex.split(srv.PLANS[np_default["nonce"]]["steps"][0]["cmd"])[-1] == "claude"
+      and any(l["k"] == "Starts" and l["v"] == "Claude" for l in np_default["lines"]))
+np_agy = srv.plan_new_project({"host": "gus", "name": "Demo", "dir": "demo", "agent": "agy"})
+check("new_project with agent=agy runs agy and labels Starts=Antigravity",
+      shlex.split(srv.PLANS[np_agy["nonce"]]["steps"][0]["cmd"])[-1] == "agy"
+      and any(l["k"] == "Starts" and l["v"] == "Antigravity" for l in np_agy["lines"]))
+np_agy_msg = srv.plan_new_project({"host": "gus", "name": "Demo", "dir": "demo", "agent": "agy", "message": "build shell; rm -rf /"})
+agy_words = shlex.split(srv.PLANS[np_agy_msg["nonce"]]["steps"][0]["cmd"])
+check("new_project with agent=agy + message passes --prompt-interactive as one quoted word",
+      agy_words[-3:] == ["agy", "--prompt-interactive", "build shell; rm -rf /"])
+np_codex_msg = srv.plan_new_project({"host": "gus", "name": "Demo", "dir": "demo", "agent": "codex", "message": "init repo"})
+codex_words = shlex.split(srv.PLANS[np_codex_msg["nonce"]]["steps"][0]["cmd"])
+check("new_project with agent=codex + message passes quoted prompt to codex",
+      codex_words[-2:] == ["codex", "init repo"]
+      and any(l["k"] == "Starts" and l["v"] == "Codex" for l in np_codex_msg["lines"]))
+check("new_project refuses unknown agent as bad_agent",
+      code_of(lambda: srv.plan_new_project({"host": "gus", "name": "Demo", "dir": "demo", "agent": "bash"})) == "bad_agent")
+srv.NEW_AGENT = "agy"
+np_env = srv.plan_new_project({"host": "gus", "name": "Demo", "dir": "demo"})
+check("new_project honors NEW_AGENT when agent omitted",
+      shlex.split(srv.PLANS[np_env["nonce"]]["steps"][0]["cmd"])[-1] == "agy")
+srv.NEW_AGENT = "claude"
 print("OK" if ok else "FAILED"); sys.exit(0 if ok else 1)

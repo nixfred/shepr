@@ -216,7 +216,7 @@ the herdr title bar) and a **folder** under `~/Projects` (suggested from the nam
 slash, no leading dot or dash). The confirm sheet then shows the name, whether the folder will be created or already exists,
 the exact command, and, when your start command is a shell alias, what it expands to on this host, and nothing happens until you confirm. Then herdr makes
 the project in the background (it does not take over your screen) and types `mkdir -p ~/Projects/<folder> && cd
-~/Projects/<folder> && claude` into it. Override the command (an alias of your own works) with `SHEPR_NEW_CMD` and the base folder with `SHEPR_PROJECTS`.
+~/Projects/<folder> && <agent>` into it (Claude, Codex, or Antigravity). Override the Claude command (an alias of your own works) with `SHEPR_NEW_CMD`, the default New project agent with `SHEPR_NEW_AGENT`, and the base folder with `SHEPR_PROJECTS`.
 
 An optional **First message** gives the new project its opening task: it is appended to the command as one quoted word
 (`claude 'fix the login bug'`), so quotes, `$`, backticks and `;` in it are just text and can never run anything. One line, up to
@@ -510,7 +510,8 @@ Every setting is an environment variable on the server. Nothing needs setting fo
 
 | Variable | Default | What it does |
 |---|---|---|
-| `SHEPR_NEW_CMD` | `claude` | The command typed to start a session in Start new and Existing folder. Point it at a shell alias of your own to add flags, for example one that runs `claude` with your preferred options. |
+| `SHEPR_NEW_CMD` | `claude` | The command typed to start a Claude session in Start new and Existing folder. Point it at a shell alias of your own to add flags, for example one that runs `claude` with your preferred options. |
+| `SHEPR_NEW_AGENT` | `claude` | Default agent selected in Start new -> New project (`claude`, `codex`, or `agy`). |
 | `SHEPR_CLAUDE_CMD` / `SHEPR_CODEX_CMD` / `SHEPR_AGY_CMD` | `claude` / `codex` / `agy` | The commands typed to wake a sleeping Claude, Codex or Antigravity project. |
 | `SHEPR_AGY_HOME` | `~/.gemini/antigravity-cli` | Where Antigravity keeps `conversation_summaries.db`, read (read-only) to find the conversation to resume in a folder. |
 | `SHEPR_PROJECTS` | `~/Projects` | The base folder Start new creates in and Existing folder lists. |
