@@ -6422,6 +6422,10 @@ class Handler(SimpleHTTPRequestHandler):
                     rows = int(body.get("rows", 24))
                 except (TypeError, ValueError):
                     raise HerdrError("bad_request", "cols and rows must be numbers")
+                try:
+                    coalesce_ms = ws_terminal.clamp_coalesce_ms(body.get("coalesce_ms"))
+                except (TypeError, ValueError):
+                    raise HerdrError("bad_request", "coalesce_ms must be a number")
                 return self.json_out(200, WS_TICKETS.issue(
                     device=viewer,
                     host_id=host["id"],
@@ -6432,6 +6436,7 @@ class Handler(SimpleHTTPRequestHandler):
                     mode=mode,
                     cols=cols,
                     rows=rows,
+                    coalesce_ms=coalesce_ms,
                 ))
             if post and u.path == "/api/send/prepare":
                 return self.json_out(200, build_plan(body))
@@ -6480,17 +6485,22 @@ class Handler(SimpleHTTPRequestHandler):
             accept = ws_terminal.ws_accept_key(ws_key)
         except ValueError:
             return self.json_out(400, {"error": "bad_request", "message": "invalid Sec-WebSocket-Key"})
+        ext_header = ", ".join(self.headers.get_all("Sec-WebSocket-Extensions") or [])
+        deflate_enabled, ext_resp = ws_terminal.ws_negotiate_extensions(ext_header)
         self.disarm()
         self.close_connection = True
         if getattr(self, "_slot", False):
             self._slot = False
             IDLE_SLOTS.release()
-        resp = (
-            "HTTP/1.1 101 Switching Protocols\r\n"
-            "Upgrade: websocket\r\n"
-            "Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
-        ).encode("ascii")
+        resp_lines = [
+            "HTTP/1.1 101 Switching Protocols",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            f"Sec-WebSocket-Accept: {accept}",
+        ]
+        if ext_resp:
+            resp_lines.append(f"Sec-WebSocket-Extensions: {ext_resp}")
+        resp = ("\r\n".join(resp_lines) + "\r\n\r\n").encode("ascii")
         self.wfile.write(resp)
         self.wfile.flush()
         ws_terminal.serve_websocket(
@@ -6498,6 +6508,7 @@ class Handler(SimpleHTTPRequestHandler):
             ticket,
             HERDR,
             lambda did: did in devices(),
+            deflate=deflate_enabled,
         )
 
     def do_GET(self):

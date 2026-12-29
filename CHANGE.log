@@ -1,6 +1,20 @@
 Shepr change log. Newest first.
 Every outside contribution is listed with the contributor's GitHub profile and, when one could be verified, their X profile.
 
+2026-12-29  app and server  v81: WebSocket PTY frame coalescing and RFC 7692 permessage-deflate
+  - Added server-side terminal.frame coalescing in ws_terminal.py to prevent cellular frame storms
+    without changing visible UX: POST /api/terminal/ticket accepts optional coalesce_ms (0..500,
+    default 40), and live nixr.viewport packets can adjust coalesce_ms on the fly without
+    reconnecting.
+  - Consecutive terminal.frame packets merge raw PTY bytes inside the active window while flushing
+    immediately at 32 KiB, immediately before non-frame packets such as terminal.closed, and
+    immediately on client terminal.input so interactive typing stays zero-lag (coalesce_ms=0 sends
+    immediately).
+  - Added standard-library RFC 7692 permessage-deflate negotiation and framing (zlib wbits=-15,
+    server_no_context_takeover and client_no_context_takeover, RSV1 on compressed data frames >= 64
+    bytes, never compressing control frames, strict RSV1/RSV2/RSV3 validation) while staying 100%
+    backward compatible with plain RFC 6455 clients.
+
 2026-12-28  app and server  v80: Command, Active, and Standby queue model
   - Replaced static VIP/star grouping in the Queue, Go To, and Wake views with Nixr's dynamic
     Command, Active, and Standby system (leaving Herdr pinned.json untouched on disk).
