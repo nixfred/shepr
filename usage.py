@@ -2,11 +2,8 @@
 
 Nothing here depends on another app. Each provider is measured the way that provider allows, from this host:
 
-  Claude  Claude Code's own login file (`.credentials.json`) is read, and its access token goes ONLY to Anthropic's usage endpoint
-          (https://api.anthropic.com/api/oauth/usage) as a read-only GET. The token is never refreshed here (that is Claude Code's job and
-          doing it twice can invalidate the login), never logged and never part of anything returned.
-  Codex   Codex writes its plan limits into its own session files (`rate_limits` on every token_count event); they are read, not asked for.
   Google  Antigravity reports Gemini quotas via agy usage --json. Only the two Gemini windows are retained.
+  Codex   Codex writes its plan limits into its own session files (`rate_limits` on every token_count event); they are read, not asked for.
   Grok    Grok logs its credit usage when it starts; the newest line is read.
   Kimi    One GET to Kimi's usages endpoint, only when a KIMI_API_KEY is in the environment (or is the one line in ~/.env that names it).
 
@@ -30,7 +27,6 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 KIMI_DEFAULT_BASE = "https://api.kimi.com/coding/v1"
 HTTP_CAP = 262144
 
@@ -45,8 +41,8 @@ GIFT_MIN_DROP = 0.03                   # a provider restating 41% as 40% is not 
 GIFT_ID_SLACK_MS = 2 * 60_000
 
 # id, display name, seconds between probes
-PROVIDERS = (("claude", "Claude", 300), ("codex", "Codex", 60), ("kimi", "Kimi", 240), ("grok", "Grok", 300), ("google", "Google", 300))
-DEFAULT_TRACKED = ("claude", "grok")   # what the Subscriptions tab shows until the owner chooses otherwise (Settings > Subscriptions to track)
+PROVIDERS = (("google", "Google", 300), ("codex", "Codex", 60), ("grok", "Grok", 300), ("kimi", "Kimi", 240))
+DEFAULT_TRACKED = ("google", "codex", "grok")   # what the Subscriptions tab shows until the owner chooses otherwise (Settings > Subscriptions to track)
 
 
 # ---------------------------------------------------------------------------------------------------------------- small parsers
@@ -174,122 +170,6 @@ def _json(body):
     except ValueError:
         return None
     return v
-
-
-# ---------------------------------------------------------------------------------------------------------------- Claude
-def _utilization(v):
-    try:
-        return float(str(v).strip().replace("%", ""))
-    except (TypeError, ValueError):
-        return float("nan")
-
-
-def _norm(v, percent_scale):
-    n = _utilization(v)
-    if not n >= 0:
-        return -1.0
-    if percent_scale or n > 1:
-        return min(1.0, n / 100.0)
-    return min(1.0, n)
-
-
-def _scoped_window(kind):
-    t = str(kind or "").lower()
-    if "month" in t:
-        return "Monthly", 0
-    if "week" in t or "day" in t:
-        return "Weekly", 7 * 86400_000
-    if "hour" in t or "session" in t:
-        return "Session", 5 * 3600_000
-    return "", 0
-
-
-def parse_claude_usage(payload):
-    """Limit rows from Anthropic's usage payload. One payload speaks one convention (percent or fraction): any value >= 1 means percent."""
-    if not isinstance(payload, dict):
-        return []
-    b = lambda k: payload.get(k) if isinstance(payload.get(k), dict) and payload.get(k).get("utilization") is not None else None
-    weekly = b("seven_day_oauth_apps") or b("seven_day")
-    session = b("five_hour")
-    entries = payload.get("limits") if isinstance(payload.get("limits"), list) else []
-    raw = [session.get("utilization") if session else None, weekly.get("utilization") if weekly else None]
-    raw += [e.get("percent") for e in entries if isinstance(e, dict)]
-    scale = any(_utilization(v) >= 1 for v in raw)
-    out = []
-    for bucket, label, win in ((session, "Session (5-hour)", 5 * 3600_000), (weekly, "Weekly (7-day)", 7 * 86400_000)):
-        if bucket is None:
-            continue
-        p = _norm(bucket.get("utilization"), scale)
-        if p >= 0:
-            out.append(_limit(label, p, iso_ms(bucket.get("resets_at")), win))
-    seen = set()
-    for e in entries:   # a model-scoped allowance (a weekly window only one model draws from) lives only in this array
-        if not isinstance(e, dict):
-            continue
-        scope = e.get("scope")
-        model = scope.get("model") if isinstance(scope, dict) else None
-        if not isinstance(model, dict):
-            continue
-        name = str(model.get("display_name") or model.get("id") or "").strip()
-        kind = str(e.get("kind") or "").strip()
-        p = _norm(e.get("percent"), scale)
-        if not name or p < 0 or (name, kind) in seen:
-            continue
-        seen.add((name, kind))
-        word, win = _scoped_window(kind)
-        resets = iso_ms(e.get("resets_at"))
-        out.append(_limit(name + (" " + word if word else ""), p, resets, win or (month_ms(resets) if word == "Monthly" else 0)))
-    return out
-
-
-def _plan_label(tier, sub):
-    m = re.search(r"max_(\d+x)", str(tier or ""), re.I)
-    if m:
-        return "Max " + m.group(1)
-    s = str(sub or "")
-    return s[:1].upper() + s[1:] if s else ""
-
-
-def read_claude(claude_dir, now_ms, http_get=https_get):
-    claude_dir = Path(claude_dir)
-    if not claude_dir.is_dir():
-        return None   # Claude Code is not used on this host
-    out = {"present": True, "limits": [], "measured_ms": 0, "status": "", "help": "", "tier": ""}
-    try:
-        login = json.loads((claude_dir / ".credentials.json").read_text(encoding="utf-8")).get("claudeAiOauth")
-    except (OSError, ValueError, AttributeError):
-        login = None
-    token = str(login.get("accessToken") or "") if isinstance(login, dict) else ""
-    if not token:
-        out["status"] = "Not signed in here"
-        out["help"] = ("Claude Code keeps its login in the macOS Keychain, which Shepr cannot read yet." if sys.platform == "darwin"
-                       else "Run `claude auth login` on this host and Shepr can read your plan usage.")
-        return out
-    out["tier"] = _plan_label(login.get("rateLimitTier"), login.get("subscriptionType"))
-    exp = number(login.get("expiresAt"))
-    if 0 < exp <= now_ms:
-        out["status"] = "Sign-in expired"
-        out["help"] = "Claude Code's saved sign-in expired. Start Claude Code, or run `claude auth login`, to refresh it."
-        return out
-    try:
-        status, body, headers = http_get(CLAUDE_USAGE_URL, {"Authorization": "Bearer " + token, "anthropic-beta": "oauth-2025-04-20", "Accept": "application/json"}, 10)
-    except Exception:   # no route, no DNS, a timeout: say so, and keep what we knew
-        out.update(status="Claude limits unavailable", help="Could not reach Anthropic's usage endpoint. Shepr tries again shortly.", error=True)
-        return out
-    if status == 429:
-        retry = int(number((headers or {}).get("retry-after") or (headers or {}).get("Retry-After"), 0))
-        out.update(status="Claude limits unavailable", help="Anthropic's usage endpoint is rate limiting checks right now. Shepr tries again later.", error=True, retry_after_s=max(900, retry))
-        return out
-    if status != 200:
-        out.update(status="Claude limits unavailable", help="Anthropic's usage endpoint answered with status %d." % int(status), error=True)
-        return out
-    limits = parse_claude_usage(_json(body))
-    if not limits:
-        out.update(status="Claude limits unavailable", help="Anthropic's usage endpoint returned no limits.", error=True)
-        return out
-    out["limits"] = limits
-    out["measured_ms"] = now_ms
-    return out
 
 
 # ---------------------------------------------------------------------------------------------------------------- Codex
@@ -629,11 +509,10 @@ def burndown(points, resets_ms, window_ms, pct_now, now_ms, since=0):
 
 # ---------------------------------------------------------------------------------------------------------------- the meter
 class Meter:
-    def __init__(self, state_dir, claude_dir, codex_home=None, grok_home=None, env=None, http_get=None, clock=None, home=None):
+    def __init__(self, state_dir, codex_home=None, grok_home=None, env=None, http_get=None, clock=None, home=None):
         self.env = os.environ if env is None else env
         self.home = Path(home or Path.home())
         self.dir = str(state_dir)
-        self.claude_dir = claude_dir
         self.codex_home = codex_home or self.env.get("CODEX_HOME") or str(self.home / ".codex")
         self.grok_home = grok_home or self.env.get("GROK_HOME") or str(self.home / ".grok")
         self.http_get = http_get or https_get
@@ -746,9 +625,8 @@ class Meter:
 
     # ---- probing
     def _probe(self, pid, now):
-        fns = {"claude": lambda: read_claude(self.claude_dir, now, self.http_get), "codex": lambda: read_codex(self.codex_home, now),
-               "kimi": lambda: read_kimi(now, self.http_get, self.env, self.home), "grok": lambda: read_grok(self.grok_home, now),
-               "google": lambda: read_google(self.home, now)}
+        fns = {"google": lambda: read_google(self.home, now), "codex": lambda: read_codex(self.codex_home, now),
+               "grok": lambda: read_grok(self.grok_home, now), "kimi": lambda: read_kimi(now, self.http_get, self.env, self.home)}
         try:
             return fns[pid]()
         except Exception:   # a provider failing must never take the meter, or the server, with it

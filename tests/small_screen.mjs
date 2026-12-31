@@ -12,7 +12,7 @@ const { chromium } = pw;
 
 const BASE = process.env.SHEPR_TEST_BASE || 'http://localhost:8743';
 const SERVER = new URL('../server.py', import.meta.url).pathname;
-const ENV = { ...process.env, SHEPR_STATE: process.env.SHEPR_STATE || '/tmp/claude-1000/shepr-state', SHEPR_URL: BASE };
+const ENV = { ...process.env, SHEPR_STATE: process.env.SHEPR_STATE || '/tmp/shepr-test-state', SHEPR_URL: BASE };
 const newCode = () => JSON.parse(execFileSync('python3', [SERVER, 'pair', '--no-wait', '--json'], { env: ENV, encoding: 'utf8' })).code;
 const UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1';
 const ok = [];

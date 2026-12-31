@@ -5,7 +5,7 @@ Run: python3 tests/live_test.py            (python3 tests/live_test.py --fixture
 import base64, functools, hashlib, http.client, http.server, importlib.util, json, os, shutil, subprocess, sys, tempfile, threading, time
 STATE = tempfile.mkdtemp()
 os.environ["SHEPR_STATE"] = STATE
-for _k in ("SHEPR_NEW_CMD", "SHEPR_CLAUDE_CMD", "SHEPR_CODEX_CMD", "SHEPR_PROJECTS", "SHEPR_PUSH_ALLOW", "SHEPR_READONLY", "SHEPR_APNS_URL"): os.environ.pop(_k, None)
+for _k in ("SHEPR_NEW_CMD", "SHEPR_AGY_CMD", "SHEPR_CODEX_CMD", "SHEPR_PROJECTS", "SHEPR_PUSH_ALLOW", "SHEPR_READONLY", "SHEPR_APNS_URL"): os.environ.pop(_k, None)
 os.environ["SHEPR_POLL"] = "15"
 here = os.path.dirname(os.path.abspath(__file__))
 SERVER_PY = os.path.join(here, "..", "server.py")
@@ -29,7 +29,7 @@ AG = [
     {"host": "gus", "pane": "w6:p1", "status": "idle", "wlabel": "idle-one", "project": "i"},
 ]
 HOSTS = [{"id": "gus", "status": "ok", "asleep": 2}, {"id": "vic", "status": "down", "asleep": 0}]
-VIEW = {"agents": [{"id": "claude", "name": "Claude", "rows": [{"label": "Session (5-hour)", "used": 0.63, "resets_ms": (NOW + 5400) * 1000},
+VIEW = {"agents": [{"id": "google", "name": "Google", "rows": [{"label": "Session (5-hour)", "used": 0.63, "resets_ms": (NOW + 5400) * 1000},
                                                           {"label": "Weekly", "used": 0.2, "resets_ms": 0}]},
                    {"id": "codex", "name": "Codex", "rows": []}]}
 if "--fixture" in sys.argv:
@@ -91,7 +91,7 @@ check("status: rows are longest-blocked first, then finished, then working, name
       [(r["n"], r["s"]) for r in st0["r"]] == [("pipeline", "b"), ("herder.remote.iphone", "b"), ("mkimage", "d"), ("sigkill", "w")])
 check("status: a blocked row carries when it began, so the phone can count up by itself", st0["r"][0]["a"] == NOW - 700 and st0["r"][3]["a"] == 0)
 check("status: hosts show who answers, sleepers are summed", st0["h"] == [{"n": "gus", "o": True}, {"n": "vic", "o": False}] and st0["z"] == 2)
-check("status: the meter shows each plan's busiest window with a short label", st0["m"] == [{"n": "Claude", "l": "5h", "p": 63, "e": NOW + 5400}])
+check("status: the meter shows each plan's busiest window with a short label", st0["m"] == [{"n": "Google", "l": "5h", "p": 63, "e": NOW + 5400}])
 check("status: no conversation text or paths travel, only names", all(set(r) == {"n", "h", "s", "a"} for r in st0["r"]))
 many = [{"host": "gus", "pane": f"w{i}", "status": ["blocked", "done", "working"][i % 3], "wlabel": "x" * 80, "since": NOW - i} for i in range(60)]
 big = live.build_status(many, HOSTS, live.meters_from_view(VIEW), NOW)
@@ -281,7 +281,7 @@ check("test pushes to the phone's card through Apple's stand-in", code == 200 an
 code, j = call("POST", "/api/live/unregister", {"id": ACT1})
 check("unregister removes the card", code == 200 and j["activities"] == 0)
 srv.SNAP.update(ts=time.time(), polls=1, hosts=[{"id": "gus", "kind": "local", "status": "ok", "error": None, "counts": {}, "asleep": 0}],
-                agents=[{"host": "gus", "pane": "w1:p1", "agent": "claude", "status": "blocked", "seq": 5, "title": "a conversation title", "cwd": "/home/x", "project": "proj", "workspace": "ws", "wlabel": "ws", "session": "", "focused": False, "ask": None}])
+                agents=[{"host": "gus", "pane": "w1:p1", "agent": "agy", "status": "blocked", "seq": 5, "title": "a conversation title", "cwd": "/home/x", "project": "proj", "workspace": "ws", "wlabel": "ws", "session": "", "focused": False, "ask": None}])
 code, j = call("GET", "/api/live/status")
 check("the route's status is built from the live queue and carries no title or path", j["status"]["b"] == 1 and j["status"]["r"][0]["n"] == "ws" and "conversation" not in json.dumps(j) and "/home/x" not in json.dumps(j))
 srv._publish()

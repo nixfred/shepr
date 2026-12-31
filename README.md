@@ -123,9 +123,9 @@ To remove it, run `omarchy plugin remove nixfred.shepr`. That deletes the plugin
 |---|---|
 | **Queue** | **VIP** projects appear first. Both lists put requests for input first, then running work, new results, viewed or idle projects and finally shell or SSH prompts. The badge counts waiting projects in every section. Pull down to refresh. |
 | **Radar** | Every session on every host as a radar, with the counts (waiting, finished, working, idle) and the longest wait above it (below). |
-| **Subs** | Your Claude and Grok subscriptions (Codex, Google and Kimi too, if you turn them on in Settings > Subs) on one animated page: how much of each plan is used, and whether you are banked, on pace or behind (below). |
+| **Subs** | Your Google, Codex, Grok and Kimi subscriptions on one animated page: how much of each plan is used, and whether you are banked, on pace or behind (below). |
 | **Hosts** | Hosts herdr can reach (turn saved ones on or off), tmux sessions on machines that have no herdr (read only), and a scan for more: your tailnet, and a LAN range if you name one. |
-| **Settings** | Five sections that each fit one screen. **Display**: text size, splash screen (Full, Short or Off), animations, which tab to open on, how often to refresh, slash commands, top spacing. **Alerts**: notifications. **Subs**: which subscriptions the Subs tab tracks (Claude and Grok until you choose). **Phones**: this phone's key, the phones the host trusts (revoke), pair another, forget this one. **About**: the build, gestures, reload, clear unsent drafts. Two links sit at the very bottom: nixfred.com and this repository. |
+| **Settings** | Five sections that each fit one screen. **Display**: text size, splash screen (Full, Short or Off), animations, which tab to open on, how often to refresh, slash commands, top spacing. **Alerts**: notifications. **Subs**: which subscriptions the Subs tab tracks (Google, Codex and Grok until you choose). **Phones**: this phone's key, the phones the host trusts (revoke), pair another, forget this one. **About**: the build, gestures, reload, clear unsent drafts. Two links sit at the very bottom: nixfred.com and this repository. |
 
 The Queue and Radar show **every host at once**; each session carries a coloured pill naming its machine (`GUS`, `VIC`), and the chips on top (`All hosts`, `gus 3`, `vic 1`) are only a filter if you tap one. The bar lists only hosts that are answering right now: one that is down or switched off is not drawn (the Hosts tab still lists every machine, with its state), and it comes back on the bar by itself when it answers. To take a host off the bar yourself, tap its chip and then the **×** on it; the **Hosts** tab marks it hidden and has a **Show** button. That is a display choice kept on the phone: it never turns the machine off or changes what Shepr can send. `SHEPR_LOCAL_ONLY=1` makes the server ignore remote machines and other sessions (the tests use it).
 
@@ -190,24 +190,17 @@ compact strip of chips: model, context, banked / weekly subscription, 5h window,
 the rest behind one **+N** tap. **A−** / **A+** change the size (it remembers). Text only ever goes through `textContent`: whatever an
 agent prints is data, never markup.
 
-**The whole session is one scroll.** Under the live text, above a quiet "now" line, sits the entire conversation: just scroll
-up and keep going, as far back as the first message. herdr only keeps about 1,000 lines, so for Claude sessions on the
-host this reads the transcript file instead, a page at a time from the newest end (50 MB is fine), and adds each older
-page above what you are reading without moving it. What the live text already shows is hidden from the history so nothing
-appears twice, and new activity is pulled in as the session grows so there is never a gap. Tool calls show as one line,
-tool results are cut to the first 700 characters, thinking is left out. Other hosts and other agents (not Claude) fall back
-to passive terminal scrollback (up to 1,000 lines). Full-screen apps may expose just the current screen.
-Shepr never scrolls the desktop terminal to collect more lines.
+**The whole session is one scroll.** Above a quiet "now" line sits the passive terminal scrollback herdr keeps (up to
+1,000 lines), without moving the desktop terminal. Full-screen apps may expose just the current screen.
 
 ### Skills and slash commands
 
-In a session, tap **/** next to the message box (or just type `/`): a row shows the **last 6 skills and commands you
-actually used**, newest first (read from Claude Code's own prompt history on the host). Tap one and it fills the box
-with `/name `; it never sends. **MORE** opens a searchable list of everything on the host (your skills, plugin skills,
-built-in commands), matching names and descriptions. Typing `/be…` filters the row as you go. `/exit` and `/quit` are
-never offered as a one-tap chip, and a session sitting at a dialog gets no slash row (typing goes into the dialog).
-A slash command still goes through the preview-and-confirm sheet like any prompt. For a remote host only the built-in
-commands are listed: its skills are not read from here.
+In a session, tap **/** next to the message box (or just type `/`): a row shows recently used skills and commands.
+Tap one and it fills the box with `/name `; it never sends. **MORE** opens a searchable list of everything on the host
+(local Antigravity and Codex skills plus built-in commands), matching names and descriptions. Typing `/be…` filters the
+row as you go. `/exit` and `/quit` are never offered as a one-tap chip, and a session sitting at a dialog gets no slash
+row (typing goes into the dialog). A slash command still goes through the preview-and-confirm sheet like any prompt. For
+a remote host only the built-in commands are listed: its skills are not read from here.
 
 ### Start new
 
@@ -216,18 +209,18 @@ the herdr title bar) and a **folder** under `~/Projects` (suggested from the nam
 slash, no leading dot or dash). The confirm sheet then shows the name, whether the folder will be created or already exists,
 the exact command, and, when your start command is a shell alias, what it expands to on this host, and nothing happens until you confirm. Then herdr makes
 the project in the background (it does not take over your screen) and types `mkdir -p ~/Projects/<folder> && cd
-~/Projects/<folder> && <agent>` into it (Claude, Codex, or Antigravity). Override the Claude command (an alias of your own works) with `SHEPR_NEW_CMD`, the default New project agent with `SHEPR_NEW_AGENT`, and the base folder with `SHEPR_PROJECTS`.
+~/Projects/<folder> && <agent>` into it (Antigravity or Codex). Override the default start command (an alias of your own works) with `SHEPR_NEW_CMD`, the default New project agent with `SHEPR_NEW_AGENT`, and the base folder with `SHEPR_PROJECTS`.
 
 An optional **First message** gives the new project its opening task: it is appended to the command as one quoted word
-(`claude 'fix the login bug'`), so quotes, `$`, backticks and `;` in it are just text and can never run anything. One line, up to
+(`agy --prompt-interactive 'fix the login bug'` or `codex 'fix the login bug'`), so quotes, `$`, backticks and `;` in it are just text and can never run anything. One line, up to
 500 characters; the confirm sheet shows it.
 
 **Existing folder** (the second tab) opens a folder you already have as a herdr project, without creating anything. The host lists the
 folders directly inside `~/Projects` that herdr has no terminal in (the same plain names Start new accepts), newest conversation first,
-with a `git` mark and when Claude, Codex or Antigravity last ran there. Search narrows the list. **Resume last** (the default) continues the last
-conversation in that folder and is offered only where there is one; **Fresh session** starts a new one. Tap **Claude**, **Codex** or **Antigravity** on a
+with a `git` mark and when Antigravity or Codex last ran there. Search narrows the list. **Resume last** (the default) continues the last
+conversation in that folder and is offered only where there is one; **Fresh session** starts a new one. Tap **Antigravity** or **Codex** on a
 folder and the confirm sheet shows the project name, that the folder already exists and nothing in it will be created or changed, and the
-exact command (`cd ~/Projects/<folder> && claude --continue`, `codex resume --last`, or `agy --conversation <id>`). A folder that is not there is refused: this tab never
+exact command (`cd ~/Projects/<folder> && agy --conversation <id>` or `codex resume --last`). A folder that is not there is refused: this tab never
 runs `mkdir`. It works on the machine Shepr runs on, so other machines are not listed.
 
 ### Photos and files
@@ -243,7 +236,7 @@ A photo is shrunk to 2000 px on the phone first (a PNG screenshot under 4 MB is 
 signed, to this host only, checked by its first bytes rather than its name or the type the phone claims (programs and scripts
 are refused), stored `0600` under `~/.local/state/shepr/uploads/<date>/` with a random name, and **deleted after a week**
 (the folder is also kept under 300 MB). The saved paths are then placed in the message box (each on its own line with its comment under it) for you to add a note and Send, so
-uploading sends nothing to anyone and the confirm sheet shows the exact text. Claude Code reads a path like that as an
+uploading sends nothing to anyone and the confirm sheet shows the exact text. Agents read a path like that as an
 image attachment. Sessions on another host are refused, because the file would be on the wrong machine. Up to 8 MB per file.
 
 ### Notifications
@@ -299,14 +292,13 @@ that session. With the iPhone's Reduce Motion on, the sweep and the pulses stand
 The **Subs** tab has one card per tracked subscription and answers "how much have I burned, and am I on pace?". Each
 card has the plan used so far, a burn-down graph (the dashed diagonal is an even spend; above it is over, and the dotted line is
 where your current rate lands at the reset) and a verdict: **BANKED 32%** when you have used less than the clock has,
-**BEHIND** when you are more than 5% past an even spend, **ON PACE**, or **SPENT**. Every window of the plan (the week, the 5-hour session, Fable weekly) is listed as a bar with a marker for the clock, and the
+**BEHIND** when you are more than 5% past an even spend, **ON PACE**, or **SPENT**. Every window of the plan (the week, the 5-hour session) is listed as a bar with a marker for the clock, and the
 countdown (how long the bank is, or when to come back if you stop now) ticks live. The page animates in once when you open it: the cards slide in, each curve draws itself, the bars fill and the numbers climb (Reduce Motion skips that). The numbers are measured by Shepr itself (`usage.py`), on the host, and need no other app:
 
-**Which ones are tracked.** Claude and Grok until you choose otherwise. Settings > Subs (or the Tracking buttons at the foot of the Subs tab) turns each of Claude, Codex, Kimi, Grok and Google on or off. The host keeps the choice (`usage-tracked.json` in its state folder), so every phone agrees, and a subscription that is off is not measured at all: Kimi's key is not used unless Kimi is on.
+**Which ones are tracked.** Google, Codex and Grok until you choose otherwise. Settings > Subs (or the Tracking buttons at the foot of the Subs tab) turns each of Google, Codex, Grok and Kimi on or off. The host keeps the choice (`usage-tracked.json` in its state folder), so every phone agrees, and a subscription that is off is not measured at all: Kimi's key is not used unless Kimi is on.
 
-- **Claude**: Claude Code's own login file is read, and its token is sent to Anthropic's usage endpoint (a read-only GET over HTTPS) and nowhere else. It is never refreshed by Shepr, never logged and never sent to the phone.
-- **Codex**: its own session files, which record the plan limits on every turn.
 - **Google** shows Gemini weekly and five-hour usage from `agy usage --json` every five minutes. Sign in to Antigravity on the host first. Separate third-party model pools are excluded.
+- **Codex**: its own session files, which record the plan limits on every turn.
 - **Grok**: the credits line it logs when it starts.
 - **Kimi**: only when `KIMI_API_KEY` is set, in Shepr's environment or as that one line in `~/.env` (nothing else in that file is read).
 
@@ -314,66 +306,29 @@ A provider that is not installed is not shown. One that is installed but cannot 
 
 The page opens with one line of advice (the rules Burn Bar uses, ported): **USE CODEX NEXT**, and why (`32% of its week is banked, about 3d ahead, resets in 4d`), or **USE IT NOW** when a reset is under a day away with budget unspent, or **NOTHING HAS ROOM**. Only a subscription that is ahead of an even spend is ever suggested, one whose 5-hour window is nearly full never is, a snapshot such as Grok needs a bigger margin, and with fewer than two subscriptions there is nothing to choose between, so the line is not shown. Under it, which ones are resting and for how long.
 
-### The watch
+### Activity, risk checks, and git changes
 
-A queue of questions tells you who is waiting on you. It says nothing about what your agents have been doing, and an agent started
-with its permission prompts switched off never asks first. So the host also reads Claude Code's own session files (`watch.py`:
-`~/.claude/projects` on the machine Shepr runs on, read only, nothing in them executed, nothing sent anywhere), and the phone
-shows five more things.
+Alongside the Queue, Shepr tracks fleet activity, checks permission dialogs for destructive commands, and exposes read-only git diffs (`watch.py`):
 
-<p align="center"><img src="docs/img/watch.png" alt="The watch: the Queue with a quiet agent and a risky command, the Activity sheet, who is burning the plan, and a project's changes" width="100%"></p>
-
-*Captured from the running app against an isolated test session. The sessions, commands and numbers are made up.*
-
-- **Who is burning it** (the Subs tab: **WHO ›** on the Claude card). Each session's share of this host's token use over the last hour, 5 hours
-  or 24 hours, biggest first, with its model, the exact tokens written and read, the number of replies, and how much of it was its
-  helpers (subagents). A share weighs Claude Code's own per-reply counts: a written token about five times a fresh one read, a
-  cached one a tenth, a dearer model more (`SHEPR_BURN_WEIGHTS` changes the model factors). Nobody outside Anthropic knows how a
-  plan counts them, so it is shown as a share, never as money. Tap a session that is still open to go to it.
-- **Risky commands.** The commands an agent RAN that you would want to know about. Red: a force push, `git reset --hard`,
-  `git clean`, `git checkout .`, rewriting history, a recursive delete of a whole tree, writing straight to a disk, a download
-  piped into a shell, dropping a table, `terraform destroy` or `kubectl delete`, `tailscale serve` or `funnel`, sending email,
-  shutting the machine down. Amber: a force push with a lease, a recursive delete outside a scratch folder, `--no-verify`,
-  disabling a service, `chmod 777`, removing packages, publishing a package, pruning containers. Only what a shell would
-  actually run is judged: a commit message, a grep pattern or a file being written that merely mentions a command is not. The
-  agent's row in the Queue says what it ran in the last hour; the Activity sheet shows the command itself. If you keep permission
-  prompts on, the same check runs on the dialog: the confirm sheet says what the approval would allow, and Send stays dead for 2.5
-  seconds instead of 0.7.
-- **Quiet, and everything stopped.** A working agent whose session has written nothing for 15 minutes (`SHEPR_QUIET_MIN`) is
-  marked **quiet** in amber and keeps its place in alphabetical order. Otherwise a working
-  row says how long its turn has run. And when nothing is working any more while something waits on you, the top of the Queue
-  says **EVERYTHING HAS STOPPED**, since when, and how many are waiting.
-- **Activity, and while you were away.** A strip in the Queue draws the last 24 hours as ticks; the sheet behind it lists what
-  happened, newest first: questions asked and answered (with the wait), sessions finishing, agents going quiet, full stops, hosts
-  dropping out, risky commands, and what you sent from a phone. Open Shepr after 20 minutes or more away and the Queue leads with
-  **WHILE YOU WERE AWAY**: what changed since you last looked, and one tap to read it. Kept 7 days in `events.jsonl` (`0600`).
-- **Changes.** In a session on the machine Shepr runs on, **±** shows what git says about its project: the branch, what is not
-  pushed, the files changed with their added and deleted lines, and the latest commits. Tap a file for its diff. It only reads
-  (status, log, diff), with git's optional locks off so it never collides with the agent's own git, and it shows only files git
-  itself lists as changed.
-
-Notifications can cover these too (**Settings > Alerts**): **Everything has stopped**, **An agent has gone quiet**, **An agent ran
-something risky** (red ones only). A notification names the project and one of the labels above, never a command.
-`SHEPR_WATCH=0` switches all of it off.
+- **Risky approval checks.** When a permission prompt asks to run a shell command, Shepr scans the command body for destructive or irreversible operations before you confirm: force pushes, `git reset --hard`, `git clean`, `git checkout .`, rewriting history, recursive deletes of whole trees, writing straight to a disk, downloads piped into a shell, dropping a table, `terraform destroy`, `kubectl delete`, `tailscale serve` or `funnel`, sending email, or shutting the machine down. Only what a shell would actually run is judged (a commit message, grep pattern, or data heredoc is ignored). On a risky approval, the confirm sheet highlights the warning and holds Send disabled for 2.5 seconds instead of 0.7.
+- **Everything stopped.** When nothing is working any more while something waits on you, the top of the Queue says **EVERYTHING HAS STOPPED**, since when, and how many are waiting.
+- **Activity, and while you were away.** A strip in the Queue draws the last 24 hours as ticks; the sheet behind it lists what happened, newest first: questions asked and answered (with the wait), sessions finishing, full stops, hosts dropping out, and what you sent from a phone. Open Shepr after 20 minutes or more away and the Queue leads with **WHILE YOU WERE AWAY**: what changed since you last looked, and one tap to read it. Kept 7 days in `events.jsonl` (`0600`).
+- **Changes.** In a session on the machine Shepr runs on, **±** shows what git says about its project: the branch, what is not pushed, the files changed with their added and deleted lines, and the latest commits. Tap a file for its diff. It only reads (status, log, diff), with git's optional locks off so it never collides with the agent's own git, and it shows only files git itself lists as changed.
 
 ### A live screen
 
-The toolbar says `live` while the screen is being kept up to date and turns amber (`45s ago`) once it has stopped, so a stale screen cannot pass for a current one. The text stays pinned to the bottom while things reflow under it and never pulls you down while you are scrolled up reading. A session that is not Claude Code carries a small tag (`codex`).
-
-### Model and effort
-
-In a Claude session that is waiting for its next prompt, the **Model** chip next to the text-size buttons (it shows what the session is running, e.g. `Opus·high`) opens a sheet: Fable, Opus, Sonnet or Haiku, and low, medium, high, xhigh or max. It sends `/model <name>` or `/effort <level>` after the usual confirm sheet. Claude Code also saves the choice as its default for new sessions on that host, and the sheet says so. Not offered for Codex, or while the agent is working or waiting on a question.
+The toolbar says `live` while the screen is being kept up to date and turns amber (`45s ago`) once it has stopped, so a stale screen cannot pass for a current one. The text stays pinned to the bottom while things reflow under it and never pulls you down while you are scrolled up reading. Each session carries a small tag for its agent (`agy`, `codex`).
 
 ### Wake a project that is asleep
 
 Tap **Wake…** on a shell project to choose an agent for that workspace. The **Shell & SSH** heading
-also offers a searchable list with VIPs first and names sorted A to Z within each group.
-Choose **Resume last** or **Fresh session**, then **Claude**, **Codex** or
-**Antigravity** on each project. Tapping one shows exactly what will be typed (`claude --continue`, `codex resume --last`, or a plain
-`claude` / `codex`) and the directory, and nothing runs until you confirm. It refuses unless that terminal is sitting at an
-idle shell prompt, so it can never type into a build, an editor or a running program, and it checks again at the moment you
-confirm. Resume is greyed out for a project with no earlier conversation on this host. The commands can be changed with
-`SHEPR_CLAUDE_CMD` and `SHEPR_CODEX_CMD` (the tests set them to an echo). Once started, the agent appears in the Queue within seconds.
+also offers a searchable list.
+Choose **Resume last** or **Fresh session**, then **Antigravity** or **Codex** on each project. Tapping one shows exactly
+what will be typed (`agy --conversation <id>`, `codex resume --last`, or a plain `agy` / `codex`) and the directory, and
+nothing runs until you confirm. It refuses unless that terminal is sitting at an idle shell prompt, so it can never type
+into a build, an editor or a running program, and it checks again at the moment you confirm. Resume is greyed out for a
+project with no earlier conversation on this host. The commands can be changed with `SHEPR_AGY_CMD` and `SHEPR_CODEX_CMD`
+(the tests set them to an echo). Once started, the agent appears in the Queue within seconds.
 
 ### Antigravity
 
@@ -391,9 +346,9 @@ Existing folder can start it. Three things are its own:
   `docs/herdr-agy-detection-override.toml` at `~/.config/herdr/agent-detection/agy.toml` and run `herdr server reload-agent-manifests`
   (check with `herdr agent explain --file <screen.txt> --agent agy`). It freezes agy detection at that manifest version, so re-check it
   when herdr.dev ships a newer one.
-- **Its folder-trust prompt** ("Do you trust the contents of this project?") is pressed for you, once, like Claude Code's
-  (`SHEPR_AUTOTRUST=0` turns that off). agy draws that dialog on the terminal's alternate screen, which keeps nothing in scrollback, so
-  when a pane's scrollback is empty Shepr reads the screen as drawn.
+- **Its folder-trust prompt** ("Do you trust the contents of this project?") is pressed for you once (`SHEPR_AUTOTRUST=0` turns
+  that off). agy draws that dialog on the terminal's alternate screen, which keeps nothing in scrollback, so when a pane's
+  scrollback is empty Shepr reads the screen as drawn.
 - **Resume names the conversation.** **Resume last** types `agy --conversation <id>` with the id of the newest Antigravity conversation
   that ran in that folder, read from agy's own `conversation_summaries.db` on the machine Shepr runs on. On another machine that file is
   not read, so there only **Fresh session** (`agy`) is offered for Antigravity; resume it in its terminal with `/resume`.
@@ -405,7 +360,7 @@ Existing folder can start it. Three things are its own:
 ever touches **idle or finished** sessions: a blocked one is a question waiting on you, and is refused outright, so
 this can never answer or approve a dialog. A session that moved on since you looked is skipped. It declines while
 the host's load is above its core count.
-**Tick-several questions** (Claude's multi-select, `[ ]` boxes): tap the numbers to tick them on your phone, then **Submit…** (or **Next…** inside a multi-question form) shows what will be ticked and which keys go, and you confirm. Each digit is sent as its own keypress, because Claude reads a burst of digits as pasted text and ticks nothing. "Type something" is not tickable from the phone yet.
+**Tick-several questions** (multi-select `[ ]` boxes): tap the numbers to tick them on your phone, then **Submit…** (or **Next…** inside a multi-question form) shows what will be ticked and which keys go, and you confirm. Each digit is sent as its own keypress, because a burst of digits is read as pasted text and ticks nothing. "Type something" is not tickable from the phone yet.
 
 ## Sending
 
@@ -510,11 +465,11 @@ Every setting is an environment variable on the server. Nothing needs setting fo
 
 | Variable | Default | What it does |
 |---|---|---|
-| `SHEPR_NEW_CMD` | `claude` | The command typed to start a Claude session in Start new and Existing folder. Point it at a shell alias of your own to add flags, for example one that runs `claude` with your preferred options. |
-| `SHEPR_NEW_AGENT` | `claude` | Default agent selected in Start new -> New project (`claude`, `codex`, or `agy`). |
+| `SHEPR_NEW_CMD` | unset | Optional override for the default Antigravity command in Start new. Point it at a shell alias of your own to add flags. |
+| `SHEPR_NEW_AGENT` | `agy` | Default agent selected in Start new -> New project (`agy` or `codex`). |
 | `SHEPR_BOSS_ACTIVE` | `<projects>/.nixr/boss-active.json` | Optional override path for the shared Boss Active ledger used to keep dispatched projects in Active (6 h TTL, read-only). |
 | `SHEPR_COMMAND_HOST` | local host | Optional host id owning the sticky Command workspace (`Command` under `SHEPR_PROJECTS`). |
-| `SHEPR_CLAUDE_CMD` / `SHEPR_CODEX_CMD` / `SHEPR_AGY_CMD` | `claude` / `codex` / `agy` | The commands typed to wake a sleeping Claude, Codex or Antigravity project. |
+| `SHEPR_AGY_CMD` / `SHEPR_CODEX_CMD` | `agy` / `codex` | The commands typed to wake a sleeping Antigravity or Codex project. |
 | `SHEPR_AGY_HOME` | `~/.gemini/antigravity-cli` | Where Antigravity keeps `conversation_summaries.db`, read (read-only) to find the conversation to resume in a folder. |
 | `SHEPR_PROJECTS` | `~/Projects` | The base folder Start new creates in and Existing folder lists. |
 | `SHEPR_STATE` | `~/.local/state/shepr` | Where paired devices, the audit log, push keys and (with `--tailnet`) the TLS certificate and its key live. Files are mode 0600 in a 0700 folder. |
@@ -532,23 +487,19 @@ Every setting is an environment variable on the server. Nothing needs setting fo
 | `SHEPR_SCAN_NETS` | off | Private IPv4 ranges (`192.168.1.0/24`, comma-separated, at most four, each at most 1024 addresses) to scan for ssh machines as well as your tailnet (see More hosts). |
 | `SHEPR_TMUX_WORKING_S` | `15` | A tmux pane whose window printed within this many seconds is shown as working. |
 | `SHEPR_SSH` | `ssh` | The program used to reach tmux hosts. The tests put a stand-in here. |
-| `SHEPR_WATCH` | on | `0` switches the watch off: no session files are read, so no burn, no risky commands and no quiet. |
-| `SHEPR_WATCH_S` | `60` | Seconds between passes over Claude Code's session files (5 at least). A pass with nothing new costs one `stat` per recent file. |
 | `SHEPR_QUIET_MIN` | `15` | Minutes without output after which a working agent is called quiet. |
-| `SHEPR_BURN_WEIGHTS` | built in | Model factors for the burn shares, for example `opus=3,sonnet=1,haiku=0.2`. |
 | `SHEPR_ALLOW_PROXY` | off | `1` accepts requests that came through a reverse proxy of your own. Without it a forwarded request is refused: one with no tailnet user on it behind `tailscale serve`, any at all with `--tailnet`. |
 | `SHEPR_READONLY` | off | `1` turns every write off. |
 | `SHEPR_USAGE` | on | `0` turns the subscription meter off. |
 | `SHEPR_VAPID_SUB` | this repository's address | The contact the push service sees. |
-| `SHEPR_AWAIT_CLEAR_S` | `20` | How many seconds Skip and send waits for a question to close after Esc before it gives up and sends nothing. Claude Code takes a few seconds to take the Esc in. The tests set it to 3. |
+| `SHEPR_AWAIT_CLEAR_S` | `20` | How many seconds Skip and send waits for a question to close after Esc before it gives up and sends nothing. The tests set it to 3. |
 
 The tests also use `SHEPR_LOCAL_ONLY`, `SHEPR_PUSH_ALLOW`, `SHEPR_USAGE_FIXTURE` and `SHEPR_APNS_URL`. They are not for normal use.
 
 ## Honest limits
 
 - "Blocked for" is measured: herdr gives an event counter, not a clock. The host polls herdr every 15 s and
-  remembers when it first saw each blocked state; for local Claude sessions that were already blocked it uses the
-  transcript's last-write time. A leading `≥` means it was already blocked when watching began.
+  remembers when it first saw each blocked state. A leading `≥` means it was already blocked when watching began.
 - Tested against an isolated herdr session: the server, the signing scheme (WebCrypto signatures checked by the
   pure-Python verifier), QR generation and scanning (fake camera feed through jsQR), gestures, wake, tick-several
   questions, the text renderer, layout at iPhone 14 size, offline start, and a real tailnet scan. Paired and in use
@@ -584,10 +535,7 @@ The tests also use `SHEPR_LOCAL_ONLY`, `SHEPR_PUSH_ALLOW`, `SHEPR_USAGE_FIXTURE`
   in for Tailscale's: the old socket was dead, and the listener was back on the next pass). Not tested: tailscaled itself
   restarting under a running server, macOS, and Tailscale without an interface of its own. On an iPhone this way in has
   had far less use than the old one.
-- The watch reads Claude Code's session files only, and only on the machine Shepr runs on: Codex sessions and sessions
-  on other machines have no burn, no risky-command log and no quiet mark. The list of risky commands is short on
-  purpose and is a notice, not a guard: it tells you after the fact, it stops nothing, and a command can be written to
-  slip past it. It was tuned on one day of real sessions (107 hits at first, 14 that mattered after tuning).
+- The risky-command list in `watch.py` is short on purpose and is a warning on approval dialogs, not a sandbox. It judges only what a shell would actually run.
 - Shepr polls every machine that is enabled in your herdr config. Machines you add from the Hosts tab, or that
   `SHEPR_AUTOADD` adds, are limited to your own tailnet nodes and, if you set `SHEPR_SCAN_NETS`, machines on those LAN ranges whose
   host key this host already knows and whose login already accepts its key, but one you added to herdr by hand is yours to vouch for.
@@ -606,8 +554,8 @@ The tests also use `SHEPR_LOCAL_ONLY`, `SHEPR_PUSH_ALLOW`, `SHEPR_USAGE_FIXTURE`
 ```
 server.py            static files, /ping, /api, and the shepr CLI (pair|devices|revoke|status). Standard library only.
 manifest.json        the Omarchy plugin: Service.qml (asks the CLI), BarWidget.qml (the badge), ShepPanel.qml (the panel), preview.png
-usage.py             the subscription meter: Claude, Codex, Grok and Kimi plan usage, measured on the host. Standard library only.
-watch.py             the watch: reads Claude Code's own session files for token use, risky commands and last activity. Standard library only.
+usage.py             the subscription meter: Google, Codex, Grok and Kimi plan usage, measured on the host. Standard library only.
+watch.py             shell command risk scanner and secret redactor for approval dialogs. Standard library only.
 live.py              feeds the Lock Screen card: builds the status, seals it, pushes it to Apple (curl speaks HTTP/2). Standard library only.
 ios/                 the optional native companion, Shepr Live and its Live Activity (Swift, Apple frameworks only). See ios/README.md.
 index.html app.css app.js sw.js manifest.webmanifest
@@ -632,10 +580,9 @@ The node tests need Playwright (`npm i -g playwright`; set `PW_PATH` to its `nod
 tests/fake-session.sh up                       # isolated herdr session "hrtest" with fake agents
 eval "$(tests/fake-session.sh env)"
 export SHEPR_LOCAL_ONLY=1 SHEPR_URL=http://localhost:8743 SHEPR_POLL=3   # LOCAL_ONLY: a real machine on your tailnet cannot change a result
-export CLAUDE_HOME=$PWD/tests/fixtures/claude-home CODEX_HOME=$PWD/tests/fixtures/codex-home   # fixture skills and conversations
-export SHEPR_USAGE_FIXTURE=/tmp/claude-1000/shepr-usage.json   # the Subs page reads the fixture tests/ui.mjs writes
-export SHEPR_WATCH_FIXTURE=/tmp/claude-1000/shepr-watch.json SHEPR_WATCH_S=5   # the burn and the risky commands come from the fixture tests/ui.mjs writes
-export SHEPR_CLAUDE_CMD='echo STARTED' SHEPR_CODEX_CMD='echo CODEX' SHEPR_NEW_CMD='echo CCC' SHEPR_PROJECTS=/tmp/shepr-projects SHEPR_PUSH_ALLOW=127.0.0.1:9988 SHEPR_AWAIT_CLEAR_S=3
+export CODEX_HOME=$PWD/tests/fixtures/codex-home   # fixture skills and conversations
+export SHEPR_USAGE_FIXTURE=/tmp/shepr-usage.json   # the Subs page reads the fixture tests/ui.mjs writes
+export SHEPR_AGY_CMD='echo STARTED' SHEPR_CODEX_CMD='echo CODEX' SHEPR_NEW_CMD='echo CCC' SHEPR_PROJECTS=/tmp/shepr-projects SHEPR_PUSH_ALLOW=127.0.0.1:9988 SHEPR_AWAIT_CLEAR_S=3
 python3 server.py 8743 &
 node tests/ui.mjs; node tests/small_screen.mjs; node tests/sw_offline.mjs; node tests/push_sw.mjs; node tests/format.mjs; node tests/draft_commit.mjs; python3 tests/pair_cli_test.py
 node tests/tmux_ui.mjs                         # starts its own server (port 8746) with a stand-in ssh; no real machine is asked

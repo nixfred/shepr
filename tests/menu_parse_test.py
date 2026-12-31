@@ -1,4 +1,4 @@
-"""parse_menu against REAL Claude Code screens captured on gus (2026-10-09): single choice, multi-select with the
+"""parse_menu against real agent terminal screens: single choice, multi-select with the
 cursor on an option, and a multi-question wizard with the cursor on the unnumbered Next row. Run: python3 tests/menu_parse_test.py"""
 import importlib.util, os, sys
 here = os.path.dirname(os.path.abspath(__file__))
@@ -189,9 +189,9 @@ check("stale choice cannot prepare on the next question", rejected(dict(body,kin
 preview = srv.build_plan(dict(body,kind="choose",option=2,revision=srv.menu_revision(m)))
 check("focused choice plans the right row", srv.PLANS[preview["nonce"]]["steps"][0]["keys"] == ["down","enter"])
 
-# ---- v79: Claude onboarding / /theme unnumbered nav picker (real screen captured 2026-12-28)
-CLAUDE_THEME = "\n".join([
-    "Welcome to Claude Code",
+# ---- unnumbered nav picker (e.g. /theme onboarding dialog with preview box above nav footer)
+THEME_PICKER = "\n".join([
+    "Welcome",
     "",
     " Let's get started.",
     "",
@@ -210,39 +210,34 @@ CLAUDE_THEME = "\n".join([
     " ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
     "  1  function greet() {",
     '  2 -  console.log("Hello, World!");',
-    '  2 +  console.log("Hello, Claude!");',
+    '  2 +  console.log("Hello, Shepr!");',
     "  3  }",
     " ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
     "",
     " ↑/↓ to navigate · enter to continue · ctrl+t to disable highlighting",
 ])
-mt = srv.parse_menu(CLAUDE_THEME)
-check("v79 theme picker: parses all 8 unnumbered options with preview box above nav footer",
+mt = srv.parse_menu(THEME_PICKER)
+check("theme picker: parses all 8 unnumbered options with preview box above nav footer",
       mt and len(mt["options"]) == 8 and mt["current"] == 2 and mt["cur_idx"] == 1
       and mt["options"][0]["label"] == "Auto (match terminal)"
       and mt["options"][1]["label"] == "Dark mode"
       and mt["options"][7]["label"] == "Omarchy   custom"
       and mt["question"].startswith("Choose the text style that looks best with your terminal"))
-CLAUDE_THEME_MOVED = CLAUDE_THEME.replace(" ❯ ✔ Dark mode\n     Light mode", "   ✔ Dark mode\n ❯   Light mode")
-mt2 = srv.parse_menu(CLAUDE_THEME_MOVED)
-check("v79 theme picker: cursor moved off ✔ row keeps exact column alignment and cur_idx",
+THEME_PICKER_MOVED = THEME_PICKER.replace(" ❯ ✔ Dark mode\n     Light mode", "   ✔ Dark mode\n ❯   Light mode")
+mt2 = srv.parse_menu(THEME_PICKER_MOVED)
+check("theme picker: cursor moved off ✔ row keeps exact column alignment and cur_idx",
       mt2 and len(mt2["options"]) == 8 and mt2["current"] == 3 and mt2["cur_idx"] == 2
       and mt2["options"][1]["label"] == "Dark mode" and mt2["options"][2]["label"] == "Light mode")
-check("v79 theme picker: NEVER matches trust_menu_in (never auto-answered)", srv.trust_menu_in(CLAUDE_THEME) is None)
-check("v79 theme picker: stale scrollback with later prompt is ignored",
-      srv.claude_nav_menu_in(CLAUDE_THEME + "\n\n❯ hello\n") is None)
-srv.read_tail = lambda *a, **kw: CLAUDE_THEME
-theme_agent = dict(pane_id="w9:p1", agent_status="idle", agent="claude", state_change_seq=12, cwd="/tmp/x")
-srv.TRUST_CACHE.clear()
-tm_ret = srv.apply_trust(host, theme_agent, fresh=True)
-check("v79 idle Claude nav picker: marked blocked with _ask, returns None (no auto-trust), no _trust flag",
-      tm_ret is None and theme_agent["agent_status"] == "blocked" and "_trust" not in theme_agent
-      and theme_agent["_ask"]["n"] == 8 and theme_agent["_ask"]["menu"] is True)
+check("theme picker: NEVER matches trust_menu_in (never auto-answered)", srv.trust_menu_in(THEME_PICKER) is None)
+check("theme picker: stale scrollback with later prompt is ignored",
+      srv.parse_bare_nav_menu(THEME_PICKER + "\n\n❯ hello\n") is None)
+srv.read_tail = lambda *a, **kw: THEME_PICKER
+theme_agent = dict(pane_id="w9:p1", agent_status="blocked", agent="agy", state_change_seq=12, cwd="/tmp/x")
 srv.get_agent = lambda *a, **kw: theme_agent
 p_dark = srv.build_plan(dict(host="test", pane="w9:p1", kind="choose", option=2, revision=srv.menu_revision(mt)))
 p_light = srv.build_plan(dict(host="test", pane="w9:p1", kind="choose", option=3, revision=srv.menu_revision(mt)))
 p_auto = srv.build_plan(dict(host="test", pane="w9:p1", kind="choose", option=1, revision=srv.menu_revision(mt)))
-check("v79 theme picker choose plans exact arrow+Enter keys (current, down, up)",
+check("theme picker choose plans exact arrow+Enter keys (current, down, up)",
       srv.PLANS[p_dark["nonce"]]["steps"][0]["keys"] == ["enter"]
       and srv.PLANS[p_light["nonce"]]["steps"][0]["keys"] == ["down", "enter"]
       and srv.PLANS[p_auto["nonce"]]["steps"][0]["keys"] == ["up", "enter"])

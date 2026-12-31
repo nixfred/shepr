@@ -10,10 +10,10 @@ const pw = [process.env.PW_PATH, (process.env.HOME || '') + '/.local/share/mise/
 if (!pw) { console.error('playwright not found: npm i -g playwright, or set PW_PATH to its node_modules directory'); process.exit(1); }
 const { chromium, devices } = pw;
 
-const OUT = '/tmp/claude-1000/shots'; fs.mkdirSync(OUT, { recursive: true });
+const OUT = '/tmp/shepr-test-shots'; fs.mkdirSync(OUT, { recursive: true });
 const BASE = process.env.SHEPR_TEST_BASE || 'http://localhost:8743';   // SHEPR_TEST_BASE=https://<node>.<tailnet>.ts.net:8743 runs it over a --tailnet listener
 const SERVER = new URL('../server.py', import.meta.url).pathname;
-const ENV = { ...process.env, SHEPR_STATE: process.env.SHEPR_STATE || '/tmp/claude-1000/shepr-state', SHEPR_URL: BASE,
+const ENV = { ...process.env, SHEPR_STATE: process.env.SHEPR_STATE || '/tmp/shepr-test-state', SHEPR_URL: BASE,
               HERDR_SOCKET_PATH: process.env.HERDR_SOCKET_PATH || '/home/pi/.config/herdr/sessions/hrtest/herdr.sock' };
 const cli = (...a) => execFileSync('python3', [SERVER, ...a], { env: ENV, encoding: 'utf8' });
 const newCode = (png) => JSON.parse(cli('pair', '--no-wait', '--json', ...(png ? ['--png', png] : '')));
@@ -455,7 +455,7 @@ const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', arg
     await noSide('session view (long pane text and long history)');
     await page.screenshot({ path: `${OUT}/z1-long-content.png` });
     await page.click('#dback'); await page.waitForTimeout(300);   // a blocked numbered question refuses typed words now, so the long message goes to an idle session
-    const idl = await page.evaluate(() => { const a = window.shepr.S.q.agents.find((x) => x.status === 'idle' && x.agent === 'claude'); return a.host + '|' + a.pane; });
+    const idl = await page.evaluate(() => { const a = window.shepr.S.q.agents.find((x) => x.status === 'idle' && x.agent === 'agy'); return a.host + '|' + a.pane; });
     await tap(page, `.item[data-key="${idl}"]`); await page.waitForSelector('#detail:not([hidden])'); await page.waitForTimeout(400);
     await page.fill('#msg', LONG + ' ' + URL); await page.click('#send'); await page.waitForSelector('#sheet:not([hidden]) .kv'); await page.waitForTimeout(300);
     await noSide('confirm sheet (long message)');
@@ -486,7 +486,7 @@ const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', arg
     check('zoom: a real synthesized pinch leaves the page at scale 1', (await page.evaluate(() => window.visualViewport.scale)) === 1);
   }
 
-  // ---- wake a PROJECT: a terminal with no agent in it (needs the server started with SHEPR_CLAUDE_CMD="echo STARTED")
+  // ---- wake a PROJECT: a terminal with no agent in it (needs the server started with SHEPR_AGY_CMD="echo STARTED")
   {
     const fsh = new URL('./fake-session.sh', import.meta.url).pathname;
     execFileSync('bash', [fsh, 'asleep'], { env: ENV, encoding: 'utf8' });
@@ -508,13 +508,13 @@ const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', arg
     await page.screenshot({ path: `${OUT}/a2-asleep-picker.png` });
     await page.fill('#sheet .search', 'dorm'); await page.waitForTimeout(250);
     check('asleep: search narrows the list', (await page.$$('#sheet .hrow')).length === 1);
-    check('asleep: every project can be woken with Claude, Codex or Antigravity', (await page.$$eval('#sheet .hrow button', (b) => b.map((x) => x.textContent))).join() === 'Claude,Codex,Antigravity');
+    check('asleep: every project can be woken with Antigravity or Codex', (await page.$$eval('#sheet .hrow button', (b) => b.map((x) => x.textContent))).join() === 'Antigravity,Codex');
     check('asleep: Resume last is the default', (await page.$$eval('#sheet .seg .on', (b) => b.map((x) => x.textContent))).join() === 'Resume last');
     await page.click('#sheet .hrow button:first-of-type');
     await page.waitForSelector('#sheet:not([hidden]) .kv', { timeout: 8000 });
     const kv = await page.textContent('#sheet .kv');
     console.log('   start plan:', kv.replace(/\s+/g, ' ').trim().slice(0, 200));
-    check('asleep: the confirm sheet shows the exact command, the directory and what it resumes', /Claude: echo STARTED --continue/.test(kv) && /\/tmp\/shepr-dormant/.test(kv) && /Resumes/.test(kv));
+    check('asleep: the confirm sheet shows the exact command, the directory and what it resumes', /Antigravity: echo STARTED --conversation/.test(kv) && /\/tmp\/shepr-dormant/.test(kv) && /Resumes/.test(kv));
     await page.screenshot({ path: `${OUT}/a3-asleep-confirm.png` });
     check('asleep: nothing has run yet', !herdrRead(paneOf('/tmp/shepr-dormant')).includes('STARTED'));
     await page.waitForTimeout(800);
@@ -559,7 +559,7 @@ const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', arg
     execFileSync('bash', [fsh, 'asleep-rm'], { env: ENV, encoding: 'utf8' });
   }
 
-  // ---- Start new: a brand-new project (name on the title bar, folder under ~/Projects, ccc started). The server runs with
+  // ---- Start new: a brand-new project (name on the title bar, folder under ~/Projects, agy started). The server runs with
   // SHEPR_NEW_CMD="echo CCC" and SHEPR_PROJECTS=/tmp/shepr-projects so nothing touches the real ~/Projects.
   {
     fs.mkdirSync('/tmp/shepr-projects/exists', { recursive: true });
@@ -635,9 +635,9 @@ const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', arg
     check('existing: a git repository is marked', await page.$eval('#ex-list .hrow[data-dir=fresh-one] .exgit', (n) => /git/i.test(n.textContent)) && (await page.$('#ex-list .hrow[data-dir=resume-me] .exgit')) === null);
     await page.screenshot({ path: `${OUT}/e1-existing-folder.png` });
     const dis = () => page.$$eval('#ex-list .hrow', (rows) => rows.map((r) => [...r.querySelectorAll('button')].map((b) => (b.disabled ? 0 : 1)).join('')));
-    check('existing: Resume last is the default and is offered only where a conversation exists (Claude in resume-me, no Codex/Antigravity anywhere)', (await dis()).join() === '100,000');
+    check('existing: Resume last is the default and is offered only where a conversation exists (Antigravity in resume-me, no Codex anywhere)', (await dis()).join() === '10,00');
     await page.click('#sheet .seg:not(#np-tabs) button:last-child'); await page.waitForTimeout(200);
-    check('existing: Fresh session offers all three agents on every folder', (await dis()).join() === '111,111');
+    check('existing: Fresh session offers both agents on every folder', (await dis()).join() === '11,11');
     await page.fill('#ex-search', 'fre'); await page.waitForTimeout(150);
     check('existing: the search narrows the list', (await names()).join() === 'fresh-one');
     await page.fill('#ex-search', ''); await page.click('#sheet .seg:not(#np-tabs) button:first-child'); await page.waitForTimeout(200);
@@ -731,7 +731,7 @@ const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', arg
   {
     const TINY_PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
     await tap(page, '.tab[data-view=waiting]'); await page.waitForTimeout(400);
-    const key = await page.evaluate(() => { const a = window.shepr.S.q.agents.find((x) => x.status === 'idle' && x.agent === 'claude'); return a.host + '|' + a.pane; });   // idle: typed words are refused at a numbered question
+    const key = await page.evaluate(() => { const a = window.shepr.S.q.agents.find((x) => x.status === 'idle' && x.agent === 'agy'); return a.host + '|' + a.pane; });   // idle: typed words are refused at a numbered question
     await tap(page, `.item[data-key="${key}"]`); await page.waitForSelector('#detail:not([hidden])'); await page.waitForTimeout(500);
     await page.evaluate(() => {   // count the thumbnails' object URLs still alive (each holds a whole photo in memory)
       const live = new Set(), mk = URL.createObjectURL.bind(URL), rv = URL.revokeObjectURL.bind(URL); window.__liveUrls = live;
@@ -991,11 +991,11 @@ const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', arg
       series: Array.from({ length: 20 }, (_, i) => { const e = (1 - left / win) * (i + 1) / 20; return [e, used * (i + 1) / 20 * (0.8 + 0.2 * Math.sin(i))]; }) });
     const ag = (id, name, live, rows) => ({ id, name, live, measured_at: now - (live ? 60000 : 5 * H), status: '', help: '', tier: '', rows });
     const fx = { available: true, measuring: false, reason: '', generated_at: now, now, agents: [   // the view usage.py produces, as a fixture (SHEPR_USAGE_FIXTURE)
-      ag('claude', 'Claude', true, [row('Session (5-hour)', 0.02, 5 * H, 3.5 * H), row('Weekly (7-day)', 0.91, 7 * D, 1 * D), row('Fable Weekly', 0.34, 7 * D, 1 * D)]),
+      ag('google', 'Google', true, [row('Session (5-hour)', 0.02, 5 * H, 3.5 * H), row('Weekly (7-day)', 0.91, 7 * D, 1 * D), row('Pro Weekly', 0.34, 7 * D, 1 * D)]),
       ag('codex', 'Codex', true, [row('Weekly (7-day)', 0.17, 7 * D, 3.6 * D)]),
       ag('kimi', 'Kimi', true, [row('Session (5-hour)', 0.0, 5 * H, 4 * H), row('Monthly (total)', 0.5, 30 * D, 15 * D)]),
       ag('grok', 'Grok', false, [row('Weekly (7-day)', 0.02, 7 * D, 4.7 * D)])] };
-    fs.writeFileSync(process.env.SHEPR_USAGE_FIXTURE || '/tmp/claude-1000/shepr-usage.json', JSON.stringify(fx));
+    fs.writeFileSync(process.env.SHEPR_USAGE_FIXTURE || '/tmp/shepr-test-usage.json', JSON.stringify(fx));
     // the radar page: the four counts on top (also its legend), the radar filling everything below, nothing to scroll
     await tap(page, '.tab[data-view=all]'); await page.waitForSelector('svg.radar'); await page.waitForTimeout(700);
     const rg = await page.evaluate(() => { const m = document.getElementById('main'), mr = m.getBoundingClientRect(), r = document.querySelector('svg.radar').getBoundingClientRect(), s = document.querySelector('.rstats').getBoundingClientRect();
@@ -1012,12 +1012,12 @@ const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', arg
     await page.waitForTimeout(1400);
     const cards = await page.$$eval('.sc', (n) => n.map((c) => ({ name: c.querySelector('.sc-n').textContent, verdict: c.querySelector('.sc-v').textContent, pct: c.querySelector('.sc-pct').textContent, line: c.querySelector('.sc-l').textContent, bars: c.querySelectorAll('.sc-r').length, svg: !!c.querySelector('svg.bd-svg path.bd-line'), note: (c.querySelector('.sc-note') || {}).textContent || '' })));
     console.log('   subs cards:', JSON.stringify(cards.map((c) => [c.name, c.verdict, c.pct, c.bars])));
-    check('subs: Claude, Codex, Kimi and Grok each get a card, in that order', cards.map((c) => c.name).join() === 'Claude,Codex,Kimi,Grok');
-    check('subs: Claude is 91% through its week with the clock at 86%: BEHIND, with the come-back time already on the card', cards[0].verdict === 'BEHIND' && /91/.test(cards[0].pct) && /^Come back in/.test(cards[0].line));
+    check('subs: Google, Codex, Kimi and Grok each get a card, in that order', cards.map((c) => c.name).join() === 'Google,Codex,Kimi,Grok');
+    check('subs: Google is 91% through its week with the clock at 86%: BEHIND, with the come-back time already on the card', cards[0].verdict === 'BEHIND' && /91/.test(cards[0].pct) && /^Come back in/.test(cards[0].line));
     check('subs: Codex shows what is banked and the clock of it without a tap', /^BANKED \d+%$/.test(cards[1].verdict) && /in the bank$/.test(cards[1].line));
     check('subs: Kimi on an even spend says ON PACE', cards[2].verdict === 'ON PACE');
     check('subs: Grok is a snapshot: ~ on its numbers and a note saying so', /^BANKED ~/.test(cards[3].verdict) && /^~/.test(cards[3].pct) && /snapshot/i.test(cards[3].note));
-    check('subs: every window is listed as a bar: Claude 3, Codex 1, Kimi 2 (its duplicate meter is not shown twice), Grok 1', cards.map((c) => c.bars).join() === '3,1,2,1');
+    check('subs: every window is listed as a bar: Google 3, Codex 1, Kimi 2 (its duplicate meter is not shown twice), Grok 1', cards.map((c) => c.bars).join() === '3,1,2,1');
     check('subs: every card draws its burn-down graph', cards.every((c) => c.svg));
     const l0 = await page.textContent('.sc[data-id=codex] .sc-l'); await page.waitForTimeout(2300); const l1 = await page.textContent('.sc[data-id=codex] .sc-l');
     check('subs: the banked clock ticks up on its own', l0 !== l1);
@@ -1145,22 +1145,16 @@ const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', arg
     check('looked at: when it finishes again it is unread again', r.again.join() === '1,0');
   }
 
-  // ---- a message queued behind running work: Send now, and Claude Code's hints that do nothing here are hidden
+  // ---- keyboard shortcut hints that do nothing on a phone are hidden
   {
     const fsh = new URL('./fake-session.sh', import.meta.url).pathname;
     execFileSync('bash', [fsh, 'queued'], { env: ENV, encoding: 'utf8' });
     await page.waitForFunction(() => window.shepr.S.q.agents.some((a) => a.wlabel === 'queued'), null, { timeout: 15000 }).catch(async () => { await page.click('#refresh'); await page.waitForTimeout(4500); });
     const key = await page.evaluate(() => { const a = window.shepr.S.q.agents.find((x) => x.wlabel === 'queued'); return a.host + '|' + a.pane; });
     await tap(page, '.tab[data-view=waiting]'); await page.waitForTimeout(300);
-    await tap(page, `.item[data-key="${key}"]`); await page.waitForSelector('#detail:not([hidden])'); await page.waitForSelector('#qrow:not([hidden])', { timeout: 8000 }).catch(() => {});
+    await tap(page, `.item[data-key="${key}"]`); await page.waitForSelector('#detail:not([hidden])');
     const tail = await page.textContent('#tail');
     check('queued: "Press up to edit queued messages" and the ctrl hints, which do nothing in this app, are not shown', !/Press up to edit/i.test(tail) && !/ctrl\+enter to send now/i.test(tail) && !/ctrl\+o to expand/i.test(tail) && /QUEUED-SECOND/.test(tail));
-    check('queued: a Send now button appears for the queued message', !(await page.$eval('#qrow', (n) => n.hidden)) && /Send now/.test(await page.textContent('#qrow')));
-    await page.screenshot({ path: `${OUT}/q1-send-now.png` });
-    await page.click('#qrow .qgo'); await page.waitForSelector('#sheet:not([hidden]) .go', { timeout: 6000 });
-    const qt = await page.textContent('#sheet');
-    check('queued: Send now shows Ctrl+Enter and what it does before anything is pressed', /Ctrl\+Enter/.test(qt) && /queued message now/.test(qt));
-    await page.click('#sheet .btns button:not(.go)'); await page.waitForTimeout(300);
     await page.click('#dback'); await page.waitForTimeout(300);
     execFileSync('bash', [fsh, 'queued-rm'], { env: ENV, encoding: 'utf8' });
   }
@@ -1313,7 +1307,7 @@ const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', arg
     check('subs: the banner is two lines (advice and why): who is resting is already on each card, so it is not said twice', (await page.$('.sg-r')) === null && (await page.$eval('.sg', (n) => n.getBoundingClientRect().height)) < 72);
     const G = await page.evaluate(() => { const now = 1e12, D = 86400000, W = 7 * D, ag = (id, name, used, el, live = true, more = []) => ({ id, name, live, rows: [{ label: 'Weekly (7-day)', used, resets_ms: now + (1 - el) * W, window_ms: W, projected: 0, series: [] }, ...more] }), g = window.shepr.budgetGuidance;
       const five = (u) => ({ label: 'Session (5-hour)', used: u, resets_ms: now + 3600000, window_ms: 5 * 3600000, projected: 0, series: [] });
-      return { a: g([ag('claude', 'Claude', 0.9, 0.5), ag('codex', 'Codex', 0.1, 0.5)], now), b: g([ag('codex', 'Codex', 0.1, 0.5)], now), c: g([ag('claude', 'Claude', 0.9, 0.5), ag('kimi', 'Kimi', 0.8, 0.5)], now),
+      return { a: g([ag('google', 'Google', 0.9, 0.5), ag('codex', 'Codex', 0.1, 0.5)], now), b: g([ag('codex', 'Codex', 0.1, 0.5)], now), c: g([ag('google', 'Google', 0.9, 0.5), ag('kimi', 'Kimi', 0.8, 0.5)], now),
         d: g([ag('codex', 'Codex', 0.1, 0.5, true, [five(0.97)]), ag('kimi', 'Kimi', 0.3, 0.5)], now), e: g([ag('grok', 'Grok', 0.4, 0.55, false), ag('kimi', 'Kimi', 0.4, 0.55)], now),
         f: g([ag('codex', 'Codex', 0.5, 0.95), ag('kimi', 'Kimi', 0.2, 0.5)], now), h: g([ag('a', 'A', 0.1, 0.5), ag('b', 'B', 0.2, 0.5)], now) }; });
     check('guidance: of two, the one that is ahead is picked', G.a && G.a.kind === 'next' && G.a.id === 'codex');
@@ -1325,7 +1319,7 @@ const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', arg
     check('guidance: the one with the most plan left against the clock left wins', G.h && G.h.id === 'a');
     await tap(page, '.tab[data-view=waiting]'); await page.waitForTimeout(300);
     const tags = await page.evaluate(() => [...document.querySelectorAll('#main .item')].map((r) => { const a = window.shepr.S.q.agents.find((x) => x.host + '|' + x.pane === r.dataset.key); return [a.agent, (r.querySelector('.atag') || {}).textContent || '']; }));
-    check('rows: a session that is not Claude carries its agent (codex) as a tag, and Claude rows carry none', tags.some((x) => x[0] === 'codex' && x[1] === 'codex') && tags.filter((x) => x[0] === 'claude').every((x) => x[1] === ''));
+    check('rows: sessions carry their agent tag', tags.some((x) => x[0] === 'codex' && x[1] === 'codex') && tags.some((x) => x[0] === 'agy' && x[1] === 'agy'));
     const hr = await page.evaluate(() => { const n = (o) => window.shepr.hostRow(Object.assign({ id: 'vic', kind: 'remote', enabled: true, status: 'down', counts: {} }, o)).querySelector('.sub').textContent;
       return { a: n({ error: 'timeout: ssh took longer than 9s', last_ok: Date.now() / 1000 - 720 }), b: n({ error: '', last_ok: null }) }; });
     check('hosts: a down machine says why and when it was last seen', /timeout: ssh took longer than 9s/.test(hr.a) && /last seen 12 minutes ago/.test(hr.a));
@@ -1338,10 +1332,10 @@ const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', arg
     const nd = await page.evaluate(() => { const c = (help) => window.shepr.subCard({ id: 'codex', name: 'Codex', live: true, rows: [], status: 'Codex limits unavailable', help }, 0, false).textContent;
       return { code: c('account/read'), advice: c('Run `codex login` to authenticate.') }; });
     check('subs: a card with no data shows why and a help sentence, but never a bare code like "account/read"', /Codex limits unavailable/.test(nd.code) && !/account\/read/.test(nd.code) && /Run `codex login` to authenticate\./.test(nd.advice));
-    const nd2 = await page.evaluate(() => { const c = window.shepr.subCard({ id: 'claude', name: 'Claude', live: true, rows: [], status: 'Not signed in here', help: 'Run `claude auth login` on this host and Shepr can read your plan usage.' }, 0, false);
+    const nd2 = await page.evaluate(() => { const c = window.shepr.subCard({ id: 'google', name: 'Google', live: true, rows: [], status: 'Not signed in here', help: 'Sign in with `agy` on this host and Shepr can read your plan usage.' }, 0, false);
       return { verdict: c.querySelector('.sc-v').textContent, why: c.querySelector('.sc-l').textContent, fix: (c.querySelector('.sc-note.fix') || {}).textContent }; });
-    check('subs: a card Shepr cannot measure says NO DATA, then why in plain words, then what to do as its own dim line', nd2.verdict === 'NO DATA' && nd2.why === 'Not signed in here' && /^Run `claude auth login` on this host/.test(nd2.fix));
-    const idl = await page.evaluate(() => { const a = window.shepr.S.q.agents.find((x) => x.status === 'idle' && x.agent === 'claude'); return a.host + '|' + a.pane; });
+    check('subs: a card Shepr cannot measure says NO DATA, then why in plain words, then what to do as its own dim line', nd2.verdict === 'NO DATA' && nd2.why === 'Not signed in here' && /^Sign in with `agy` on this host/.test(nd2.fix));
+    const idl = await page.evaluate(() => { const a = window.shepr.S.q.agents.find((x) => x.status === 'idle' && x.agent === 'agy'); return a.host + '|' + a.pane; });
     await tap(page, `.item[data-key="${idl}"]`); await page.waitForSelector('#detail:not([hidden])'); await page.waitForSelector('#tail .tl', { timeout: 8000 }); await page.waitForTimeout(1800);
     const age = await page.evaluate(() => { const n = document.getElementById('dtime'); return { t: n.textContent, c: n.className }; });
     check('reading: the toolbar says "live" while the refresh keeps up, instead of a clipped clock', age.t === 'live' && /live/.test(age.c));
@@ -1355,36 +1349,6 @@ const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', arg
       document.querySelectorAll('.growprobe').forEach((n) => n.remove()); t.scrollTop = t.scrollHeight; await wait(); return { stuck, left }; });
     check('reading: content that grows under you keeps you at the bottom, but never pulls you down while you have scrolled up to read', rs.stuck <= 3 && rs.left === 0);
     await page.click('#dback'); await page.waitForTimeout(300);
-  }
-
-  // ---- model and effort: a chip in the session header opens a sheet of buttons; the confirm sheet shows the exact line
-  {
-    const idle = await page.evaluate(() => { const a = window.shepr.S.q.agents.find((x) => x.agent === 'claude' && x.status === 'idle'); return a ? a.host + '|' + a.pane : null; });
-    const notIdle = await page.evaluate(() => { const a = window.shepr.S.q.agents.find((x) => x.agent === 'claude' && x.status === 'blocked'); return a ? a.host + '|' + a.pane : null; });
-    await tap(page, '.tab[data-view=waiting]'); await page.waitForTimeout(300);
-    if (notIdle) {
-      await tap(page, `.item[data-key="${notIdle}"]`); await page.waitForSelector('#detail:not([hidden])'); await page.waitForTimeout(400);
-      check('model: no model chip on a session that is waiting on a question', await page.$eval('#dmodel', (b) => b.hidden));
-      await page.click('#dback'); await page.waitForTimeout(300);
-    }
-    if (idle) {
-      await tap(page, `.item[data-key="${idle}"]`); await page.waitForSelector('#detail:not([hidden])'); await page.waitForTimeout(500);
-      check('model: an idle Claude session shows the Model chip', !(await page.$eval('#dmodel', (b) => b.hidden)));
-      await page.click('#dmodel'); await page.waitForSelector('.mdl-b', { timeout: 4000 });
-      const bs = await page.$$eval('.mdl-b', (n) => n.map((x) => x.dataset.value));
-      check('model: the sheet offers the four models and the five effort levels', bs.join() === 'fable,opus,sonnet,haiku,low,medium,high,xhigh,max');
-      await page.screenshot({ path: `${OUT}/m1-model-sheet.png` });
-      await page.click('.mdl-b[data-value=opus]'); await page.waitForSelector('#sheet:not([hidden]) .go', { timeout: 6000 });
-      const txt = await page.textContent('#sheet');
-      check('model: choosing Opus shows the exact line "/model opus" and says it is saved as the default', /\/model opus/.test(txt) && /default for new sessions/.test(txt));
-      await page.screenshot({ path: `${OUT}/m2-model-confirm.png` });
-      await page.click('#sheet .btns button:not(.go)').catch(() => {}); await page.waitForTimeout(300);
-      await page.click('#dmodel'); await page.waitForSelector('.mdl-b'); await page.click('.mdl-b[data-value=high]'); await page.waitForSelector('#sheet:not([hidden]) .go', { timeout: 6000 });
-      check('model: choosing an effort shows "/effort high"', /\/effort high/.test(await page.textContent('#sheet')));
-      await page.click('#sheet .btns button:not(.go)').catch(() => {}); await page.waitForTimeout(300);
-      await page.click('#dback').catch(() => {}); await page.waitForTimeout(300);
-    }
-    check('model: the running model and effort are read off the screen (status line and banner)', await page.evaluate(() => { const t = document.getElementById('tail'), keep = t.textContent, c = window.shepr.currentModel; t.textContent = 'x Opus 5.5·xhigh y'; const a = c(); t.textContent = ' Haiku 5.5 with low effort · Claude Max'; const b = c(); t.textContent = 'nothing here'; const n = c(); t.textContent = keep; return a.model === 'opus' && a.effort === 'xhigh' && b.model === 'haiku' && b.effort === 'low' && n === null; }));
   }
 
   // ---- "Type something": your own words (the fixture pane is static, so the CURSOR SAFETY CHECK is what is exercised here)
@@ -1490,20 +1454,11 @@ const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', arg
     await page.click('#dback').catch(() => {}); await page.waitForTimeout(400);
   }
 
-  // ---- the watch (v49): what the agents have been DOING. Activity and "since you last looked", quiet and risky rows, who is
-  // burning the plan, a project's changes, and a permission that would allow something risky. The server runs with
-  // SHEPR_WATCH_FIXTURE (the burn and the risky commands come from the file written here) and SHEPR_WATCH_S=5.
+  // ---- the watch (v49): what the agents have been DOING. Activity and "since you last looked", quiet rows,
+  // a project's changes, and a permission that would allow something risky.
   {
     const fsh = new URL('./fake-session.sh', import.meta.url).pathname;
-    const nowS = Date.now() / 1000, rid = 'ui-' + Date.now();
-    const WF = process.env.SHEPR_WATCH_FIXTURE || '/tmp/claude-1000/shepr-watch.json';
-    const brow = (sid, share, out, ctx, replies, model, helpers, cwd) => ({ sid, share, out, ctx, think: 0, replies, model, models: [model], helpers, last: nowS - 60, cwd, title: '' });
-    const burn = { rows: [brow('ui-sess-1-long-id', 0.46, 412000, 88200000, 212, 'opus', 0.22, '/home/u/Projects/harbor'), brow('ui-sess-2', 0.27, 268000, 51000000, 140, 'sonnet', 0, '/home/u/Projects/tugboat'),
-      brow('ui-sess-3', 0.15, 97000, 30500000, 77, 'fable', 0, '/home/u/Projects/lighthouse'), brow('ui-sess-4', 0.07, 61000, 9800000, 41, 'sonnet', 0, '/home/u/Projects/pier'), brow('ui-sess-5', 0.03, 22000, 2100000, 1, 'haiku', 0, '/home/u/Projects/<u>buoy')],
-      others: { n: 4, share: 0.02 }, sessions: 9, replies: 498, out: 871000, ctx: 184000000, series: Array.from({ length: 24 }, (_, i) => (i === 16 ? 1 : (i % 7) / 10)), models: [{ model: 'opus', share: 0.46 }], now: nowS };
-    fs.writeFileSync(WF, JSON.stringify({ burn, risks: [
-      { t: nowS - 480, sid: 'ui-sess-1-long-id', level: 'danger', what: 'force push', cmd: 'git push --force origin main', id: rid + '-1', cwd: '/home/u/Projects/harbor', sub: false },
-      { t: nowS - 5400, sid: 'ui-sess-2', level: 'note', what: 'recursive delete outside a scratch folder', cmd: 'rm -rf ~/Projects/tugboat/old <img src=x onerror=window.__xss=1>', id: rid + '-2', cwd: '/home/u/Projects/tugboat', sub: true }] }));
+    const nowS = Date.now() / 1000;
     await tap(page, '.tab[data-view=waiting]'); await page.waitForTimeout(300);
     const q0 = await page.evaluate(() => window.shepr.S.q.agents.map((a) => ({ host: a.host, pane: a.pane, status: a.status, name: a.wlabel || a.project })));
     const anyA = q0.find((a) => a.status === 'blocked'), me = anyA.host;
@@ -1513,7 +1468,9 @@ const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', arg
       { t: nowS - 5200, ev: 'done', host: me, pane: 'w99:p1', label: 'harbor' },
       { t: nowS - 3000, ev: 'quiet', host: me, pane: 'w98:p1', label: 'tugboat', mins: 17 },
       { t: nowS - 1500, ev: 'host_down', host: 'vic', label: 'vic', why: 'timeout: herdr took longer than 9s' },
-      { t: nowS - 900, ev: 'stopped', blocked: 3, done: 1 }].map((e) => JSON.stringify(e)).join('\n') + '\n');
+      { t: nowS - 900, ev: 'stopped', blocked: 3, done: 1 },
+      { t: nowS - 480, ev: 'risk', host: me, label: 'harbor', level: 'danger', what: 'force push', cmd: 'git push --force origin main', sub: false },
+      { t: nowS - 5400, ev: 'risk', host: me, label: 'tugboat', level: 'note', what: 'recursive delete outside a scratch folder', cmd: 'rm -rf ~/Projects/tugboat/old <img src=x onerror=window.__xss=1>', sub: true }].map((e) => JSON.stringify(e)).join('\n') + '\n');
     const act = (since) => page.evaluate(async (since) => { const p = 'api/activity?limit=300' + (since ? '&since=' + since : ''); return (await fetch(p, { headers: await window.shepr.signHeaders('GET', p, '') })).json(); }, since);
     let av = null;
     for (let i = 0; i < 30; i++) { av = await act((nowS - 8000).toFixed(1)); if (av.items && av.items.filter((e) => e.ev === 'risk' && (e.label === 'harbor' || e.label === 'tugboat') && e.t >= nowS - 5500).length >= 2) break; await page.waitForTimeout(700); }
@@ -1596,32 +1553,6 @@ const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', arg
     check('radar: a quiet agent\'s dot is marked', drawn.radar === 1);
     await page.screenshot({ path: `${OUT}/w4-queue-watch.png` });
     await page.evaluate(() => window.shepr.fetchQueue(true)); await page.waitForTimeout(600);
-
-    // who is burning it
-    await tap(page, '.tab[data-view=subs]'); await page.waitForSelector('.sc[data-id=claude] #burnbtn', { timeout: 10000 }); await page.waitForTimeout(600);
-    const fitB = await page.evaluate(() => { const m = document.getElementById('main'), w = document.getElementById('burnbtn').getBoundingClientRect(), n = document.querySelector('.sc[data-id=claude] .sc-n').getBoundingClientRect();
-      return { scrolls: m.scrollHeight > m.clientHeight + 1, inHead: Math.abs((w.top + w.bottom) / 2 - (n.top + n.bottom) / 2) < 8, cards: document.querySelectorAll('#budget .sc').length,
-        extra: [...document.getElementById('budget').children].filter((c) => !c.classList.contains('sc') && !c.classList.contains('sg') && !c.classList.contains('trackfoot')).length }; });
-    check('burn: the Claude card carries a WHO chip in its header, and nothing is added under the plan cards (the one-screen fit above still holds)', fitB.inHead && fitB.extra === 0);
-    await page.click('#burnbtn'); await page.waitForSelector('#sheet:not([hidden]) #burncard .bn-r', { timeout: 10000 }); await page.waitForTimeout(400);
-    const bc = await page.evaluate(() => ({ rows: [...document.querySelectorAll('#burncard .bn-r')].map((r) => ({ t: r.textContent, w: r.querySelector('.sc-bar i').style.width, open: r.classList.contains('open'), sid: r.dataset.sid })),
-      spark: document.querySelectorAll('#burncard .bn-spark rect').length, peak: document.querySelectorAll('#burncard .bn-spark rect.peak').length, text: document.getElementById('sheet').textContent,
-      own: getComputedStyle(document.querySelector('#sheet .bnlist')).overflowY, tags: document.querySelectorAll('#burncard u').length }));
-    check('burn: the sheet lists who is burning the plan, one row per session, biggest first', /Who is burning it/.test(bc.text) && bc.rows.length === 5 && /^harbor/.test(bc.rows[0].t) && /46%/.test(bc.rows[0].t) && /27%/.test(bc.rows[1].t));
-    check('burn: each row has the model, the exact counts and how much was its helpers', /opus/.test(bc.rows[0].t) && /412k out · 88\.2M read · 212 replies · 22% helpers/.test(bc.rows[0].t) && /fable/.test(bc.rows[2].t) && /1 reply/.test(bc.rows[4].t));
-    check('burn: the bars are drawn against the biggest (100%, then 59%)', bc.rows[0].w === '100%' && bc.rows[1].w === '59%');
-    check('burn: a session that is not open in herdr says closed and is not a button', bc.rows.every((r) => /closed/.test(r.t) && !r.open));
-    check('burn: only the first 8 characters of a session id reach the phone', bc.rows[0].sid === 'ui-sess-' && !/long-id/.test(bc.text));
-    check('burn: the host\'s burn over the span is a 24-step chart with its peak marked', bc.spark === 24 && bc.peak === 1);
-    check('burn: it says a share is an estimate and that other machines are not counted', /estimate/.test(bc.text) && /other machines are not counted/.test(bc.text) && /4 more sessions: 2% between them/.test(bc.text));
-    check('burn: a folder name with tags in it is text', bc.tags === 0 && /<u>buoy/.test(bc.rows[4].t));
-    await page.screenshot({ path: `${OUT}/w5-burn.png` });
-    const req = page.waitForRequest((r) => /api\/burn\?span=1h/.test(r.url()), { timeout: 6000 }).then(() => true).catch(() => false);
-    await page.click('#burncard .bn-span[data-span="1h"]');
-    check('burn: 1h, 5h and 24h ask the host for that span, and the choice is remembered', (await req) && await page.evaluate(() => JSON.parse(localStorage.getItem('shepr.burnspan')) === '1h'));
-    await page.waitForSelector('#burncard .bn-span.on[data-span="1h"]'); await page.click('#burncard .bn-span[data-span="5h"]'); await page.waitForTimeout(500);
-    check('burn: the list scrolls in its own box and the page itself never does', bc.own === 'auto' && await page.evaluate(() => { const d = document.scrollingElement; return d.scrollHeight <= d.clientHeight && d.scrollWidth <= d.clientWidth; }));
-    await page.evaluate(() => [...document.querySelectorAll('#sheet .btns button')].find((b) => b.textContent === 'Close').click()); await page.waitForTimeout(300);
 
     // changes: a made-up git project with one changed file and two new ones
     execFileSync('bash', [fsh, 'changes', 'odd'], { env: ENV, encoding: 'utf8' });
@@ -1725,11 +1656,11 @@ const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', arg
 
 // =============================================================== 2. pair by SCANNING (fake camera -> jsQR)
 {
-  const { url } = newCode('/tmp/claude-1000/qr-live.png');
-  execFileSync('ffmpeg', ['-y', '-loglevel', 'error', '-loop', '1', '-i', '/tmp/claude-1000/qr-live.png', '-t', '3', '-r', '15',
-    '-vf', 'scale=640:480:force_original_aspect_ratio=decrease,pad=640:480:(ow-iw)/2:(oh-ih)/2:white', '-pix_fmt', 'yuv420p', '/tmp/claude-1000/qr-live.y4m']);
+  const { url } = newCode('/tmp/shepr-test-qr-live.png');
+  execFileSync('ffmpeg', ['-y', '-loglevel', 'error', '-loop', '1', '-i', '/tmp/shepr-test-qr-live.png', '-t', '3', '-r', '15',
+    '-vf', 'scale=640:480:force_original_aspect_ratio=decrease,pad=640:480:(ow-iw)/2:(oh-ih)/2:white', '-pix_fmt', 'yuv420p', '/tmp/shepr-test-qr-live.y4m']);
   const b2 = await chromium.launch({ executablePath: '/usr/bin/chromium', args: ['--no-sandbox', '--use-fake-ui-for-media-stream',
-    '--use-fake-device-for-media-stream', '--use-file-for-fake-video-capture=/tmp/claude-1000/qr-live.y4m'] });
+    '--use-fake-device-for-media-stream', '--use-file-for-fake-video-capture=/tmp/shepr-test-qr-live.y4m'] });
   const ctx = await b2.newContext({ ...dev, serviceWorkers: 'block', permissions: ['camera'] });
   const page = await ctx.newPage(); watch(page);
   await page.goto(BASE + '/');

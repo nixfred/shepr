@@ -1,6 +1,6 @@
 """v56, Antigravity (herdr calls it "agy") inside herdr. Screens are real ones read from a herdr pane on 2026-11-28, with the
-status line under them replaced by a neutral one. (1) agy's folder-trust dialog is seen and pressed once, like Claude Code's
-(Fred's standing yes). (2) agy's own permission menu, which herdr 0.9.5 reports as done, is shown as blocked and NEVER answered
+status line under them replaced by a neutral one. (1) agy's folder-trust dialog is seen and pressed once
+(standing yes). (2) agy's own permission menu, which herdr 0.9.5 reports as done, is shown as blocked and NEVER answered
 by Shepr. (3) A screen with nothing in scrollback (agy draws the trust dialog on the alternate screen) is read as drawn.
 (4) Starting and resuming Antigravity: resume names the conversation by id from agy's own conversation_summaries.db.
 Pure Python: no herdr, no network.   Run: python3 tests/agy_test.py"""
@@ -8,13 +8,12 @@ import importlib.util, json, os, shlex, sqlite3, sys, tempfile
 here = os.path.dirname(os.path.abspath(__file__))
 tmp = tempfile.mkdtemp()
 os.environ["SHEPR_STATE"] = os.path.join(tmp, "state")
-os.environ["CLAUDE_HOME"] = os.path.join(tmp, "claude")
 os.environ["CODEX_HOME"] = os.path.join(tmp, "codex")
 os.environ["SHEPR_AGY_HOME"] = os.path.join(tmp, "agy")
 proj = os.path.join(tmp, "my proj")
 os.makedirs(os.path.join(proj, "alpha")); os.makedirs(os.path.join(proj, "beta"))
 os.environ["SHEPR_PROJECTS"] = proj
-for _k in ("SHEPR_READONLY", "SHEPR_AUTOTRUST", "SHEPR_AGY_CMD", "SHEPR_NEW_CMD", "SHEPR_CLAUDE_CMD", "SHEPR_CODEX_CMD"):
+for _k in ("SHEPR_READONLY", "SHEPR_AUTOTRUST", "SHEPR_AGY_CMD", "SHEPR_NEW_CMD", "SHEPR_CODEX_CMD"):
     os.environ.pop(_k, None)
 spec = importlib.util.spec_from_file_location("shepr_server", os.path.join(here, "..", "server.py"))
 srv = importlib.util.module_from_spec(spec); spec.loader.exec_module(srv)
@@ -74,8 +73,8 @@ check("ask: the phone gets the 4 rows; the 3 yeses approve, No, cancel does not"
       pm and [o["approves"] for o in pm["options"]] == [True, True, True, False] and pm["options"][3]["label"] == "No, cancel")
 check("ask: option 4 is reached with arrows, then Enter",
       pm and srv._nav(pm["cur_idx"], pm["options"][3]["idx"]) + ["enter"] == ["down", "down", "down", "enter"])
-reset(); screen["t"] = PERM; a = agent(kind="claude", status="idle")
-check("ask: the same screen under Claude is not read as an agy menu", srv.apply_trust(host, a) is None and a["agent_status"] == "idle")
+reset(); screen["t"] = PERM; a = agent(kind="codex", status="idle")
+check("ask: the same screen under codex is not read as an agy menu", srv.apply_trust(host, a) is None and a["agent_status"] == "idle")
 reset(); screen["t"] = PERM; a = agent(status="working")
 check("ask: a working agy's screen is not read at all", srv.apply_trust(host, a) is None and a["agent_status"] == "working")
 reset(); screen["t"] = IDLE; a = agent(status="idle")
@@ -182,8 +181,8 @@ check("start: fresh works there", srv.PLANS[start()["nonce"]]["steps"][0]["cmd"]
 check("start: resume on another host is refused, not guessed", code_of(lambda: start(host="vic", mode="continue")) == "agy_remote_resume")
 check("start: fresh on another host is fine", srv.PLANS[start(host="vic")["nonce"]]["steps"][0]["cmd"] == "agy")
 check("start: an unknown agent is refused, and the message names agy", code_of(lambda: start(agent="gemini")) == "bad_agent")
-check("start: claude and codex are as before", srv.PLANS[start(agent="claude")["nonce"]]["steps"][0]["cmd"] == "claude"
-      and srv.PLANS[start(agent="codex")["nonce"]]["steps"][0]["cmd"] == "codex")
+check("start: codex works and removed agents are refused", srv.PLANS[start(agent="codex")["nonce"]]["steps"][0]["cmd"] == "codex"
+      and code_of(lambda: start(agent="other")) == "bad_agent")
 
 of = lambda **k: srv.plan_open_folder(dict({"host": "gus", "dir": "alpha", "agent": "agy", "mode": "fresh"}, **k))
 w = shlex.split(srv.PLANS[of(mode="continue")["nonce"]]["steps"][0]["cmd"])

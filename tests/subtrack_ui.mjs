@@ -1,5 +1,5 @@
-// v55, in a real browser: the Subs tab tracks Claude and Grok by default; the buttons on it and in Settings > Subs choose which, and the host keeps the choice.
-// Starts its OWN server on port 8748 with an empty HOME (no Claude, Codex, Grok or Kimi to read, so nothing is asked of any provider).   node tests/subtrack_ui.mjs
+// v55, in a real browser: the Subs tab tracks Google, Codex and Grok by default; the buttons on it and in Settings > Subs choose which, and the host keeps the choice.
+// Starts its OWN server on port 8748 with an empty HOME (no Google, Codex, Grok or Kimi to read, so nothing is asked of any provider).   node tests/subtrack_ui.mjs
 import { createRequire } from 'module';
 import { execFileSync, spawn } from 'child_process';
 import fs from 'fs';
@@ -17,7 +17,7 @@ const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'shepr-subtrack-ui-'));
 const STATE = path.join(TMP, 'state');
 fs.mkdirSync(STATE, { mode: 0o700 });
 const ENV = { ...process.env, SHEPR_STATE: STATE, SHEPR_URL: BASE, SHEPR_LOCAL_ONLY: '1',
-              SHEPR_LABEL: 'hub', SHEPR_POLL: '3', SHEPR_WATCH: '0', HOME: TMP, CLAUDE_HOME: path.join(TMP, 'nope'), SHEPR_AUTOADD: '', SHEPR_SCAN_NETS: '',
+              SHEPR_LABEL: 'hub', SHEPR_POLL: '3', HOME: TMP, SHEPR_AUTOADD: '', SHEPR_SCAN_NETS: '',
               HERDR_SOCKET_PATH: path.join(TMP, 'no-herdr.sock') };
 const srv = spawn('python3', [SERVER, String(PORT)], { env: ENV, stdio: ['ignore', 'ignore', 'pipe'] });
 let srvErr = ''; srv.stderr.on('data', (d) => { srvErr += d; });
@@ -62,23 +62,23 @@ const OUTD = process.env.SHEPR_SHOTS || fs.mkdtempSync(path.join(os.tmpdir(), 's
 await page.evaluate(() => { window.shepr.prefs.set('refresh', 'manual'); window.shepr.switchTab('subs'); });
 await page.waitForSelector('#budget .trackrow .mini-btn', { timeout: 15000 }).catch(async (e) => { console.log('budget html:', (await page.evaluate(() => (document.getElementById('budget') || {}).innerHTML || 'NO #budget, tab=' + window.shepr.S.tab)).slice(0, 600)); console.log(errs.join('\n')); throw e; });
 let r = await read();
-check('Subs tab: five buttons, Claude and Grok on, Codex and Kimi off by default', JSON.stringify(r.subs) === JSON.stringify([['claude', 'true'], ['codex', 'false'], ['kimi', 'false'], ['grok', 'true'], ['google', 'false']]));
+check('Subs tab: four buttons, Google, Codex and Grok on, Kimi off by default', JSON.stringify(r.subs) === JSON.stringify([['google', 'true'], ['codex', 'true'], ['grok', 'true'], ['kimi', 'false']]));
 await page.screenshot({ path: path.join(OUTD, 'subs-default.png') });
 const wide = await page.evaluate(() => { const vw = window.innerWidth; const out = []; document.querySelectorAll('#budget, #budget > *, #budget .trackrow .mini-btn').forEach((n) => { const r = n.getBoundingClientRect(); if (r.right > vw + 1 || r.left < -1) out.push((n.id || n.className || n.tagName) + ' ' + Math.round(r.left) + '..' + Math.round(r.right) + ' of ' + vw); }); return { vw, doc: document.documentElement.scrollWidth, out }; });
 console.log('   widths:', JSON.stringify(wide));
 check('Subs tab: nothing runs off the right edge of the screen', wide.out.length === 0 && wide.doc <= wide.vw);
-await tap('#budget .trackrow .mini-btn[data-provider="codex"]');
-await page.waitForFunction(() => document.querySelector('#budget .trackrow .mini-btn[data-provider="codex"]')?.getAttribute('aria-pressed') === 'true', null, { timeout: 8000 });
+await tap('#budget .trackrow .mini-btn[data-provider="kimi"]');
+await page.waitForFunction(() => document.querySelector('#budget .trackrow .mini-btn[data-provider="kimi"]')?.getAttribute('aria-pressed') === 'true', null, { timeout: 8000 });
 r = await read();
-check('tapping Codex turns it on', r.subs.find((x) => x[0] === 'codex')[1] === 'true' && r.subs.find((x) => x[0] === 'claude')[1] === 'true');
+check('tapping Kimi turns it on', r.subs.find((x) => x[0] === 'kimi')[1] === 'true' && r.subs.find((x) => x[0] === 'google')[1] === 'true');
 const hv = await page.evaluate(() => window.shepr.api('api/budget'));
-check('the host kept it: its own view lists Codex as tracked', hv.providers.find((p) => p.id === 'codex').tracked === true);
-check('the choice is on disk in the host state folder, in the tab order', JSON.stringify(JSON.parse(fs.readFileSync(path.join(STATE, 'usage-tracked.json'), 'utf8'))) === JSON.stringify(['claude', 'codex', 'grok']));
+check('the host kept it: its own view lists Kimi as tracked', hv.providers.find((p) => p.id === 'kimi').tracked === true);
+check('the choice is on disk in the host state folder, in the tab order', JSON.stringify(JSON.parse(fs.readFileSync(path.join(STATE, 'usage-tracked.json'), 'utf8'))) === JSON.stringify(['google', 'codex', 'grok', 'kimi']));
 await page.evaluate(() => window.shepr.switchTab('settings'));
 await tap('#setseg [data-seg="subs"]');
 await page.waitForSelector('#setbody .setrow .mini-btn[data-provider]', { timeout: 15000 });
 r = await read();
-check('Settings > Subs has one row each, in the same state', JSON.stringify(r.set) === JSON.stringify([['claude', 'true'], ['codex', 'true'], ['kimi', 'false'], ['grok', 'true'], ['google', 'false']]));
+check('Settings > Subs has one row each, in the same state', JSON.stringify(r.set) === JSON.stringify([['google', 'true'], ['codex', 'true'], ['grok', 'true'], ['kimi', 'true']]));
 const fits = await page.evaluate(() => { const b = document.getElementById('setbody'); return { sh: b.scrollHeight, ch: b.clientHeight, seg: document.getElementById('setseg').scrollWidth <= document.getElementById('setseg').clientWidth + 1 }; });
 check('Settings > Subs: every row fits on the screen with no scrolling, and the five page buttons fit in their bar', fits.sh <= fits.ch + 1 && fits.seg);
 await page.setViewportSize({ width: 390, height: 664 }); await page.waitForTimeout(400);
@@ -86,18 +86,18 @@ const fitsShort = await page.evaluate(() => { const b = document.getElementById(
 check('Settings > Subs: and on a short phone, 390x664, too', fitsShort);
 await page.setViewportSize({ width: 390, height: 844 }); await page.waitForTimeout(300);
 await page.screenshot({ path: path.join(OUTD, 'settings.png') });
-await tap('#setbody .setrow .mini-btn[data-provider="claude"]');
-await page.waitForFunction(() => document.querySelector('#setbody .setrow .mini-btn[data-provider="claude"]')?.getAttribute('aria-pressed') === 'false', null, { timeout: 8000 });
+await tap('#setbody .setrow .mini-btn[data-provider="google"]');
+await page.waitForFunction(() => document.querySelector('#setbody .setrow .mini-btn[data-provider="google"]')?.getAttribute('aria-pressed') === 'false', null, { timeout: 8000 });
 await page.evaluate(() => window.shepr.switchTab('subs'));
 await page.waitForSelector('#budget .trackrow .mini-btn', { timeout: 15000 });
 r = await read();
-check('turning Claude off in Settings shows on the Subs tab too', r.subs.find((x) => x[0] === 'claude')[1] === 'false');
-for (const id of ['codex', 'grok']) { await tap('#budget .trackrow .mini-btn[data-provider="' + id + '"]'); await page.waitForFunction((id) => document.querySelector('#budget .trackrow .mini-btn[data-provider="' + id + '"]')?.getAttribute('aria-pressed') === 'false', id, { timeout: 8000 }); }
+check('turning Google off in Settings shows on the Subs tab too', r.subs.find((x) => x[0] === 'google')[1] === 'false');
+for (const id of ['codex', 'grok', 'kimi']) { await tap('#budget .trackrow .mini-btn[data-provider="' + id + '"]'); await page.waitForFunction((id) => document.querySelector('#budget .trackrow .mini-btn[data-provider="' + id + '"]')?.getAttribute('aria-pressed') === 'false', id, { timeout: 8000 }); }
 const msg = await page.evaluate(() => document.querySelector('#budget .bd-empty')?.textContent || '');
-check('with none tracked the tab says so and points at Settings, and the buttons stay to turn one back on', /Choose which ones in Settings/.test(msg) && (await read()).subs.length === 5);
+check('with none tracked the tab says so and points at Settings, and the buttons stay to turn one back on', /Choose which ones in Settings/.test(msg) && (await read()).subs.length === 4);
 await page.screenshot({ path: path.join(OUTD, 'subs-none.png') });
 await page.route('**/api/usage/tracked',route=>{
-  const ids = ['claude','codex','grok',...route.request().postDataJSON().ids];
+  const ids = ['codex','grok','kimi',...route.request().postDataJSON().ids];
   const rows = [168,5].map(h=>({label:h===168?'Weekly (7-day)':'Session (5-hour)', used:0.25,
     resets_ms:Date.now()+h*1800000,window_ms:h*3600000,series:[]}));
   return route.fulfill({json:{available:true,providers:hv.providers.map(p=>({...p,tracked:ids.includes(p.id)})),

@@ -11,7 +11,7 @@ const { chromium, devices } = pw;
 const BASE = 'http://localhost:8743';
 const SERVER = new URL('../server.py', import.meta.url).pathname;
 const OUT = new URL('../docs/img/', import.meta.url).pathname;
-const ENV = { ...process.env, SHEPR_STATE: process.env.SHEPR_STATE || '/tmp/claude-1000/shepr-state', SHEPR_URL: BASE,
+const ENV = { ...process.env, SHEPR_STATE: process.env.SHEPR_STATE || '/tmp/shepr-test-state', SHEPR_URL: BASE,
   HERDR_SOCKET_PATH: process.env.HERDR_SOCKET_PATH || '/home/pi/.config/herdr/sessions/hrtest/herdr.sock' };
 const code = JSON.parse(execFileSync('python3', [SERVER, 'pair', '--no-wait', '--json'], { env: ENV, encoding: 'utf8' })).code;
 const dev = { ...devices['iPhone 14'], deviceScaleFactor: 2 };
@@ -53,18 +53,10 @@ await shot('wake-confirm');
 await p.click('#sheet .btns button:first-child');
 await tap('.tab[data-view=settings]'); await p.waitForTimeout(1200); await shot('settings');
 
-// ---- the watch (v49). Real captures as well: the burn and the risky commands come from the fixture the server was started with
-// (SHEPR_WATCH_FIXTURE, SHEPR_WATCH_S=5), the events from the server's own log, the git project from `fake-session.sh changes`.
+// ---- the watch (v49). Real captures as well: the events from the server's own log, the git project from `fake-session.sh changes`.
 {
-  const WF = process.env.SHEPR_WATCH_FIXTURE || '/tmp/claude-1000/shepr-watch.json', nowS = Date.now() / 1000, rid = 'shot-' + Date.now();
+  const nowS = Date.now() / 1000;
   const fsh = new URL('./fake-session.sh', import.meta.url).pathname;
-  const brow = (sid, share, out, ctx, replies, model, helpers, cwd) => ({ sid, share, out, ctx, think: 0, replies, model, models: [model], helpers, last: nowS - 60, cwd, title: '' });
-  fs.writeFileSync(WF, JSON.stringify({
-    burn: { rows: [brow('shot-1', 0.46, 412000, 88200000, 212, 'opus', 0.22, '/home/u/Projects/burnbar'), brow('shot-2', 0.27, 268000, 51000000, 140, 'sonnet', 0, '/home/u/Projects/clarity'),
-      brow('shot-3', 0.15, 97000, 30500000, 77, 'fable', 0, '/home/u/Projects/blip'), brow('shot-4', 0.07, 61000, 9800000, 41, 'sonnet', 0, '/home/u/Projects/infomarchy'), brow('shot-5', 0.03, 22000, 2100000, 12, 'haiku', 0, '/home/u/Projects/whats-next')],
-      others: { n: 4, share: 0.02 }, sessions: 9, replies: 498, out: 871000, ctx: 184000000, series: [0.05, 0.1, 0.08, 0.2, 0.35, 0.3, 0.5, 0.42, 0.6, 0.55, 0.7, 0.62, 0.4, 0.3, 0.45, 0.8, 1, 0.9, 0.75, 0.6, 0.5, 0.66, 0.7, 0.58], models: [], now: nowS },
-    risks: [{ t: nowS - 480, sid: 'shot-1', level: 'danger', what: 'force push', cmd: 'git push --force origin main', id: rid + '-1', cwd: '/home/u/Projects/burnbar', sub: false },
-      { t: nowS - 5400, sid: 'shot-3', level: 'note', what: 'recursive delete outside a scratch folder', cmd: 'rm -rf ~/Projects/blip/old-build', id: rid + '-2', cwd: '/home/u/Projects/blip', sub: true }] }));
   const q = await p.evaluate(() => window.shepr.S.q.agents.map((a) => ({ host: a.host, pane: a.pane, status: a.status, name: a.wlabel || a.project })));
   const bl = q.find((a) => a.status === 'blocked'), me = bl.host;
   fs.appendFileSync(ENV.SHEPR_STATE + '/events.jsonl', [
@@ -73,8 +65,6 @@ await tap('.tab[data-view=settings]'); await p.waitForTimeout(1200); await shot(
     { t: nowS - 5200, ev: 'done', host: me, pane: 'w99:p1', label: 'clarity' },
     { t: nowS - 3000, ev: 'quiet', host: me, pane: 'w98:p1', label: 'blip', mins: 17 },
     { t: nowS - 900, ev: 'stopped', blocked: 3, done: 1 }].map((e) => JSON.stringify(e)).join('\n') + '\n');
-  const logged = () => p.evaluate(async () => { const u = 'api/activity?limit=300'; const d = await (await fetch(u, { headers: await window.shepr.signHeaders('GET', u, '') })).json(); return (d.items || []).some((e) => e.ev === 'risk' && e.label === 'burnbar'); });   // the one this script's own fixture names
-  for (let i = 0; i < 30 && !(await logged()); i++) await p.waitForTimeout(700);
   const rowTap = (sel, pick) => p.evaluate(({ sel, pick }) => { const r = [...document.querySelectorAll(sel)].find((x) => !pick || x.dataset.path === pick || x.dataset.key === pick); const b = r.getBoundingClientRect(), o = { bubbles: true, clientX: b.x + 30, clientY: b.y + 12, pointerId: 1, pointerType: 'touch', isPrimary: true, button: 0 };
     r.dispatchEvent(new PointerEvent('pointerdown', o)); r.dispatchEvent(new PointerEvent('pointerup', o)); }, { sel, pick });
   const sheetBtn = (text) => p.evaluate((text) => [...document.querySelectorAll('#sheet .btns button')].find((b) => b.textContent === text).click(), text);
@@ -82,9 +72,6 @@ await tap('.tab[data-view=settings]'); await p.waitForTimeout(1200); await shot(
   await p.evaluate(() => { window.shepr.S.catchUp = null; localStorage.setItem('shepr.lastLook', JSON.stringify(Date.now() - 133 * 60000)); window.shepr.checkAway(); return window.shepr.loadActivity(true); });
   await p.waitForSelector('#catchup', { timeout: 8000 }); await p.waitForSelector('#activity'); await p.waitForTimeout(500); await shot('watch-queue');
   await p.click('#activity'); await p.waitForSelector('#actlist .arow'); await p.waitForTimeout(600); await shot('watch-activity');
-  await sheetBtn('Close'); await p.waitForTimeout(300);
-  await tap('.tab[data-view=subs]'); await p.waitForSelector('#burnbtn', { timeout: 10000 }); await p.waitForTimeout(3000);
-  await p.click('#burnbtn'); await p.waitForSelector('#burncard .bn-r', { timeout: 10000 }); await p.waitForTimeout(700); await shot('watch-burn');
   await sheetBtn('Close'); await p.waitForTimeout(300);
   execFileSync('bash', [fsh, 'changes'], { env: ENV, encoding: 'utf8' });
   await tap('.tab[data-view=waiting]');
@@ -110,7 +97,7 @@ const pg = await b2.newPage({ viewport: { width: 1400, height: 800 }, deviceScal
 for (const [file, names, note] of [
   ['screens.png', [['queue', 'QUEUE', 'needs you first, then sleeping'], ['session-dialog', 'ANSWER A DIALOG', 'options become buttons'], ['session-text', 'READABLE TEXT', 'reflowed, status as chips'], ['slash', 'SKILLS', 'last 6 used + MORE'], ['wake-confirm', 'WAKE · CONFIRM FIRST', 'every target, the exact text']],
     'CAPTURED FROM THE RUNNING APP AGAINST AN ISOLATED TEST HERDR SESSION · THE AGENTS AND THEIR TITLES ARE MADE UP'],
-  ['watch.png', [['watch-queue', 'WHILE YOU WERE AWAY', 'what changed since you looked'], ['watch-activity', 'ACTIVITY', 'asked, answered, finished, risky'], ['watch-burn', 'WHO IS BURNING IT', 'each session’s share of the plan'], ['watch-changes', 'CHANGES', 'what git says about the project'], ['watch-diff', 'A FILE’S DIFF', 'read it before you answer']],
+  ['watch.png', [['watch-queue', 'WHILE YOU WERE AWAY', 'what changed since you looked'], ['watch-activity', 'ACTIVITY', 'asked, answered, finished, quiet'], ['watch-changes', 'CHANGES', 'what git says about the project'], ['watch-diff', 'A FILE’S DIFF', 'read it before you answer']],
     'CAPTURED FROM THE RUNNING APP AGAINST AN ISOLATED TEST HERDR SESSION · THE SESSIONS, COMMANDS AND NUMBERS ARE MADE UP'],
 ]) {
   await pg.setContent(montage(names, note)); await pg.waitForTimeout(500);

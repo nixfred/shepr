@@ -700,16 +700,10 @@ button{font:inherit;color:inherit}
 @keyframes scsweep{0%,55%{left:-45%}100%{left:130%}}
 @media (prefers-reduced-motion:reduce){.rstat,.rstat b,.sc::after,.sc-v,.bd-ping,.subs.enter .sc,.subs.enter .bd-line,.subs.enter .bd-area,.subs.enter .sc-bar i,.subs.enter .sc-bar b{animation:none !important}}
 
-/* model and effort */
+/* detail toolbar toggle chips */
 .nb.mdl{width:auto;padding:0 5px;font:700 10.5px ui-monospace,Menlo,monospace;letter-spacing:.2px;color:var(--accent);white-space:nowrap}
 .navrow .nb.mdl{width:auto;padding:0 5px;font-size:10.5px}
 .navrow .nb.mdl.on{background:rgba(0,240,255,.15);color:#fff}
-.mdl-t{font:800 11px ui-monospace,Menlo,monospace;letter-spacing:2px;text-transform:uppercase;color:var(--dim);margin:12px 0 6px}
-.mdl-row{display:grid;gap:7px}
-.mdl-b{min-width:0;min-height:46px;padding:0 4px;background:var(--card);border:1px solid var(--line);color:var(--txt);font:700 13px ui-monospace,Menlo,monospace;
-  clip-path:polygon(7px 0,100% 0,100% calc(100% - 7px),calc(100% - 7px) 100%,0 100%,0 7px)}
-.mdl-b.on{border-color:var(--accent);color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
-.mdl-b:active{background:#122033}
 #dtime{white-space:nowrap;overflow:hidden;text-overflow:clip;min-width:34px;font-size:12px}
 
 /* attach: several photos, each with its own comment */
@@ -733,11 +727,6 @@ button{font:inherit;color:inherit}
 /* an unsent draft waiting in a session */
 .item .sub.draft{color:var(--accent);font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:1px}
 
-/* a queued message: Claude Code's "ctrl+enter to send now" as a button */
-.qrow{display:flex;align-items:center;gap:10px;padding:7px 10px;background:#0c1a26;border:1px solid var(--accent);border-radius:10px;margin-bottom:6px}
-.qrow .qtxt{flex:1 1 auto;font-size:13px;color:var(--txt)}
-.qrow .qgo{flex:0 0 auto;min-height:38px;padding:0 16px;background:var(--accent);color:#04121a;border:0;border-radius:9px;font-weight:800}
-
 .radar .rlbl.sm{font-size:9.5px;font-weight:600;fill:#9fb2c4;stroke-width:2.5px}
 
 /* every machine has a colour, as a pill in front of each session's name */
@@ -746,7 +735,7 @@ button{font:inherit;color:inherit}
 .chip.all u{display:none}
 .chip.on u{box-shadow:0 0 10px var(--hc,var(--accent))}
 
-/* Queue rows say when a session is Command, Boss Active, or not Claude */
+/* Queue rows say when a session is Command, Boss Active, or its agent type */
 .atag{margin-left:7px;padding:0 6px 1px;border:1px solid #3a4b5e;border-radius:6px;color:var(--dim);font:700 10px/1.3 ui-monospace,Menlo,monospace;letter-spacing:.8px;text-transform:uppercase;vertical-align:2px}
 .atag.cmd-tag{border-color:rgba(0,240,255,.5);background:rgba(0,240,255,.12);color:var(--accent)}
 .atag.boss-tag{border-color:rgba(124,255,0,.4);background:rgba(124,255,0,.1);color:var(--ok)}
@@ -862,30 +851,6 @@ html[data-motion=off] *,html[data-motion=off] *::before,html[data-motion=off] *:
 .arow .a1 i{flex:0 0 auto;font:800 10.5px ui-monospace,Menlo,monospace;letter-spacing:1px;text-transform:uppercase;color:var(--tone);white-space:nowrap}
 .arow .a2{font-size:13.5px;color:var(--txt);overflow-wrap:anywhere}
 .arow .acmd{font:12px/1.35 ui-monospace,SFMono-Regular,Menlo,monospace;color:#ffd0d8;background:#12080c;border:1px solid #3a1a24;border-radius:6px;padding:4px 6px;margin-top:4px;white-space:pre-wrap;overflow-wrap:anywhere}
-.bn-spans{display:flex;gap:4px}
-.bn-span{min-width:40px;min-height:28px;padding:0 6px;background:none;border:1px solid var(--line);color:var(--dim);font:800 11px ui-monospace,Menlo,monospace;letter-spacing:.6px}
-.bn-span.on{border-color:var(--accent);color:var(--accent)}
-.bn-g{margin:4px 0 2px}
-.bn-spark{display:block;width:100%;height:26px}
-.bn-spark rect{fill:#1d6f78} .bn-spark rect.peak{fill:var(--accent)}
-.bn-r{--tone:var(--accent);display:grid;grid-template-columns:minmax(0,1.3fr) 1fr 38px;gap:1px 8px;align-items:center;margin-top:6px}
-.bn-r.open:active,.bn-r.pressing{background:#122033}
-.bn-n{display:flex;align-items:baseline;gap:6px;min-width:0}
-.bn-n b{font-size:13.5px;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.bn-m{flex:0 0 auto;font:800 9.5px ui-monospace,Menlo,monospace;font-style:normal;letter-spacing:.8px;text-transform:uppercase;padding:0 4px;border:1px solid #3a4b5e;border-radius:5px;color:var(--dim)}
-.bn-m.fable{color:#f472b6;border-color:#6b2c4f}.bn-m.opus{color:#c084fc;border-color:#4b2f6b}.bn-m.sonnet{color:#4dd0ff;border-color:#1f4d63}.bn-m.haiku{color:#5eead4;border-color:#1f5a52}
-.bn-r .sc-rt{color:#fff;text-align:right}
-.bn-s{grid-column:1 / -1;font-size:10.5px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.bn{--tone:var(--accent);position:relative;overflow:hidden;padding:6px 11px 7px 12px;background:var(--card);border:1px solid var(--line);border-left:3px solid var(--tone);
-  clip-path:polygon(10px 0,100% 0,100% calc(100% - 10px),calc(100% - 10px) 100%,0 100%,0 10px)}
-.bnlist{flex:1 1 auto;min-height:120px}
-.bnlist .bn{flex:0 0 auto}
-/* WHY: the chip must not make the card taller (the four plan cards fill a phone screen exactly), yet a thumb needs more than 20px:
-   the button is drawn small and its ::after carries the touch area. */
-.sc-h .who{position:relative;flex:0 0 auto;margin:0 auto 0 8px;padding:0 6px;height:18px;border:1px solid color-mix(in srgb,var(--accent) 55%,var(--line));border-radius:5px;background:none;color:var(--accent);
-  font:800 9.5px/16px ui-monospace,Menlo,monospace;letter-spacing:1px}
-.sc-h .who::after{content:'';position:absolute;left:-10px;right:-14px;top:-12px;bottom:-14px}
-.sc-h .who:active{background:rgba(0,240,255,.14)}
 .nb.chg{font-weight:800;font-size:21px;line-height:40px;padding-top:3px}
 .chg{display:flex;flex-direction:column;gap:8px;min-height:0;flex:1 1 auto}
 .chg-p{display:flex;flex-wrap:wrap;gap:6px;flex:0 0 auto}
@@ -1030,7 +995,7 @@ body.tight .talkauq{padding:0;border:0;background:none;box-shadow:none}
 body.tight .auq-h{display:none}
 body.tight #detailtabs{padding-block:2px}
 body.tight.on-talk:has(#talktabs:not([hidden])):has(.auq-on) #app>.tabs{display:none}
-body.tight .dock:has(#msg:focus) :is(.keys,.qrow){display:none}
+body.tight .dock:has(#msg:focus) :is(.keys){display:none}
 body.tight .drow button{min-height:36px}
 @media(max-width:360px){
   .talkhead{gap:4px}
@@ -1051,7 +1016,7 @@ body.tight .drow button{min-height:36px}
 .askbar button{min-height:44px;border:1px solid #73551e;color:#ffe5a6;background:#30240e;border-radius:10px;
   padding:0 12px;font-size:14px;font-weight:700;white-space:nowrap}
 .reading-ask .askpanel,#askbody{flex:1 1 0;min-height:0;display:flex;flex-direction:column}
-.reading-ask :is(.tail,.keys,.slashrow,.qrow){display:none}
+.reading-ask :is(.tail,.keys,.slashrow){display:none}
 #asklist{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;padding:14px 12px;overflow-wrap:anywhere}
 #asktitle{font:700 20px/1.3 -apple-system,Helvetica,Arial,sans-serif;color:white;letter-spacing:-.25px;margin:0}
 #askhint{font-size:14px;line-height:1.35;color:#aabbd0;margin:6px 0 12px}

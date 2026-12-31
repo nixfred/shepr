@@ -144,7 +144,7 @@ await page.evaluate(() => localStorage.setItem('shepr.hiddenhosts', JSON.stringi
 check('two online hosts but one hidden: no bar', b.hidden === true);
 await page.evaluate(() => localStorage.removeItem('shepr.hiddenhosts')); b = await setBar([GUS, H('vic', 'ok')]);
 check('two online hosts, none hidden: the bar is there with All hosts + both', b.hidden === false && b.chips.length === 3);
-const strip = await page.evaluate(() => { const S = window.shepr; S.S.q.agents.splice(0, S.S.q.agents.length, { host: 'vic', pane: 'w1:p1', status: 'blocked', wlabel: 'vic-session', seq: 1, agent: 'claude', cwd: '/x' }, { host: 'gus', pane: 'w2:p1', status: 'blocked', wlabel: 'gus-session', seq: 1, agent: 'claude', cwd: '/y' });
+const strip = await page.evaluate(() => { const S = window.shepr; S.S.q.agents.splice(0, S.S.q.agents.length, { host: 'vic', pane: 'w1:p1', status: 'blocked', wlabel: 'vic-session', seq: 1, agent: 'agy', cwd: '/x' }, { host: 'gus', pane: 'w2:p1', status: 'blocked', wlabel: 'gus-session', seq: 1, agent: 'agy', cwd: '/y' });
   S.S.host = 'gus'; S.S.tab = 'waiting'; S.paintMain(); const s = document.getElementById('filterstrip'); return s ? s.textContent : null; });
 check('a visible chip that hides waiting sessions still says "ONLY GUS IS SHOWN, 1 more needs you on vic"', !!strip && /ONLY GUS IS SHOWN/.test(strip) && /1 more needs you on vic/.test(strip));
 
@@ -212,7 +212,7 @@ const vipQueue = await page.evaluate(() => window.shepr.S.q);
 await page.route('**/api/queue*', r => r.fulfill({ json: vipQueue }));
 await page.route('**/api/pane*', r => {
   const uri = new URL(r.request().url()), pane = uri.searchParams.get('pane');
-  return r.fulfill({ json: { agent: { host: uri.searchParams.get('host'), pane, status: 'working', agent: 'claude' },
+  return r.fulfill({ json: { agent: { host: uri.searchParams.get('host'), pane, status: 'working', agent: 'agy' },
     text: pane, menu: null } });
 });
 await page.route('**/api/history*', r => r.fulfill({ json: { source: 'pane', text: '' } }));
@@ -298,7 +298,7 @@ check('Go To shares the project order, including SSH and shell rows',
   await page.$$eval('#sheet .item', rows => rows.map(r => r.dataset.key || 'shell').join()) === ordered.fresh);
 await page.route('**/api/pane*', r => {
   const pane = new URL(r.request().url()).searchParams.get('pane');
-  return r.fulfill({ json: { agent: { host: 'gus', pane, status: 'done', agent: 'claude',
+  return r.fulfill({ json: { agent: { host: 'gus', pane, status: 'done', agent: 'agy',
     seq: pane === 'w10:p1' ? 10 : 42, completion_seq: pane === 'w10:p1' ? 10 : 50 }, text: pane, menu: null } });
 });
 await page.click('#sheet .item[data-key="gus|w10:p1"]');

@@ -18,7 +18,7 @@
     "displayName": "Shepr",
     "description": "A dot and the number of agent sessions waiting on you. Click for the list, the Shepr address and a QR that pairs a phone.",
     "category": "AI",
-    "aliases": ["shepr", "herdr", "agents", "iphone", "waiting", "claude", "codex"],
+    "aliases": ["shepr", "herdr", "agents", "iphone", "waiting", "agy", "antigravity", "codex"],
     "allowMultiple": false,
     "defaultSection": "right",
     "defaults": {

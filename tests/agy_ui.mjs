@@ -1,4 +1,4 @@
-// v56, in a real browser: the Wake and Existing folder pickers offer Antigravity beside Claude and Codex, the rows still fit a phone,
+// v56, in a real browser: the Wake and Existing folder pickers offer Antigravity and Codex, the rows still fit a phone,
 // and Resume is only offered where it can work. The host's answers are faked in the page (api/asleep, api/folders), so no herdr
 // and no agent is needed. Starts its OWN server on port 8749 with an empty HOME.   node tests/agy_ui.mjs [outdir]
 import { createRequire } from 'module';
@@ -20,7 +20,7 @@ fs.mkdirSync(OUT, { recursive: true });
 const STATE = path.join(TMP, 'state');
 fs.mkdirSync(STATE, { mode: 0o700 });
 const ENV = { ...process.env, SHEPR_STATE: STATE, SHEPR_URL: BASE, SHEPR_LOCAL_ONLY: '1',
-              SHEPR_LABEL: 'hub', SHEPR_POLL: '3', SHEPR_WATCH: '0', HOME: TMP, CLAUDE_HOME: path.join(TMP, 'nope'), SHEPR_AUTOADD: '', SHEPR_SCAN_NETS: '',
+              SHEPR_LABEL: 'hub', SHEPR_POLL: '3', HOME: TMP, SHEPR_AUTOADD: '', SHEPR_SCAN_NETS: '',
               HERDR_SOCKET_PATH: path.join(TMP, 'no-herdr.sock') };
 const srv = spawn('python3', [SERVER, String(PORT)], { env: ENV, stdio: ['ignore', 'ignore', 'pipe'] });
 let srvErr = ''; srv.stderr.on('data', (d) => { srvErr += d; });
@@ -41,13 +41,13 @@ for (let i = 0; ; i++) {
 }
 const now = Date.now() / 1000;
 const ASLEEP = { items: [
-  { host: 'hub', pane: 'w1:p1', label: 'infomarchy.2.0', cwd: '/home/u/Projects/infomarchy.2.0', claude: now - 7200, codex: null, agy: now - 300, last: now - 300 },
-  { host: 'hub', pane: 'w2:p1', label: 'subwave', cwd: '/home/u/Projects/subwave', claude: now - 86400, codex: now - 90000, agy: null, last: now - 86400 },
-  { host: 'vic', pane: 'w3:p1', label: 'a-project-with-a-rather-long-name-on-another-host', cwd: '/home/u/Projects/a-project-with-a-rather-long-name-on-another-host', claude: null, codex: null, agy: null, last: null },
+  { host: 'hub', pane: 'w1:p1', label: 'infomarchy.2.0', cwd: '/home/u/Projects/infomarchy.2.0', codex: null, agy: now - 300, last: now - 300 },
+  { host: 'hub', pane: 'w2:p1', label: 'subwave', cwd: '/home/u/Projects/subwave', codex: now - 90000, agy: null, last: now - 90000 },
+  { host: 'vic', pane: 'w3:p1', label: 'a-project-with-a-rather-long-name-on-another-host', cwd: '/home/u/Projects/a-project-with-a-rather-long-name-on-another-host', codex: null, agy: null, last: null },
 ], errors: [], at: now };
 const FOLDERS = { base: '~/Projects', total: 2, open: 3, at: now, items: [
-  { dir: 'gamma', git: true, claude: null, codex: null, agy: now - 600, last: now - 600 },
-  { dir: 'delta-is-a-long-folder-name-too', git: false, claude: now - 4000, codex: null, agy: null, last: now - 4000 },
+  { dir: 'gamma', git: true, codex: null, agy: now - 600, last: now - 600 },
+  { dir: 'delta-is-a-long-folder-name-too', git: false, codex: now - 4000, agy: null, last: now - 4000 },
 ] };
 
 let browser = null;
@@ -76,15 +76,15 @@ try {
     await page.evaluate(() => window.shepr.openAsleep());
     await page.waitForSelector('#sheet .hrow');
     let r = await rows();
-    check(`${dev}: wake offers Claude, Codex and Antigravity on every project`, r.length === 3 && r.every((x) => x.btns.map((b) => b[0]).join() === 'Claude,Codex,Antigravity'));
+    check(`${dev}: wake offers Antigravity and Codex on every project`, r.length === 3 && r.every((x) => x.btns.map((b) => b[0]).join() === 'Antigravity,Codex'));
     check(`${dev}: wake says when Antigravity last ran`, /Antigravity 5 minutes ago/.test(r[0].sub));
-    check(`${dev}: resume: Antigravity enabled where it ran here, off where it did not`, r[0].btns[2][1] === false && r[1].btns[2][1] === true);
-    check(`${dev}: resume: Antigravity off on another host (its conversations are read on this host only)`, r[2].btns[2][1] === true && r[2].btns[0][1] === false);
+    check(`${dev}: resume: Antigravity enabled where it ran here, off where it did not`, r[0].btns[0][1] === false && r[1].btns[0][1] === true);
+    check(`${dev}: resume: Antigravity off on another host (its conversations are read on this host only)`, r[2].btns[0][1] === true && r[2].btns[1][1] === false);
     check(`${dev}: every wake row fits ${w}px, no sideways scroll`, r.every((x) => x.fits) && await sheetFits());
     await page.screenshot({ path: `${OUT}/agy-wake-${w}.png` });
     await page.click('#sheet .seg button:nth-child(2)');   // Fresh session
     r = await rows();
-    check(`${dev}: fresh: every Antigravity button is enabled`, r.every((x) => x.btns[2][1] === false));
+    check(`${dev}: fresh: every Antigravity button is enabled`, r.every((x) => x.btns[0][1] === false));
     await page.evaluate(() => document.querySelector('#sheet .btns button').click());   // Close
 
     await page.evaluate(() => window.shepr.openNewProject());
@@ -93,7 +93,7 @@ try {
     await page.click('#sheet .seg:not(#np-tabs) button:first-child');   // Resume last
     r = await rows();
     check(`${dev}: existing folder offers Antigravity too, enabled for resume only where it ran`,
-          r.length === 2 && r[0].btns.map((b) => b[0]).join() === 'Claude,Codex,Antigravity' && r[0].btns[2][1] === false && r[1].btns[2][1] === true);
+          r.length === 2 && r[0].btns.map((b) => b[0]).join() === 'Antigravity,Codex' && r[0].btns[0][1] === false && r[1].btns[0][1] === true);
     check(`${dev}: every folder row fits ${w}px`, r.every((x) => x.fits) && await sheetFits());
     await page.screenshot({ path: `${OUT}/agy-folders-${w}.png` });
     await page.evaluate(() => document.querySelector('#sheet .btns button').click());

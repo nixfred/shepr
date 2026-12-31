@@ -1,12 +1,12 @@
 """plan_open_folder / folders_view: the plan types `cd <folder> && <agent>` into a terminal, so the folder name, the agent and
 the mode are validated hard, a folder is never created, and a projects path with a space or quote stays ONE shell word.
 herdr is stubbed.  Run: python3 tests/open_folder_test.py"""
-import importlib.util, os, shlex, sys, tempfile, time
+import importlib.util, json, os, shlex, sqlite3, sys, tempfile, time
 tmp = tempfile.mkdtemp()
 os.environ["SHEPR_STATE"] = os.path.join(tmp, "state")
-os.environ["CLAUDE_HOME"] = os.path.join(tmp, "claude")
 os.environ["CODEX_HOME"] = os.path.join(tmp, "codex")
-for _k in ("SHEPR_NEW_CMD", "SHEPR_NEW_AGENT", "SHEPR_CLAUDE_CMD", "SHEPR_CODEX_CMD", "SHEPR_AGY_CMD", "SHEPR_PUSH_ALLOW", "SHEPR_READONLY"): os.environ.pop(_k, None)
+os.environ["SHEPR_AGY_HOME"] = os.path.join(tmp, "agy")
+for _k in ("SHEPR_NEW_CMD", "SHEPR_NEW_AGENT", "SHEPR_CODEX_CMD", "SHEPR_AGY_CMD", "SHEPR_PUSH_ALLOW", "SHEPR_READONLY"): os.environ.pop(_k, None)
 proj = os.path.join(tmp, "my proj's")            # a space and an apostrophe in the projects folder
 os.makedirs(proj)
 os.environ["SHEPR_PROJECTS"] = proj
@@ -34,14 +34,14 @@ srv.run_herdr = fake_run
 os.makedirs(os.path.join(proj, "alpha")); os.makedirs(os.path.join(proj, "beta.d")); os.makedirs(os.path.join(proj, ".hidden")); os.makedirs(os.path.join(proj, "trail."))
 open(os.path.join(proj, "afile"), "w").close()
 before = sorted(os.listdir(proj))
-body = lambda **k: dict({"host": "gus", "dir": "alpha", "agent": "claude", "mode": "fresh"}, **k)
+body = lambda **k: dict({"host": "gus", "dir": "alpha", "agent": "agy", "mode": "fresh"}, **k)
 
 p = srv.plan_open_folder(body())
 plan = srv.PLANS[p["nonce"]]
 step = plan["steps"][0]
-check("a valid fresh claude plan registers one new_project step with the real folder as cwd", plan["kind"] == "open_folder" and step["op"] == "new_project" and step["cwd"] == os.path.join(proj, "alpha") and step["label"] == "alpha" and p["approves"] is False)
+check("a valid fresh agy plan registers one new_project step with the real folder as cwd", plan["kind"] == "open_folder" and step["op"] == "new_project" and step["cwd"] == os.path.join(proj, "alpha") and step["label"] == "alpha" and p["approves"] is False)
 words = shlex.split(step["cmd"])
-check("the typed command is `cd <folder> && claude` and the folder survives as ONE word despite space+apostrophe in the path", words[0] == "cd" and words[1] == os.path.join(proj, "alpha") and words[2:] == ["&&", "claude"])
+check("the typed command is `cd <folder> && agy` and the folder survives as ONE word despite space+apostrophe in the path", words[0] == "cd" and words[1] == os.path.join(proj, "alpha") and words[2:] == ["&&", "agy"])
 check("planning never created, removed or renamed anything in the projects folder", sorted(os.listdir(proj)) == before)
 
 for bad in ("../etc", "a/b", ".hidden", "-rf", "a b", "x;rm", "a$(id)", "trail.", "", "A" * 81, "zz\nid"):
@@ -60,10 +60,16 @@ check("a name is whitespace-normalised", srv.PLANS[srv.plan_open_folder(body(nam
 
 # continue needs a recorded conversation
 check("continue with no recorded conversation is refused", code_of(lambda: srv.plan_open_folder(body(mode="continue"))) == "nothing_to_resume")
-conv = os.path.join(srv.CLAUDE_HOME, "projects", __import__("re").sub(r"[^A-Za-z0-9]", "-", os.path.realpath(os.path.join(proj, "alpha"))))
-os.makedirs(conv); open(os.path.join(conv, "s.jsonl"), "w").write("{}\n")
+os.makedirs(srv.AGY_HOME, exist_ok=True)
+db = sqlite3.connect(os.path.join(srv.AGY_HOME, "conversation_summaries.db"))
+db.execute("CREATE TABLE conversation_summaries (conversation_id text, workspace_uris text NOT NULL, last_modified_time datetime NOT NULL, parent_conversation_id text NOT NULL DEFAULT '', killed numeric NOT NULL DEFAULT false, PRIMARY KEY (conversation_id))")
+cid = "11111111-1111-4111-8111-111111111111"
+alpha_uri = "file://" + os.path.realpath(os.path.join(proj, "alpha")).replace(" ", "%20").replace("'", "%27")
+db.execute("INSERT INTO conversation_summaries VALUES (?,?,?,?,?)", (cid, json.dumps([alpha_uri]), "2026-12-28 12:00:00+00:00", "", 0))
+db.commit(); db.close()
+srv._agy_idx["t"] = 0
 p = srv.plan_open_folder(body(mode="continue"))
-check("continue with a conversation types `claude --continue`", shlex.split(srv.PLANS[p["nonce"]]["steps"][0]["cmd"])[-2:] == ["claude", "--continue"])
+check("continue with a conversation types `agy --conversation <id>`", shlex.split(srv.PLANS[p["nonce"]]["steps"][0]["cmd"])[-3:] == ["agy", "--conversation", cid])
 check("codex fresh types the codex command, codex continue with no session is refused", shlex.split(srv.PLANS[srv.plan_open_folder(body(agent="codex"))["nonce"]]["steps"][0]["cmd"])[-1] == "codex" and code_of(lambda: srv.plan_open_folder(body(agent="codex", mode="continue"))) == "nothing_to_resume")
 
 # heads-up lines
@@ -83,12 +89,12 @@ check("folders_view refuses a remote host", code_of(lambda: srv.folders_view(REM
 srv.run_herdr = boom
 check("folders_view offers every folder when herdr cannot be read", sorted(i["dir"] for i in srv.folders_view(HOST)["items"]) == ["alpha", "beta.d"])
 
-# ---- v79: plan_new_project agent selection (claude / codex / agy) + SHEPR_NEW_AGENT default
+# ---- plan_new_project agent selection (agy / codex) + SHEPR_NEW_AGENT default
 srv.run_herdr = fake_run; wss["workspaces"] = []; panes["panes"] = []
 np_default = srv.plan_new_project({"host": "gus", "name": "Demo", "dir": "demo"})
-check("new_project defaults to claude when agent omitted and SHEPR_NEW_AGENT unset",
-      shlex.split(srv.PLANS[np_default["nonce"]]["steps"][0]["cmd"])[-1] == "claude"
-      and any(l["k"] == "Starts" and l["v"] == "Claude" for l in np_default["lines"]))
+check("new_project defaults to agy when agent omitted and SHEPR_NEW_AGENT unset",
+      shlex.split(srv.PLANS[np_default["nonce"]]["steps"][0]["cmd"])[-1] == "agy"
+      and any(l["k"] == "Starts" and l["v"] == "Antigravity" for l in np_default["lines"]))
 np_agy = srv.plan_new_project({"host": "gus", "name": "Demo", "dir": "demo", "agent": "agy"})
 check("new_project with agent=agy runs agy and labels Starts=Antigravity",
       shlex.split(srv.PLANS[np_agy["nonce"]]["steps"][0]["cmd"])[-1] == "agy"
@@ -104,9 +110,9 @@ check("new_project with agent=codex + message passes quoted prompt to codex",
       and any(l["k"] == "Starts" and l["v"] == "Codex" for l in np_codex_msg["lines"]))
 check("new_project refuses unknown agent as bad_agent",
       code_of(lambda: srv.plan_new_project({"host": "gus", "name": "Demo", "dir": "demo", "agent": "bash"})) == "bad_agent")
-srv.NEW_AGENT = "agy"
+srv.NEW_AGENT = "codex"
 np_env = srv.plan_new_project({"host": "gus", "name": "Demo", "dir": "demo"})
 check("new_project honors NEW_AGENT when agent omitted",
-      shlex.split(srv.PLANS[np_env["nonce"]]["steps"][0]["cmd"])[-1] == "agy")
-srv.NEW_AGENT = "claude"
+      shlex.split(srv.PLANS[np_env["nonce"]]["steps"][0]["cmd"])[-1] == "codex")
+srv.NEW_AGENT = "agy"
 print("OK" if ok else "FAILED"); sys.exit(0 if ok else 1)

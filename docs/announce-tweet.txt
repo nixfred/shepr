@@ -12,7 +12,7 @@ Pairing is a QR code. I run shepr pair on the host, the phone scans it, and the 
 
 It reaches any machine on the tailnet that's running herdr. Hosts, then Scan tailnet, finds them. It only touches nodes that belong to me.
 
-Just added: questions where you tick several options. Tap the numbers, hit Submit, read the sheet, confirm. My first try ticked nothing. Claude reads two digits sent together as pasted text, so each digit now goes as its own keypress. I tested it on a real Claude session: ticked Alpha and Charlie, and the review screen said Alpha, Charlie.
+Just added: questions where you tick several options. Tap the numbers, hit Submit, read the sheet, confirm. My first try ticked nothing. The terminal reads two digits sent together as pasted text, so each digit now goes as its own keypress. I tested it on a real session: ticked Alpha and Charlie, and the review screen said Alpha, Charlie.
 
 Moving around is tap, double tap and long press. A slash picker keeps your last 6 skills and searches the rest. Pull down to refresh.
 

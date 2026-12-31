@@ -8,7 +8,7 @@
      3. No timer, retry or "auto" anything ever sends. A failed send is reported, never repeated.
      4. The private key never leaves the phone: it is generated non-extractable and only signs. */
 'use strict';
-const BUILD = 'v81';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
+const BUILD = 'v82';   // keep equal to sw.js VERSION: shown in Settings and logged by the host, so you can see which app a phone is running
 
 // ---------------------------------------------------------------------------
 // 1. Service worker. Without this, a dead tailnet shows Safari's error page and
@@ -729,7 +729,7 @@ function itemNode(a, ctx, compact, idx) {
   t.append(label(a));
   if (isCommand(a)) t.append(el('span', 'atag cmd-tag', 'COMMAND'));
   else if (isBossActiveRow(a) && a.group >= GROUP.other) t.append(el('span', 'atag boss-tag', 'BOSS'));
-  if (a.agent && a.agent !== 'claude' && a.agent !== '?') t.append(el('span', 'atag', a.agent));   // Claude is the default; anything else says what it is
+  if (a.agent && a.agent !== '?') t.append(el('span', 'atag', a.agent));
   let sub = el('div', 'sub', a.title);
   if (a.status === 'blocked' && a.ask) {   // say WHAT it is waiting on, so a wrong "waiting" is obvious at a glance
     sub = a.ask.menu && a.ask.q ? el('div', 'sub ask', a.ask.q + (a.ask.n > 1 ? '  \u00b7  ' + a.ask.n + ' options' : ''))
@@ -1069,7 +1069,6 @@ function subCard(ag, i, enter) {
   const prim = rows[0], rough = !ag.live;
   const card = el('div', 'sc'); card.dataset.id = ag.id; card.style.setProperty('--i', i);
   const head = el('div', 'sc-h'), nm = el('span', 'sc-n', ag.id === 'google' ? 'Google · Gemini' : ag.name), vd = el('span', 'sc-v'); head.append(nm, vd); card.append(head);
-  if (ag.id === 'claude') head.insertBefore(whoBtn(), vd);   // which sessions are spending this plan: a sheet, so the four cards still fit one screen
   if (!prim) {   // installed but not measurable: say NO DATA, why in plain words, then what to do as its own dim line
     card.style.setProperty('--tone', 'var(--dim)'); vd.textContent = 'NO DATA';
     const why = ag.status || 'No plan limits reported.', fix = /\s/.test(ag.help || '') ? ag.help : '';   // a help text is a sentence; a bare token is a code, not advice
@@ -1094,7 +1093,7 @@ function subCard(ag, i, enter) {
   paint(true); BUD.ticks.push(() => paint(false));
   return card;
 }
-// Which subscriptions to track (Claude and Grok until chosen). The host saves it: an untracked plan is not shown and not even measured.
+// Which subscriptions to track (Google, Codex, and Grok until chosen). The host saves it: an untracked plan is not shown and not even measured.
 // Shown at the foot of the Subs tab and in Settings > Display, the same buttons both places.
 async function toggleTracked(id) {
   const d = BUD.data; if (!d || !d.providers || BUD.saving) return;
@@ -1128,12 +1127,11 @@ function paintBudget() {
   BUD.ticks = []; host.textContent = '';
   const d = BUD.data, enter = host.classList.contains('enter');
   if (!d) { host.append(el('div', 'bd-empty', BUD.err ? 'Subscription budget unavailable: ' + BUD.err : 'Reading your subscriptions…')); return; }
-  if (!d.available) { host.append(el('div', 'bd-empty', d.reason || 'No subscription data on this host.')); host.append(whoStrip(), trackFoot()); return; }
+  if (!d.available) { host.append(el('div', 'bd-empty', d.reason || 'No subscription data on this host.')); host.append(trackFoot()); return; }
   host.append(subGuide(d));
   const cards = el('div', 'sc-list');
   d.agents.forEach((ag, i) => cards.append(subCard(ag, i + 1, enter)));
   host.append(cards);
-  if (!d.agents.some((a) => a.id === 'claude')) host.append(whoStrip());   // no Claude plan card to carry the chip: a strip instead
   host.append(trackFoot());
   cards.scrollTop = offset;
 }
@@ -1153,7 +1151,6 @@ async function fetchBudget(force) {
   paintBudget();
 }
 setInterval(() => { if (S.tab === 'subs' && !document.hidden && $('detail').hidden && !S.sheetOpen && $('pair').hidden && S.dev) fetchBudget(true); }, 30000);
-setInterval(() => { if ($('burncard') && !document.hidden) fetchBurn(true); }, 30000);   // only while the sheet that shows it is open
 setInterval(() => { if (S.tab === 'subs' && !document.hidden && $('detail').hidden) BUD.ticks.forEach((f) => f()); }, 1000);
 
 // ---- the fleet radar. Centre = needs you. Rings outward: waiting, finished, working, idle. Each host owns a sector. Blocked
@@ -1467,73 +1464,6 @@ function afterQueue() {   // once per good queue read: start the away check on t
 }
 document.addEventListener('visibilitychange', () => { if (!document.hidden && S.lookStarted) checkAway(); else if (document.hidden) noteLook(); });
 
-// ---- who is burning it: each session's share of this host's token use, by Claude Code's own counts (the Subs tab)
-const BURN = { data: null, at: 0, busy: false, seq: 0, span: ['1h', '5h', '24h'].indexOf(store.get('shepr.burnspan', '5h')) >= 0 ? store.get('shepr.burnspan', '5h') : '5h', err: '' };
-const SPAN_WORDS = { '1h': 'the last hour', '5h': 'the last 5 hours', '24h': 'the last 24 hours' };
-function fetchBurn(force) {
-  if (!S.dev || (!force && (BURN.busy || Date.now() - BURN.at < 30000))) return;
-  const seq = ++BURN.seq;
-  BURN.busy = true;
-  api('api/burn?span=' + BURN.span).then((d) => { if (seq !== BURN.seq) return; BURN.data = d; BURN.err = ''; })
-    .catch((e) => { if (seq !== BURN.seq) return; BURN.err = e.status === 404 ? 'old' : (e.message || 'failed'); })
-    .finally(() => {
-      if (seq !== BURN.seq) return;
-      BURN.busy = false; BURN.at = Date.now(); paintBurn();
-      if (BURN.data && BURN.data.available && !BURN.data.ready && $('burncard')) setTimeout(() => { if ($('burncard')) fetchBurn(true); }, 2500);
-    });
-}
-function burnSpark(series) {
-  const NS = 'http://www.w3.org/2000/svg', svg = document.createElementNS(NS, 'svg'), W = 260, H = 26, n = series.length, bw = W / n;
-  svg.setAttribute('viewBox', '0 0 ' + W + ' ' + H); svg.setAttribute('preserveAspectRatio', 'none'); svg.setAttribute('class', 'bn-spark'); svg.setAttribute('aria-hidden', 'true');
-  series.forEach((v, i) => { const h = Math.max(1, Math.round(v * (H - 2))), r = document.createElementNS(NS, 'rect'); r.setAttribute('x', (i * bw + 0.6).toFixed(1)); r.setAttribute('y', String(H - h)); r.setAttribute('width', (bw - 1.2).toFixed(1)); r.setAttribute('height', String(h)); if (v >= 0.999) r.setAttribute('class', 'peak'); svg.append(r); });
-  return svg;
-}
-function burnCard() {
-  const card = el('div', 'bn'); card.id = 'burncard';   // looks like a subscription card, but is not one: `.sc` means a plan card
-  card.style.setProperty('--tone', 'var(--accent)'); card.style.setProperty('--i', 7);
-  const head = el('div', 'sc-h'), chips = el('div', 'bn-spans');
-  ['1h', '5h', '24h'].forEach((sp) => { const b = btn(sp, 'bn-span' + (BURN.span === sp ? ' on' : ''), () => { BURN.span = sp; store.set('shepr.burnspan', sp); BURN.data = null; paintBurn(); fetchBurn(true); }); b.dataset.span = sp; chips.append(b); });
-  head.append(el('span', 'sc-n', SPAN_WORDS[BURN.span]), chips); card.append(head);
-  const d = BURN.data, say = (t) => card.append(el('div', 'sc-l wrap plain', t));
-  if (BURN.err === 'old') { say('This host runs an older Shepr that does not measure this yet. Restart Shepr on the host.'); return card; }
-  if (!d) { say(BURN.err ? 'Could not read it: ' + BURN.err : 'Reading the sessions on this host…'); return card; }
-  if (!d.available) { say(d.reason || 'Not measured on this host.'); return card; }
-  if (!d.ready) { say('Reading the sessions on ' + (d.host || 'this host') + '…'); return card; }
-  if (!d.rows.length) { say('No Claude session on ' + (d.host || 'this host') + ' used any tokens in ' + SPAN_WORDS[d.span] + '.'); return card; }
-  const g = el('div', 'bn-g'); g.append(burnSpark(d.series || [])); card.append(g);
-  const top = d.rows[0].share || 1;
-  d.rows.forEach((r) => {
-    const row = el('div', 'bn-r' + (r.open ? ' open' : '')), nm = el('span', 'bn-n'), bar = el('span', 'sc-bar'), fill = el('i'), tx = el('span', 'sc-rt');
-    row.dataset.sid = r.sid;
-    nm.append(el('b', null, r.label), el('i', 'bn-m ' + r.model, r.model));
-    fill.style.width = Math.max(2, Math.round(r.share / top * 100)) + '%'; bar.append(fill);
-    tx.textContent = Math.round(r.share * 100) + '%';
-    const sub = el('span', 'bn-s', fmtTok(r.out) + ' out · ' + fmtTok(r.ctx) + ' read · ' + r.replies + (r.replies === 1 ? ' reply' : ' replies') + (r.helpers >= 0.1 ? ' · ' + Math.round(r.helpers * 100) + '% helpers' : '') + (r.open ? '' : ' · closed'));
-    row.append(nm, bar, tx, sub);
-    if (r.open) gesture(row, { tap: () => { closeSheet(); openDetail(r.host, r.pane, 'all'); } });
-    card.append(row);
-  });
-  if (d.others && d.others.n) card.append(el('div', 'sc-note', d.others.n + ' more ' + (d.others.n === 1 ? 'session' : 'sessions') + ': ' + Math.round(d.others.share * 100) + '% between them.'));
-  card.append(el('div', 'sc-note', d.sessions + (d.sessions === 1 ? ' session' : ' sessions') + ' on ' + (d.host || 'this host') + ' in ' + SPAN_WORDS[d.span] + ', ' + fmtTok(d.out) + ' tokens written. A share is an estimate from Claude Code’s own counts; other machines are not counted.'));
-  return card;
-}
-function paintBurn() { const old = $('burncard'); if (old && old.parentNode) old.replaceWith(burnCard()); }
-function whoBtn() {
-  const b = btn('WHO \u203a', 'who', (e) => { e.stopPropagation(); openBurn(); }); b.id = 'burnbtn';
-  b.setAttribute('aria-label', 'Who is burning it: each session\u2019s share of the tokens used'); return b;
-}
-function whoStrip() {
-  const b = btn('', 'ledger', openBurn), t = el('div', 'lt'); b.id = 'burnbtn';
-  t.append(el('div', 'l1', 'WHO IS BURNING IT'), el('div', 'l2', 'each Claude session\u2019s share of the tokens used on this host')); b.append(t); return b;
-}
-function openBurn() {
-  const box = el('div'); box.style.cssText = 'display:flex;flex-direction:column;min-height:0';
-  const list = el('div', 'golist bnlist'); list.append(burnCard());   // the one part that scrolls, in its own box
-  const row = el('div', 'btns'); row.style.marginTop = '8px'; row.append(btn('Close', '', closeSheet));
-  box.append(el('h3', null, 'Who is burning it'), el('div', 'sub', 'Each Claude session\u2019s share of the tokens used on this host. Tap one that is still open to go to it.'), list, row);
-  openSheet(box); fetchBurn(true);
-}
-
 // ---- changes: what git says about the project a session runs in (this machine only). Read only.
 const CHG_MARK = { M: 'changed', A: 'added', D: 'deleted', R: 'renamed', C: 'copied', U: 'conflict', '?': 'new' };
 function openChanges() {
@@ -1829,9 +1759,8 @@ function setDisplay(b) {
 }
 // Settings > Subs: which subscriptions the Subs tab tracks. One row each, all on this one page. The host keeps the choice and an untracked
 // plan is not even measured (so Kimi's key is not used unless Kimi is on).
-const SUB_NOTE = { claude: 'Claude Code plan: the 5-hour and weekly windows', codex: 'Codex plan limits, read from its own session files',
-                   kimi: 'Needs a KIMI_API_KEY on the host', grok: 'Grok credit usage, read from its own log',
-                   google: 'Gemini in Antigravity · 5-hour and weekly limits' };
+const SUB_NOTE = { google: 'Gemini in Antigravity · 5-hour and weekly limits', codex: 'Codex plan limits, read from its own session files',
+                   grok: 'Grok credit usage, read from its own log', kimi: 'Needs a KIMI_API_KEY on the host' };
 function setSubs(b) {
   if (!BUD.data && !BUD.err) fetchBudget(false).then(() => { if (S.tab === 'settings' && (BUD.data || BUD.err)) render(); });   // the rows need the host's list of subscriptions
   const d = BUD.data;
@@ -2056,7 +1985,7 @@ function openNewProject() {
 function newProjectForm(box, focusIt) {
   const field = (label, input) => { const f = el('div', 'npf'); f.append(el('div', 'k', label), input); return f; };
   const mk = (ph, max) => { const i = el('input', 'search'); i.type = 'text'; i.placeholder = ph; i.maxLength = max; i.autocomplete = 'off'; i.autocapitalize = 'off'; i.spellcheck = false; return i; };
-  const defAgent = START_AGENTS.some(([k]) => k === (S.hello && S.hello.new_agent)) ? S.hello.new_agent : 'claude';
+  const defAgent = START_AGENTS.some(([k]) => k === (S.hello && S.hello.new_agent)) ? S.hello.new_agent : 'agy';
   const savedAgent = store.get('shepr.newagent', '');
   let agent = START_AGENTS.some(([k]) => k === savedAgent) ? savedAgent : defAgent;
   const name = mk('shows on the herdr title bar', 60), dir = mk('folder-name', 80), first = mk('optional: what should ' + agentName(agent) + ' start on?', 500);
@@ -2098,7 +2027,7 @@ function newProjectForm(box, focusIt) {
 }
 
 // ---- Existing folder: a folder you already have, opened as a herdr project. The host lists the folders in ~/Projects that herdr has no
-// terminal in (newest conversation first); you pick Claude, Codex or Antigravity, resume or fresh, and see the exact command. Nothing is created.
+// terminal in (newest conversation first); you pick Antigravity or Codex, resume or fresh, and see the exact command. Nothing is created.
 function existingFolderPicker(box) {
   const local = localHost;
   let mode = store.get('shepr.openmode', 'continue') === 'fresh' ? 'fresh' : 'continue';
@@ -2144,9 +2073,9 @@ function existingFolderPicker(box) {
 }
 
 // The agents Shepr can start, as herdr names them, with the name shown on their button. herdr calls Antigravity "agy".
-const START_AGENTS = [['claude', 'Claude'], ['codex', 'Codex'], ['agy', 'Antigravity']];
+const START_AGENTS = [['agy', 'Antigravity'], ['codex', 'Codex']];
 const agentName = (a) => (START_AGENTS.find(([k]) => k === a) || [a, a])[1];
-// ---- wake a PROJECT: start Claude in a terminal that has no agent in it. Pick, then confirm the exact command.
+// ---- wake a PROJECT: start Antigravity or Codex in a terminal that has no agent in it. Pick, then confirm the exact command.
 const agoText = (ts) => {
   const s = Math.max(0, Math.floor(Date.now() / 1000 - ts));
   for (const [n, u] of [[2592000, 'month'], [604800, 'week'], [86400, 'day'], [3600, 'hour'], [60, 'minute']]) if (s >= n) { const k = Math.floor(s / n); return k + ' ' + u + (k === 1 ? '' : 's') + ' ago'; }
@@ -2156,7 +2085,7 @@ function openAsleep(target = null) {
   const box = el('div');
   box.style.cssText = 'display:flex;flex-direction:column;min-height:0';
   box.append(el('h3', null, 'Wake a project'),
-             el('div', 'sub', 'Starts Claude, Codex or Antigravity in that project’s terminal. You see the exact command before anything runs.'));
+             el('div', 'sub', 'Starts Antigravity or Codex in that project’s terminal. You see the exact command before anything runs.'));
   let mode = store.get('shepr.wakemode', 'continue') === 'fresh' ? 'fresh' : 'continue';
   const seg = el('div', 'seg');
   const bR = btn('Resume last', 'mini-btn', () => setMode('continue')), bN = btn('Fresh session', 'mini-btn', () => setMode('fresh'));
@@ -2281,7 +2210,7 @@ function commit(plan, goBtn) {
   post('api/send/commit', { nonce: plan.nonce }).then((r) => {
     closeSheet();
     if (plan.kind === 'new_project' || plan.kind === 'open_folder') {
-      notify(plan.kind === 'open_folder' ? 'Opened ' + plan.target.title + '. It is starting there.' : 'Created ' + plan.target.title + '. Claude is starting there.', false);
+      notify(plan.kind === 'open_folder' ? 'Opened ' + plan.target.title + '. It is starting there.' : 'Created ' + plan.target.title + '. It is starting there.', false);
       fetchQueue(true); setTimeout(() => fetchQueue(true), 3000); setTimeout(() => fetchQueue(true), 8000);
       return;
     }
@@ -2443,49 +2372,11 @@ function closeDetail() {
 }
 
 
-// ---- model and effort. Claude Code takes "/model opus" and "/effort high" as plain arguments, so this only sends those two lines
-// (after the usual confirm sheet), and only to a Claude session that is waiting for its next prompt. Claude Code also saves the
-// choice as the default for new sessions on that host, and the confirm sheet says so.
-const MODELS = [['fable', 'Fable'], ['opus', 'Opus'], ['sonnet', 'Sonnet'], ['haiku', 'Haiku']];
-const EFFORTS = [['low', 'low'], ['medium', 'medium'], ['high', 'high'], ['xhigh', 'xhigh'], ['max', 'max']];
-// What the session says it is running, read off the screen: the status line ("Opus 5.5·high") or the banner ("Opus 5.5 with high effort").
-function currentModel() {
-  const find = (t) => {
-    const all = (re) => { let m, last = null; const g = new RegExp(re.source, 'gi'); while ((m = g.exec(t))) last = m; return last; };
-    return all(/\b(Fable|Opus|Sonnet|Haiku)\b[^\n·]{0,8}·\s*(low|medium|high|xhigh|max)\b/) || all(/\b(Fable|Opus|Sonnet|Haiku)\b [\d.]+ with (low|medium|high|xhigh|max) effort/);
-  };
-  // Raw tail text first (statusZone splits status fields into chips without the middle dot), then the DOM as fallback.
-  const live = $('live'), m = find(S.tailText || '') || (live && find(live.textContent || '')) || find($('tail').textContent || '');
-  return m ? { model: m[1].toLowerCase(), effort: m[2].toLowerCase() } : null;
-}
 function paintChangesBtn(a) {
   const b = $('dchanges'); if (!b) return;
   const h = a && S.q && S.q.hosts.find((x) => x.id === a.host);
   b.hidden = !(h && h.kind === 'local');   // the files are on the machine Shepr runs on: that is the only place git can be asked
 }
-function paintModelChip(a) {
-  const b = $('dmodel'); if (!b) return;
-  const ok = !!(a && a.agent === 'claude' && (a.status === 'idle' || a.status === 'done') && S.q && S.q.writes);
-  b.hidden = !ok; if (!ok) return;
-  const cur = currentModel();
-  b.textContent = cur ? cur.model.charAt(0).toUpperCase() + cur.model.slice(1) + '·' + cur.effort : 'Model';
-}
-function openModelSheet() {
-  if (!S.cur) return;
-  const target = { host: S.cur.host, pane: S.cur.pane };
-  const cur = currentModel(), box = el('div');
-  box.append(el('h3', null, 'Model and effort'), el('div', 'sub', (cur ? 'Running ' + cur.model + ' at ' + cur.effort + ' effort. ' : '') + 'You see the exact line before it is sent. Claude Code also makes it the default for new sessions.'));
-  const grp = (title, list, kind, now) => {
-    box.append(el('div', 'mdl-t', title));
-    const r = el('div', 'mdl-row'); r.style.gridTemplateColumns = 'repeat(' + list.length + ', 1fr)';
-    list.forEach(([v, t]) => { const b = btn(t, 'mdl-b' + (now === v ? ' on' : ''), () => { closeSheet(); prepare({ kind, value: v, host: target.host, pane: target.pane }); }); b.dataset.value = v; r.append(b); });
-    box.append(r);
-  };
-  grp('Model', MODELS, 'model', cur && cur.model); grp('Effort', EFFORTS, 'effort', cur && cur.effort);
-  const row = el('div', 'btns'); row.append(btn('Cancel', '', closeSheet)); box.append(row);
-  openSheet(box);
-}
-$('dmodel').addEventListener('click', openModelSheet);
 $('dchanges').addEventListener('click', openChanges);
 if ($('dkeys')) $('dkeys').addEventListener('click', () => {
   S.keysOpen = !S.keysOpen;
@@ -2502,14 +2393,14 @@ function sessionStatus(a, text) {
     const line = lines[i];
     if (/^\s*Status line timed out\b/i.test(line) ||
         (/\s│\s/.test(line) && /\bctx\b|\bcontext\b/i.test(line) &&
-         /\b(?:gpt|gemini|opus|sonnet|haiku|fable|codex|grok|kimi)\b/i.test(line))) {
+         /\b(?:gpt|gemini|codex|grok|kimi)\b/i.test(line))) {
       start = i;
       break;
     }
   }
   const fields = (start < 0 ? [] : lines.slice(start)).flatMap(line => line.trim().split(/\s+[│|]\s+/))
     .filter(v => v && !/shortcuts$/.test(v));
-  const model = fields.find(v => /^(?:gpt[- ]|gemini |opus\b|sonnet\b|haiku\b|fable\b|grok\b|kimi\b)/i.test(v));
+  const model = fields.find(v => /^(?:gpt[- ]|gemini |codex\b|grok\b|kimi\b)/i.test(v));
   const ctx = fields.find(v => /^(?:ctx|context)\b/i.test(v))?.match(/\b\d{1,3}%/);
   const agent = agentName(a.agent) || 'Session';
   const summary = [ctx && 'Ctx ' + ctx[0], model || agent, a.title || a.host].filter(Boolean).join(' · ');
@@ -2564,7 +2455,7 @@ function paintDetailChrome() {
       workedStore.touch(projectKey(project || a));
     }
   }
-  paintModelChip(a); paintChangesBtn(a);
+  paintChangesBtn(a);
   $('dpos').textContent = i >= 0 ? (i + 1) + '/' + l.length : '–/' + l.length;
   $('dprev').disabled = !(l.length && (i > 0 || (i < 0 && S.idx > 0)));
   $('dnext').disabled = !(l.length && (i >= 0 ? i < l.length - 1 : S.idx < l.length));
@@ -2661,7 +2552,7 @@ function tidy(text) {
 // ones worth the room, in the order they appear: model, context, banked / weekly subscription, 5h window,
 // branch, permission mode. Everything else is one tap away ("+N").
 const STATUS_KEEP = [
-  /\b(?:fable|opus|sonnet|haiku|gpt|gemini|kimi|grok|codex)\b|xhigh/i,
+  /\b(?:gpt|gemini|kimi|grok|codex)\b|xhigh/i,
   /^ctx\b/i,
   /banked|\bweek\b/i,
   /^\d+h\s*\d+%/i,
@@ -2688,7 +2579,7 @@ function statusZone(segs) {
 function renderBlocks(box, text) {
   box.textContent = '';
   const lines = text.replace(/\t/g, '    ').split('\n');
-  // The status zone is whatever sits below the LAST rule near the bottom (Claude Code: prompt box, then status lines).
+  // The status zone is whatever sits below the LAST rule near the bottom (prompt box, then status lines).
   let ruleAt = -1;
   for (let i = lines.length - 1; i >= Math.max(0, lines.length - 20); i--) { if (RULE.test(lines[i])) { ruleAt = i; break; } }
   const frag = document.createDocumentFragment();
@@ -2766,7 +2657,7 @@ function loadTail(force) {
   api('api/pane?host=' + encodeURIComponent(at.host) + '&pane=' + encodeURIComponent(at.pane) + '&lines=40', { signal: ctl ? ctl.signal : undefined })
     .then((r) => {
       if (seq !== tailSeq || !S.cur || S.cur.host !== at.host || S.cur.pane !== at.pane) return;
-      S.agent = r.agent; S.menu = r.menu; S.queued = !!r.queued;
+      S.agent = r.agent; S.menu = r.menu;
       const missingDom = !$('live') || $('live').parentNode !== $('tail');
       const changed = r.text !== S.tailText;
       if (changed || force || missingDom) {
@@ -2807,9 +2698,8 @@ function loadTail(force) {
 }
 // (an open session's refresh is started together with the queue's: startPolls, at the end of the file)
 
-// ---- the whole session, one scroll. The live text stays at the bottom exactly as before; ABOVE it sits the entire
-// conversation. herdr keeps ~1,000 lines, the Claude transcript keeps everything, so the host serves it a page at a time
-// (newest first) and each older page is added above what you are reading, without moving it.
+// ---- the whole session, one scroll. The live text stays at the bottom exactly as before; ABOVE it sits the
+// scrollback herdr keeps, so older lines are added above what you are reading without moving it.
 const alnum = (s) => (s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
 const stamp = (ts) => { const d = new Date(ts); return isNaN(d) ? '' : d.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }); };
 const sigOf = (e) => e.r + '|' + (e.ts || '') + '|' + (e.x || '').slice(0, 60);
@@ -2817,7 +2707,7 @@ function histNode(e) {
   const n = el('div', 'hent h-' + e.r + (e.err ? ' err' : ''));
   if (e.r === 'user' || e.r === 'assistant') {
     const body = el('div', 'hbody'); body.textContent = e.x;   // DATA: text only
-    n.append(el('div', 'hwho', (e.r === 'user' ? 'YOU' : 'CLAUDE') + (e.ts ? '   ' + stamp(e.ts) : '')), body);
+    n.append(el('div', 'hwho', (e.r === 'user' ? 'YOU' : 'AGENT') + (e.ts ? '   ' + stamp(e.ts) : '')), body);
   } else n.textContent = e.x;
   return n;
 }
@@ -2900,7 +2790,7 @@ function loadOlder(first) {
       mark.onclick = () => { mark.onclick = null; mark.textContent = ''; loadOlder(first); };
     });
 }
-// No transcript (another host, or an agent that is not Claude): the ~1,000 lines herdr keeps, minus the last 40 the live text shows.
+// Pane scrollback: the ~1,000 lines herdr keeps, minus the last 40 the live text shows.
 function paintPaneHistory(text) {
   const t = $('tail'), hist = $('hist'), hnow = $('hnow');
   if (!t || !hist || !hnow) return;
@@ -3048,10 +2938,6 @@ function paintDock() {
   if (!key.hidden) {
     (st === 'working' ? [KEYS[3]] : KEYS).forEach((k) => key.append(btn(k[0], '', () => stageKey(k[1]))));
   }
-  // A message waiting behind running work: Claude Code's own "ctrl+enter to send now", as a button (the hint line itself is hidden).
-  const q = $('qrow'); q.textContent = '';
-  q.hidden = ro || !(S.queued && S.agent && S.agent.agent === 'claude' && S.q && S.q.writes);
-  if (!q.hidden) q.append(el('span', 'qtxt', 'A message is queued behind the current work.'), btn('Send now', 'qgo', () => prepare(Object.assign({ kind: 'sendnow' }, curTarget || {}))));
   // Short on purpose: the box is narrow now (the / button), and a placeholder that wraps makes the box grow.
   $('msg').placeholder = m?.pending ? 'Open question first' : st === 'blocked' ?
     (m?.options.some(o => o.free) ? 'Your answer' : 'Message') :
@@ -3135,8 +3021,7 @@ async function prepareUpload(file) {
   return { bytes, ext: (file.name.split('.').pop() || '').toLowerCase() };
 }
 // ---- attach: pick one or several photos or files, add a comment to each, and they go into the message box as paths. Nothing
-// reaches the agent until you press Send and confirm. Claude Code turns a path on its own line into an image and keeps the
-// lines after it, so each photo's comment stays next to it (checked on Claude Code 2.1.293).
+// reaches the agent until you press Send and confirm. Each path goes on its own line with its comment right below it.
 const ATT_MAX = 10;
 const ATT = { items: [], to: null, busy: false, urls: [], gen: 0 };
 $('filepick').multiple = true;
@@ -4402,4 +4287,4 @@ async function boot() {
   hideSplash(false);
 }
 boot();
-window.shepr = { openBurn, ACT, BURN, isQuiet, fmtTok, awayWords, checkAway, noteLook, openActivity, openChanges, burnCard, fetchBurn, loadActivity, safeRender, S, ping, fetchQueue, standalone, signHeaders, renderBlocks, appIsStale, BUILD, liveCut, syncHistory, prepareUpload, loadLedger, fmtDur, paceLive, budgetVerdict, drafts, prefs, PREFS, currentModel, seenStore, workedStore, idleDoneStore, isSeen, isUnseenFinish, isCommand, isActiveProject, standbyOrdered, partitionProjects, observeQueue, finished, finishedSeen, paintMain, paintHostbar, budgetGuidance, hostRow, paintTailAge, subCard, switchTab, api, openAsleep, openNewProject, openCarApprove, endCarSession, sendTalk, sendTalkKey, stepCarPane, pollCarStatus };
+window.shepr = { ACT, isQuiet, fmtTok, awayWords, checkAway, noteLook, openActivity, openChanges, loadActivity, safeRender, S, ping, fetchQueue, standalone, signHeaders, renderBlocks, appIsStale, BUILD, liveCut, syncHistory, prepareUpload, loadLedger, fmtDur, paceLive, budgetVerdict, drafts, prefs, PREFS, seenStore, workedStore, idleDoneStore, isSeen, isUnseenFinish, isCommand, isActiveProject, standbyOrdered, partitionProjects, observeQueue, finished, finishedSeen, paintMain, paintHostbar, budgetGuidance, hostRow, paintTailAge, subCard, switchTab, api, openAsleep, openNewProject, openCarApprove, endCarSession, sendTalk, sendTalkKey, stepCarPane, pollCarStatus };

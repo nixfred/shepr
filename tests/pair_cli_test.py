@@ -4,7 +4,7 @@ Needs a running test server (see tests/ui.mjs header). Generates a real P-256 ke
 import json, os, subprocess, sys, tempfile, time, urllib.request, base64
 HERE = os.path.dirname(os.path.abspath(__file__))
 SERVER = os.path.join(HERE, "..", "server.py")
-ENV = dict(os.environ, SHEPR_STATE=os.environ.get("SHEPR_STATE", "/tmp/claude-1000/shepr-state"), SHEPR_URL="http://localhost:8743")
+ENV = dict(os.environ, SHEPR_STATE=os.environ.get("SHEPR_STATE", "/tmp/shepr-test-state"), SHEPR_URL="http://localhost:8743")
 # Regression (2026-10-08): the QR must carry the tailnet name, not 127.0.0.1. Run WITHOUT SHEPR_URL, which is what masked it.
 import importlib.util
 os.environ.pop("SHEPR_URL", None)

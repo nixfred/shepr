@@ -1,6 +1,16 @@
 Shepr change log. Newest first.
 Every outside contribution is listed with the contributor's GitHub profile and, when one could be verified, their X profile.
 
+2026-12-31  app and server  v82: Antigravity and Codex only
+  - Removed all retired third-party agent, transcript reader, model/effort switcher, queued send-now,
+    session burn sheet, and legacy subscription meter code across server.py, usage.py, watch.py,
+    app.js, index.html, app.css, manifest.json, ios/, docs, and tests.
+  - Default agent is now Antigravity (agy) alongside Codex (codex); Subs tracks Google, Codex, and
+    Grok by default (with Kimi optional).
+  - Retained the generic shell command risk scanner in watch.py for approval dialogs, passive pane
+    scrollback for /api/history, Antigravity and Codex skill discovery, v80 Command/Active/Standby,
+    and v81 WebSocket PTY coalescing + RFC 7692 permessage-deflate.
+
 2026-12-29  app and server  v81: WebSocket PTY frame coalescing and RFC 7692 permessage-deflate
   - Added server-side terminal.frame coalescing in ws_terminal.py to prevent cellular frame storms
     without changing visible UX: POST /api/terminal/ticket accepts optional coalesce_ms (0..500,
@@ -30,9 +40,9 @@ Every outside contribution is listed with the contributor's GitHub profile and, 
     terminal bridge.
 
 2026-12-28  app and server  v79: Agent picker for New project, interactive idle pickers, and Keys toggle
-  - Start new -> New project now lets you pick Claude, Codex, or Antigravity (matching Existing folder
+  - Start new -> New project now lets you pick an agent (matching Existing folder
     and Wake a project), with a configurable host default via SHEPR_NEW_AGENT and shell alias preview.
-  - Interactive unnumbered navigation pickers drawn while herdr reports a Claude pane as idle (such as
+  - Interactive unnumbered navigation pickers drawn while herdr reports a pane as idle (such as
     first-run onboarding or /theme) are now recognized as waiting choices on the phone without ever
     auto-answering them.
   - Idle and done sessions now show a Keys toggle in the detail toolbar so you can always stage and
@@ -184,8 +194,8 @@ Every outside contribution is listed with the contributor's GitHub profile and, 
 2026-12-10  server+app  v60: Popup AUQ arrow + Select control pad in Talk section
   - Added automatic AUQ / dialog arrow + Select control pad (`◀`, `▲`, `▶`, `Esc`, `▼`, `Space`, `SELECT ⏎`) inside the Talk tab whenever
     the active car pane is blocked or showing an interactive menu (`needs_input`), flexing cleanly within a Law 17 zero-scroll portrait layout.
-  - Enriched `/api/car/status` with `needs_input`, `multi`, and `question` from the live host snapshot so AUQs on both Claude Code and
-    Antigravity pop up the pad automatically.
+  - Enriched `/api/car/status` with `needs_input`, `multi`, and `question` from the live host snapshot so interactive questions on
+    Antigravity and other agents pop up the pad automatically.
   - Extended `build_plan(kind="keys")` on blocked menus to evaluate `approves` and `dialog_risk` whenever `enter` is pressed on an approving
     option, so Talk AUQ arrow keys and non-approving Select choices commit in 1 tap while risky/approval Enter presses still open Shepr's
     confirm safety sheet.
@@ -241,7 +251,7 @@ Every outside contribution is listed with the contributor's GitHub profile and, 
     - Fixed quadratic ReDoS across `RISK` regexes, expanded `redact()` (API keys, `PGPASSWORD`, AWS keys), hardened `rm`/quote/escape/heredoc/flag parsing,
       safe `_first_ts`, and `_prune` eviction of aged-out files.
     - Fixed `usage.py` `month_ms` infinite loop on zero/out-of-range timestamps, restart+429 sample retention, minute-boundary gift dedup tolerance,
-      Kimi-only meter dedup (preserving Claude `Fable Weekly`), locked atomic `set_tracked` with `.tmp` cleanup, and `seven_day_oauth_apps` `None` guard.
+      Kimi-only meter dedup, locked atomic `set_tracked` with `.tmp` cleanup, and `None` payload guard.
     - Fixed `live.py` `unregister(aid)` auto-flag preservation, rollover `end`-before-`start` ordering, HTTP `000` curl error handling, strict 32-byte key
       validation in AEAD sealing, and opaque `"shepr"` attributes (no plaintext hostname through APNs).
   Web PWA, Service Worker & CSS (app.js, sw.js, app.css):
@@ -283,12 +293,12 @@ Every outside contribution is listed with the contributor's GitHub profile and, 
       every agent. (The v56 commit message says a digit does not pick in agy: not proven. In the probe agy approved and saved an always-allow
       grant about 6 s after the prompt whether or not a key was pressed, which looks like the Larry agy plugin's PreToolUse hook, whose
       6 s fallback answers {"decision":"allow"}. That is outside Shepr; both grants the probe left, command(ls) and command(uname), were removed.)
-  Its folder-trust prompt is pressed once, like Claude Code's (Fred's standing yes): "Do you trust the contents of this project?", "> Yes, I trust
+  Its folder-trust prompt is pressed once (standing yes): "Do you trust the contents of this project?", "> Yes, I trust
       this folder" / "No, exit", with the hint ABOVE agy's status line, not on the last line. TRUST_RE, the bare-option cursor (">" as well as
-      "❯") and the hint finder learned that layout; the options must now end right above the hint (blank lines only), for Claude's too.
+      "❯") and the hint finder learned that layout; the options must now end right above the hint (blank lines only).
   read_tail: when a pane's scrollback (recent-unwrapped) is empty, it reads the screen as drawn (visible). agy draws its trust dialog on the
       alternate screen, which keeps nothing in scrollback, so Shepr saw an empty pane.
-  Start and resume: Wake and Existing folder offer Antigravity beside Claude and Codex. Fresh types `agy`; Resume types
+  Start and resume: Wake and Existing folder offer Antigravity and Codex. Fresh types `agy`; Resume types
       `agy --conversation <id>` with the newest top-level, not-killed conversation recorded for that folder in agy's conversation_summaries.db
       (read-only, once a minute; ids must be UUIDs before they are typed), because agy's --continue does not say which folder's conversation it opens.
       On another host that file is not read, so Resume for Antigravity is refused there (the button is off) instead of guessed.
@@ -297,10 +307,9 @@ Every outside contribution is listed with the contributor's GitHub profile and, 
   tests/agy_test.py (35 checks, real agy screens with a neutral status line), tests/agy_ui.mjs (16 checks, own server on port 8749, 390 and 375 px);
       tests/ui.mjs expects three agent buttons in Wake.
 
-2026-11-24  server+app  v55: the Subs tab shows Claude and Grok by default, and you choose which subscriptions to track
-  Fred: "Update the subscription tab to only show Claude and grok bot subscription info but allow a settings to allow the user to choose which ones they want to track."
-  Until a choice is made the tab shows Claude and Grok only. Choose in Settings > Subs (one row per subscription: Claude, Codex, Kimi, Grok, each
-      Tracked or Off) or with the Tracking buttons at the foot of the Subs tab. Turning all off says so and points at Settings.
+2026-11-24  server+app  v55: choose which subscriptions to track on the Subs tab
+  Added Settings > Subs so you can toggle which subscriptions are tracked and displayed
+  (one row per provider, each Tracked or Off) or with the Tracking buttons at the foot of the Subs tab. Turning all off says so and points at Settings.
   The host keeps the choice (usage-tracked.json in the state folder, POST /api/usage/tracked, refused on a read-only server) so every phone and the
       Lock Screen card agree. An untracked subscription is not just hidden: it is not measured at all, so Kimi's key is not used unless Kimi is on.
   Also fixed: on the Subs tab a wide line or row of buttons could push the page past the right edge of the screen (the page shrank to its content).
@@ -318,18 +327,18 @@ Every outside contribution is listed with the contributor's GitHub profile and, 
       is not drawn when fewer than two remain. The "ONLY X IS SHOWN, N more need you" notice is unchanged.
   tests/hostbar_ui.mjs (28 checks, own server on port 8747); tests/tmux_ui.mjs now expects the Hide button on a tmux row.
 
-2026-11-21  server  v53: the trust prompt Claude Code really draws (no numbers) is seen and accepted
-  v52 never fired on a real screen: Claude Code draws the folder-trust options WITHOUT numbers ("❯ No, exit" / "Yes, I trust this folder",
+2026-11-21  server  v53: unnumbered folder-trust prompts are seen and accepted
+  v52 never fired on a real screen: folder-trust options can be drawn WITHOUT numbers ("❯ No, exit" / "Yes, I trust this folder",
       No first, cursor on it), and the menu reader only knew numbered rows, so nothing showed and nothing was pressed. The reader now
       also takes an unnumbered list, but only on that dialog (its wording, and its "Enter to confirm · Esc to cancel" hint as the last line),
-      so an idle Claude's "❯" input line can never pass for a menu. Shepr moves Down onto the trusting option, then Enter; a tap on
+      so an idle prompt line can never pass for a menu. Shepr moves Down onto the trusting option, then Enter; a tap on
       "Yes, I trust this folder" from the phone works the same way.
   A herdr that calls the prompt blocked (not idle) gets the same auto-yes, from the one read the poller already makes of a blocked pane.
   tests/trust_confirm_test.py (now 40 checks, built from the exact screen Fred got).
 
 2026-11-21  server  the folder-trust prompt shows on the phone and is accepted; a tap on a blocked dialog is no longer refused when only herdr's counter moved
-  A Claude Code session that stops at "Do you trust this folder?" reads as idle to herdr, so it was not in the Queue and an answer was refused
-      as "not blocked" (a typed "Yes" went nowhere). Shepr now reads the screen of an idle Claude: a trust dialog is shown as a blocked
+  An agent session that stops at "Do you trust this folder?" reads as idle to herdr, so it was not in the Queue and an answer was refused
+      as "not blocked" (a typed "Yes" went nowhere). Shepr now reads the screen of an idle agent: a trust dialog is shown as a blocked
       question with its buttons, and, on Fred's standing word ("you may always choose YES on folder-trust prompts, it only opens my own code"),
       Shepr presses the trusting option itself, once per prompt (SHEPR_AUTOTRUST=0 turns that off; the prompt still shows). It is the only
       answer Shepr ever gives alone: an ordinary permission dialog or a hook confirmation, destructive or not, is never touched.

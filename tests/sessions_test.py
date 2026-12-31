@@ -3,7 +3,7 @@ routed with `herdr --session <name>`, so its agents reach the queue, the ledger,
 herdr is stubbed (no real agent is read); nothing leaves the temp state dir.  Run: python3 tests/sessions_test.py"""
 import importlib.util, io, contextlib, json, os, sys, tempfile, types
 os.environ["SHEPR_STATE"] = tempfile.mkdtemp()
-for _k in ("SHEPR_NEW_CMD", "SHEPR_CLAUDE_CMD", "SHEPR_CODEX_CMD", "SHEPR_PROJECTS", "SHEPR_PUSH_ALLOW", "SHEPR_READONLY",
+for _k in ("SHEPR_NEW_CMD", "SHEPR_AGY_CMD", "SHEPR_CODEX_CMD", "SHEPR_PROJECTS", "SHEPR_PUSH_ALLOW", "SHEPR_READONLY",
            "SHEPR_SESSIONS", "SHEPR_LOCAL_ONLY", "HERDR_SOCKET_PATH"): os.environ.pop(_k, None)   # a test pins its own settings, not the shell's
 here = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("shepr_server", os.path.join(here, "..", "server.py"))
@@ -103,7 +103,7 @@ check("a session goes through --session NAME, in front of the subcommand", seen_
 srv.bounded_run = real_bounded
 
 # ---- a whole poll: two sessions that both have a pane called w1:p1 stay two different agents
-def agent(pane, st, seq): return {"pane_id": pane, "agent_status": st, "state_change_seq": seq, "workspace_id": pane.split(":")[0], "agent": "claude", "cwd": "/home/pi/Projects/" + pane.replace(":", "_"),
+def agent(pane, st, seq): return {"pane_id": pane, "agent_status": st, "state_change_seq": seq, "workspace_id": pane.split(":")[0], "agent": "agy", "cwd": "/home/pi/Projects/" + pane.replace(":", "_"),
                                   "terminal_title_stripped": "t", "agent_session": {}}
 per = {None: [agent("w1:p1", "blocked", 3)], "work": [agent("w1:p1", "blocked", 3), agent("w2:p1", "working", 1)], "hrtest": [], "vic": [agent("w1:p1", "blocked", 8)]}
 def fake_run2(machine, args, timeout=10, want_json=True):

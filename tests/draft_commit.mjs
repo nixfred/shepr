@@ -10,7 +10,7 @@ if (!pw) { console.error('playwright not found: npm i -g playwright, or set PW_P
 const { chromium, devices } = pw;
 const BASE = process.env.SHEPR_TEST_BASE || 'http://localhost:8743';
 const SERVER = new URL('../server.py', import.meta.url).pathname;
-const ENV = { ...process.env, SHEPR_STATE: process.env.SHEPR_STATE || '/tmp/claude-1000/shepr-state', SHEPR_URL: BASE,
+const ENV = { ...process.env, SHEPR_STATE: process.env.SHEPR_STATE || '/tmp/shepr-test-state', SHEPR_URL: BASE,
               HERDR_SOCKET_PATH: process.env.HERDR_SOCKET_PATH || (process.env.HOME || '') + '/.config/herdr/sessions/hrtest/herdr.sock' };
 const res = []; const check = (n, c) => { res.push(!!c); console.log((c ? 'PASS ' : 'FAIL ') + n); };
 const code = JSON.parse(execFileSync('python3', [SERVER, 'pair', '--no-wait', '--json'], { env: ENV, encoding: 'utf8' })).code;

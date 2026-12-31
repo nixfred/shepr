@@ -11,7 +11,7 @@ import argparse, contextlib, functools, hashlib, http.client, importlib.util, io
 
 here = os.path.dirname(os.path.abspath(__file__))
 os.environ["SHEPR_STATE"] = tempfile.mkdtemp()
-for _k in ("SHEPR_NEW_CMD", "SHEPR_CLAUDE_CMD", "SHEPR_CODEX_CMD", "SHEPR_PROJECTS", "SHEPR_PUSH_ALLOW", "SHEPR_READONLY", "SHEPR_OWNER",
+for _k in ("SHEPR_NEW_CMD", "SHEPR_AGY_CMD", "SHEPR_CODEX_CMD", "SHEPR_PROJECTS", "SHEPR_PUSH_ALLOW", "SHEPR_READONLY", "SHEPR_OWNER",
            "SHEPR_ALLOW_HOSTS", "SHEPR_ALLOW_PROXY", "SHEPR_TAILNET", "SHEPR_TAILNET_DEV", "SHEPR_KEEPALIVE", "SHEPR_URL"):
     os.environ.pop(_k, None)
 TMP = tempfile.mkdtemp()

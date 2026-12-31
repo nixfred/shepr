@@ -132,7 +132,7 @@ def open_status(b64, key):
 
 # ---------------------------------------------------------------------------------------------------- what the card shows
 def short_label(label):
-    """"Session (5-hour)" -> "5h", "Weekly (Opus)" -> "week": the card has room for a word, not a title."""
+    """"Session (5-hour)" -> "5h", "Weekly (Pro)" -> "week": the card has room for a word, not a title."""
     t = str(label or "").lower()
     if "session" in t or ("5" in t and "h" in t):
         return "5h"

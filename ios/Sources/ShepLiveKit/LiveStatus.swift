@@ -32,7 +32,7 @@ public struct LiveStatus: Codable, Hashable, Sendable {
     }
 
     public struct Meter: Codable, Hashable, Sendable {
-        public var n: String          // plan, like "Claude"
+        public var n: String          // plan, like "Google"
         public var l: String          // window, like "5h" or "week"
         public var p: Int             // percent used, 0 to 100
         public var e: Int             // when the window resets (epoch seconds), 0 when not known

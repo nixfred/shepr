@@ -68,7 +68,7 @@ HERE = os.path.dirname(os.path.realpath(__file__))   # realpath: `shepr` is a sy
 sys.path.insert(0, HERE)   # usage.py sits beside this file, whichever way it was started or imported
 import usage  # noqa: E402
 import live as shepr_live  # noqa: E402   (the Lock Screen Live Activity: ios/ draws it, this feeds it)
-import watch as shepr_watch  # noqa: E402   (what the agents here have been doing, from Claude Code's own session files)
+import watch as shepr_watch  # noqa: E402   (shell command risk scanner for approval dialogs)
 import ws_terminal  # noqa: E402   (RFC 6455 live PTY WebSocket bridge for Nixr iOS)
 WS_TICKETS = ws_terminal.TicketStore()
 HERDR = os.environ.get("HERDR_BIN", "herdr")
@@ -76,7 +76,6 @@ LOCAL = os.environ.get("SHEPR_LABEL") or socket.gethostname().split(".")[0]
 READONLY = os.environ.get("SHEPR_READONLY") == "1"
 POLL_S = float(os.environ.get("SHEPR_POLL", "15"))
 STATE_DIR = os.environ.get("SHEPR_STATE") or os.path.expanduser("~/.local/state/shepr")
-CLAUDE_HOME = os.environ.get("CLAUDE_HOME") or os.path.expanduser("~/.claude")
 NONCE_TTL_S = 300   # a phone user reads the sheet; the preview is also bound to state_change_seq, so a longer wait cannot approve a stale screen
 TAIL_MAX_BYTES = 48 * 1024
 
@@ -90,21 +89,18 @@ FREE_RE = re.compile(r"^type something", re.I)
 APPROVE_RE = re.compile(r"^(yes|allow|approve|accept|proceed|always|trust|continue)\b", re.I)
 
 # What a phone may press. Letters and digits cover y/n and numbered menus; no ctrl-chords, because
-# ctrl+c twice quits Claude Code and that is not something to do from a thumb.
+# ctrl+c twice quits an agent and that is not something to do from a thumb.
 KEY_NAMED = {"up", "down", "left", "right", "enter", "esc", "tab", "shift+tab", "space", "backspace"}
 KEY_CHAR = re.compile(r"^[0-9A-Za-z]$")
-# Claude Code's own keyboard hints that do nothing in Shepr ("Press up to edit queued messages", "(ctrl+o to expand)") are hidden from the
-# tail; the one that matters, "ctrl+enter to send now", becomes the Send now button.
-QUEUED_RE = re.compile(r"^\s*ctrl\+enter to send now\s*$", re.I | re.M)
+# Terminal keyboard hints that do nothing on a phone ("Press up to edit queued messages", "(ctrl+o to expand)") are hidden from the tail.
 HINT_LINE_RE = re.compile(r"^\s*(?:\u276f\s*)?(?:Press up to edit queued messages|ctrl\+enter to send now)\s*$", re.I)
 HINT_INLINE_RE = re.compile(r"\s*\((?:ctrl|shift)\+[a-z]+ to (?:expand|show|toggle|view|edit)[^)]*\)", re.I)
 
 
 def clean_tail(text):
-    """The pane text without keyboard hints that cannot be used from the phone, and whether a message is queued."""
-    queued = bool(QUEUED_RE.search(text))
+    """The pane text without keyboard hints that cannot be used from the phone."""
     lines = [HINT_INLINE_RE.sub("", l) for l in text.split("\n") if not HINT_LINE_RE.match(l)]
-    return "\n".join(lines), queued
+    return "\n".join(lines)
 
 LOCK = threading.RLock()
 SNAP = {"ts": 0.0, "hosts": [], "agents": [], "polls": 0}
@@ -710,27 +706,24 @@ def read_tail(host, pane, lines, max_bytes=TAIL_MAX_BYTES, pane_only=False):
     return _tail_text(out, lines, max_bytes)
 
 
-# ---- Claude Code's folder-trust prompt ("Do you trust the files in this folder?"). herdr does not call it "blocked" (the session has not
+# ---- Folder-trust prompts ("Do you trust the contents of this project?"). herdr does not call it "blocked" (the session has not
 # started yet, so it reads as idle), which left it off the phone's Queue and refused by the server ("not_blocked"). So Shepr reads the
-# screen of an idle Claude, and a trust dialog makes it a blocked, answerable session like any other numbered question.
-# Fred, 2026-11-21: "you may always choose YES on Claude folder-trust prompts, it only ever opens my own code", so with SHEPR_AUTOTRUST
-# on (the default) Shepr itself presses the trust option, ONCE per prompt. It is the one answer Shepr gives alone, and only this one:
-# the screen must be the trust dialog and the option must be the one that says it trusts the folder; no other dialog is ever touched.
-# Antigravity (herdr calls it "agy") draws the same kind of dialog on start in a new folder ("Do you trust the contents of this project?",
-# "> Yes, I trust this folder" / "  No, exit", seen in a real herdr pane 2026-11-28). The same standing rule covers it.
+# screen of an idle Antigravity ("agy"), and a trust dialog makes it a blocked, answerable session like any other numbered question.
+# With SHEPR_AUTOTRUST on (the default) Shepr itself presses the trust option, ONCE per prompt. It is the one answer Shepr gives alone,
+# and only this one: the screen must be the trust dialog and the option must be the one that says it trusts the folder; no other dialog is ever touched.
 TRUST_RE = re.compile(r"do you trust the (?:files|contents) (?:in|of) this (?:folder|directory|project)|is this a project you (?:created|trust)|trust this (?:folder|directory)", re.I)
 TRUST_OPT_RE = re.compile(r"^(?:yes,?\s+i\s+trust\s+this\s+(?:folder|directory|project)|trust\s+this\s+(?:folder|directory|project)|yes,?\s+proceed)$", re.I)
 TRUST_EXIT_RE = re.compile(r"^no,?\s+exit\b", re.I)
 TRUST_DENY_RE = re.compile(r"\b(?:bash command\b|requesting permission for:|hook\s+pretooluse\b|run this command\?|do you want to proceed\?|tab to amend\b|tab amend\b)", re.I)
 TRUST_OPT_BAD_RE = re.compile(r"\b(?:always allow|don'?t ask again|persist|chat about)\b", re.I)
-TRUST_FOOT_RE = re.compile(r"enter to (?:confirm|continue)|esc to (?:cancel|exit)", re.I)   # Claude's dialog ends with its key hint
-# Claude's interactive pickers (onboarding theme/login picker, /theme, etc.) draw an arrow-navigation footer on the last non-blank line.
+TRUST_FOOT_RE = re.compile(r"enter to (?:confirm|continue)|esc to (?:cancel|exit)", re.I)   # footer key hint under a folder-trust dialog
+# Interactive pickers that draw an arrow-navigation footer on the last non-blank line.
 NAV_FOOT_RE = re.compile(r"↑/↓ to navigate\b.*\b(?:enter|return) to (?:continue|confirm|select)\b|(?:enter|return) to (?:continue|confirm|select)\b.*\b↑/↓ to navigate\b", re.I)
 # agy's key hint under every live menu of its own ("↑/↓ Navigate · enter Confirm", "↑/↓ Navigate · tab Amend · ..."). Its status line
 # (one to several lines, the user's own statusLine script) is drawn UNDER the hint, so the hint is not the last line of the screen.
 AGY_FOOT_RE = re.compile(r"^\s*↑/↓ Navigate\b")
 AGY_FOOT_MAX = 12   # how far above the bottom agy's hint may sit: its status line plus the input box around it
-TRUST_AGENTS = ("claude", "agy")   # the agents whose folder-trust dialog Shepr knows, and may answer
+TRUST_AGENTS = ("agy",)   # the agents whose folder-trust dialog Shepr knows, and may answer
 AUTOTRUST = os.environ.get("SHEPR_AUTOTRUST", "1") != "0" and not READONLY
 TRUST_TTL_S = 5.0
 TRUST_CACHE = {}   # (host, pane) -> (time, ("trust" | "ask", menu) or None)
@@ -739,8 +732,7 @@ TRUST_RETRY_S = 600.0
 
 
 def _trust_foot(lines):
-    """Where a trust dialog's key hint is, or None. Claude Code's is the last line of the screen (blank lines aside); agy's has the
-    agent's status line under it, so it may sit up to AGY_FOOT_MAX lines from the bottom."""
+    """Where a trust dialog's key hint is, or None. May be the last non-blank line or sit above agy's status line (up to AGY_FOOT_MAX lines)."""
     n = len(lines)
     while n and not lines[n - 1].strip():
         n -= 1
@@ -798,23 +790,9 @@ def agy_menu_in(screen):
     return m if m and m["options"] and m["options"][-1]["n"] == int(OPT_RE.match(lines[above]).group(2)) else None
 
 
-def claude_nav_menu_in(screen):
-    """An interactive picker Claude Code draws while herdr still reports the pane as idle (e.g. first-run theme/onboarding
-    or /theme). Requires Claude's arrow-navigation footer on the last non-blank line so idle prompts and ordinary scrollback
-    never match. Shown as blocked for a person to tap and confirm; NEVER returned as a trust dialog and NEVER auto-answered."""
-    lines = screen.rstrip().split("\n")[-40:]
-    if not lines or not NAV_FOOT_RE.search(lines[-1]):
-        return None
-    chunk = "\n".join(lines)
-    m = _parse_numbered_menu(chunk)
-    if m and m.get("options"):
-        return m
-    return parse_bare_nav_menu(chunk)
-
-
 def idle_menu(host, a, fresh=False):
-    """What an agent herdr calls idle or done is really waiting on, read off its screen: ("trust", menu) for a folder-trust dialog
-    (Claude Code or Antigravity), ("ask", menu) for a menu of Antigravity's or an interactive Claude nav picker, else None."""
+    """What an agent herdr calls idle or done is really waiting on, read off its screen: ("trust", menu) for an Antigravity
+    folder-trust dialog, ("ask", menu) for a menu of Antigravity's or Codex's, else None."""
     if host.get("kind") == "tmux":
         return None
     codex = a.get("agent") == "codex"
@@ -836,8 +814,6 @@ def idle_menu(host, a, fresh=False):
             am = None
         elif a.get("agent") == "agy":
             am = agy_menu_in(scr)
-        elif a.get("agent") == "claude":
-            am = claude_nav_menu_in(scr)
         else:
             am = None
         got = ("trust", tm) if tm else (("ask", am) if am else None)
@@ -849,7 +825,7 @@ def idle_menu(host, a, fresh=False):
 
 
 def trust_dialog(host, a, fresh=False):
-    """The trust dialog's menu when this idle Claude or Antigravity is showing it, else None."""
+    """The trust dialog's menu when this idle Antigravity pane is showing it, else None."""
     got = idle_menu(host, a, fresh)
     return got[1] if got and got[0] == "trust" else None
 
@@ -946,143 +922,6 @@ def save_state(d):
 
 
 STATE = load_state()
-
-
-def transcript_file(agent):
-    """Local Claude only: the path of this session's transcript (every message ever, unlike the ~1000 lines
-    herdr keeps), or None. The session id comes from herdr but only ever picks a file under CLAUDE_HOME/projects."""
-    sess = agent.get("agent_session") or {}
-    sid = sess.get("value")
-    if sess.get("agent") != "claude" or sess.get("kind") != "id" or not sid or not re.fullmatch(r"[0-9A-Za-z._-]+", sid):
-        return None
-    for cwd in (agent.get("cwd"), agent.get("foreground_cwd")):
-        if cwd:
-            p = os.path.join(CLAUDE_HOME, "projects", re.sub(r"[^A-Za-z0-9]", "-", cwd), sid + ".jsonl")
-            if os.path.exists(p):
-                return p
-    hits = glob.glob(os.path.join(CLAUDE_HOME, "projects", "*", sid + ".jsonl"))
-    return hits[0] if hits else None
-
-
-def transcript_mtime(agent):
-    """The session transcript stops being written the moment the agent blocks, so its mtime is a good
-    estimate of WHEN it blocked for a session that was already blocked before we started watching."""
-    p = transcript_file(agent)
-    try:
-        return os.path.getmtime(p) if p else None
-    except OSError:   # the session file went away between the look and the stat
-        return None
-
-
-# --------------------------------------------------------------------------------------------
-# full history: the transcript, read BACKWARDS a page at a time, so a 50 MB session scrolls forever
-# --------------------------------------------------------------------------------------------
-HIST_ENTRIES = 80            # rendered entries per page (a page holds fewer if it hits the scan cap)
-HIST_SCAN = 8 << 20          # most bytes read for one page
-HIST_LINE = 4 << 20          # a single transcript line larger than this is not shown (must stay strictly below HIST_SCAN)
-SKIP_TEXT = ("<system-reminder>", "<command-name>", "<command-message>", "<local-command", "<user-prompt-submit-hook>")
-
-
-def _clip(text, n):
-    text = text.strip("\n")
-    return text if len(text) <= n else text[:n] + f"\n… ({len(text) - n} more characters)"
-
-
-def _tool_line(b):
-    name, inp = b.get("name") or "tool", b.get("input") or {}
-    if not isinstance(inp, dict):
-        inp = {}
-    arg = inp.get("command") or inp.get("file_path") or inp.get("path") or inp.get("pattern") or inp.get("url") \
-        or inp.get("query") or inp.get("description") or inp.get("prompt") or ""
-    if not arg and inp:
-        arg = json.dumps(inp, ensure_ascii=False)
-    return f"{name}({_clip(str(arg), 400)})"
-
-
-def _result_text(b):
-    c = b.get("content")
-    if isinstance(c, str):
-        return c
-    if isinstance(c, list):
-        return "\n".join((x.get("text") or "[image]") if isinstance(x, dict) else str(x) for x in c)
-    return ""
-
-
-def render_line(raw):
-    """One transcript line -> the entries worth reading (message text, tool calls, short tool results)."""
-    try:
-        d = json.loads(raw)
-    except ValueError:
-        return []
-    if not isinstance(d, dict):
-        return []
-    t, ts = d.get("type"), d.get("timestamp")
-    if t == "system":
-        return [{"ts": ts, "r": "divider", "x": "the conversation was compacted here"}] if d.get("subtype") == "compact_boundary" else []
-    if t not in ("user", "assistant") or d.get("isMeta") or d.get("isSidechain"):
-        return []
-    c = (d.get("message") or {}).get("content")
-    blocks = [{"type": "text", "text": c}] if isinstance(c, str) else [b for b in c if isinstance(b, dict)] if isinstance(c, list) else []
-    out = []
-    for b in blocks:
-        bt = b.get("type")
-        if bt == "text":
-            txt = b.get("text") or ""
-            if not txt.strip() or (t == "user" and txt.lstrip().startswith(SKIP_TEXT)):
-                continue
-            out.append({"ts": ts, "r": "user" if t == "user" else "assistant", "x": _clip(txt, 12000)})
-        elif bt == "tool_use":
-            out.append({"ts": ts, "r": "tool", "x": _tool_line(b)})
-        elif bt == "tool_result":
-            out.append({"ts": ts, "r": "result", "x": _clip(_result_text(b), 700), "err": bool(b.get("is_error"))})
-        elif bt == "image":
-            out.append({"ts": ts, "r": "result", "x": "[image]"})
-    return out
-
-
-def history_page(path, before):
-    """The page of transcript that ENDS at byte offset `before` (None = the end of the file).
-    Returns (entries oldest-first, offset to ask for next or None at the start of the file, file size, note)."""
-    size = os.path.getsize(path)
-    end = size if before is None else max(0, min(int(before), size))
-    pos, scanned, carry = end, 0, b""
-    got, oldest, note = [], end, None
-    with open(path, "rb") as f:
-        while pos > 0 and len(got) < HIST_ENTRIES and scanned < HIST_SCAN:
-            step = min(256 * 1024, pos)
-            pos -= step
-            f.seek(pos)
-            chunk = f.read(step) + carry
-            scanned += step
-            parts = chunk.split(b"\n")
-            if pos > 0:                      # the first piece is the tail of a line that began earlier
-                carry, parts, off = parts[0], parts[1:], pos + len(parts[0]) + 1
-                if len(carry) > HIST_LINE:
-                    # Still inside a line too long to show. `pos` is the earliest byte read and lies before where this page
-                    # began, so the next page walks further back. Offset 0 would tell the phone the session starts here and
-                    # hide every message older than this line.
-                    note, oldest, carry = "an entry too large to show was skipped here", pos, b""
-                    break
-            else:
-                carry, off = b"", 0
-            starts = []
-            for part in parts:
-                starts.append(off)
-                off += len(part) + 1
-            stop = False
-            for part, st in zip(reversed(parts), reversed(starts)):
-                if part.strip():
-                    got.extend(reversed(render_line(part)))   # newest-first while scanning
-                oldest = st
-                if len(got) >= HIST_ENTRIES:
-                    stop = True
-                    break
-            if stop:
-                break
-        if not got and oldest == end and pos < end:   # scanned to HIST_SCAN inside a single giant line: advance past it
-            note, oldest = note or "an entry too large to show was skipped here", pos
-    got.reverse()
-    return got, (oldest if oldest > 0 else None), size, note
 
 
 def _blocked_fp(a):
@@ -1186,10 +1025,6 @@ def note_seen(host, agents, now, ws=None, published=None):
                 changed = True
                 continue
         t, basis = now, "observed" if exact_ok else "first-look"
-        if not exact_ok and host["kind"] == "local":
-            mt = transcript_mtime(a)
-            if mt and mt < now:
-                t, basis = mt, "transcript"
         label = (ws or {}).get(a.get("workspace_id")) or os.path.basename((a.get("cwd") or a.get("foreground_cwd") or "").rstrip("/")) or pid
         ent = {"t": t, "exact": exact_ok, "basis": basis, "label": label, "pub": is_pub}
         if fp is not None:
@@ -1213,7 +1048,6 @@ def note_seen(host, agents, now, ws=None, published=None):
         LAST_STATUS.pop(lp, None)
     for wk in [k for k in WORKING if k.startswith(hid + "|") and k not in live_w]:
         del WORKING[wk]
-        QUIET_TOLD.discard(wk)
     hs["last_ok"] = now
     if changed or prev_ok is None or now - prev_ok > 60:
         try:
@@ -1222,22 +1056,16 @@ def note_seen(host, agents, now, ws=None, published=None):
             print(f"shepr: cannot persist state: {e}", file=sys.stderr)
 
 
-# ---- the watch: what agents are doing, on top of whether they wait. See watch.py for the reading of Claude Code's session files.
-WATCH_ON = os.environ.get("SHEPR_WATCH", "1") != "0"
-WATCH_EVERY_S = max(5.0, float(os.environ.get("SHEPR_WATCH_S", "60")))
-QUIET_S = max(60.0, float(os.environ.get("SHEPR_QUIET_MIN", "15")) * 60)   # a working agent that has written nothing for this long is "quiet"
+# ---- fleet activity log and fleet-stop detection.
+QUIET_S = max(60.0, float(os.environ.get("SHEPR_QUIET_MIN", "15")) * 60)
 FLEET_STOP_S = 45.0              # nothing working for this long, with something waiting, is "everything has stopped"
-WATCH_FIXTURE = os.environ.get("SHEPR_WATCH_FIXTURE")   # tests only: {"burn": {...}, "risks": [...]} returned as it is
-WATCH = shepr_watch.Watch(CLAUDE_HOME)
 BOOT_T = time.time()
 WORKING = {}        # "host|pane|seq" -> {"t", "exact"}: when Shepr saw that turn begin
-QUIET_TOLD = set()  # working keys already reported as quiet, so one silence is one notice
-SID_AGENT = {}      # Claude session id -> {"host", "pane", "label"} for sessions that are open in herdr right now
 FLEET = {"had_work": False, "stopped_at": None, "told": False}
-RISK_SEEN = set()   # tool-use ids of risky commands already written to the activity log
 EVENT_KEEP_DAYS = 7
 EVENT_MAX_BYTES = 2 << 20
 _EVENT_LOCK = threading.Lock()
+_LAST_EVENT_PRUNE = 0.0
 
 
 def log_event(ev, host=None, pane=None, label=None, t=None, **more):
@@ -1285,10 +1113,9 @@ def read_events(since, limit=2000):
 
 
 def prune_events():
-    """Once at start: drop what is older than EVENT_KEEP_DAYS, and remember which risky commands were already logged."""
+    """Drop activity entries older than EVENT_KEEP_DAYS."""
     with _EVENT_LOCK:
         keep = read_events(time.time() - EVENT_KEEP_DAYS * 86400, limit=20000)
-        RISK_SEEN.update(e["id"] for e in keep if e.get("ev") == "risk" and isinstance(e.get("id"), str))
         try:
             with open(state_path("events.jsonl"), "rb") as f:
                 before = sum(1 for _ in f)
@@ -1300,62 +1127,6 @@ def prune_events():
                 for e in keep:
                     f.write(json.dumps(e, ensure_ascii=False) + "\n")
             os.replace(state_path("events.jsonl.tmp"), state_path("events.jsonl"))
-
-
-def session_written(agent):
-    """Local Claude only: when this session, or one of its helpers, last wrote to its session file. None when there is no file."""
-    p = transcript_file(agent)
-    if not p:
-        return None
-    try:
-        t = os.path.getmtime(p)
-        sub = os.path.join(p[:-len(".jsonl")], "subagents")
-        if os.path.isdir(sub):
-            for e in os.scandir(sub):
-                if e.name.endswith(".jsonl"):
-                    t = max(t, e.stat().st_mtime)
-        return t
-    except OSError:
-        return None
-
-
-def watch_local(host, agents, ws, now, published=None):
-    """For a host that is this machine: which Claude session each open terminal holds, when each working one last wrote, and
-    which have gone quiet. Called under LOCK from the poll. Only published main panes emit quiet pushes so collapsed
-    sub-agents never spam notifications or deep-link to a hidden pane."""
-    hid = host["id"]
-    pub_ids = None if published is None else {a["pane_id"] for a in published}
-    pub_by_ws = {}
-    for p in (published if published is not None else agents):
-        wid = p.get("workspace_id") or (p["pane_id"].split(":", 1)[0] if ":" in p["pane_id"] else "")
-        if wid:
-            pub_by_ws[wid] = p["pane_id"]
-    for sid in [k for k, v in SID_AGENT.items() if v["host"] == hid]:
-        del SID_AGENT[sid]
-    for a in agents:
-        sess = a.get("agent_session") or {}
-        wid = a.get("workspace_id") or (a["pane_id"].split(":", 1)[0] if ":" in a["pane_id"] else "")
-        label = (ws or {}).get(a.get("workspace_id")) or os.path.basename((a.get("cwd") or "").rstrip("/")) or a["pane_id"]
-        if sess.get("agent") == "claude" and sess.get("kind") == "id" and isinstance(sess.get("value"), str):
-            mapped_pane = a["pane_id"] if (pub_ids is None or a["pane_id"] in pub_ids) else (pub_by_ws.get(wid) or a["pane_id"])
-            SID_AGENT[sess["value"]] = {"host": hid, "pane": mapped_pane, "label": label, "status": a["agent_status"]}
-        if a["agent_status"] != "working":
-            continue
-        wrote = session_written(a)
-        a["_active"] = wrote
-        if pub_ids is not None and a["pane_id"] not in pub_ids:
-            continue
-        wk = f"{hid}|{a['pane_id']}|{a.get('state_change_seq')}"
-        began = WORKING.get(wk) or {"t": now, "exact": False}
-        if wrote is None:
-            continue
-        quiet = now - max(wrote, began["t"] if began["exact"] else wrote)
-        if quiet >= QUIET_S and wk not in QUIET_TOLD:
-            QUIET_TOLD.add(wk)
-            log_event("quiet", hid, a["pane_id"], label, mins=int(quiet // 60))
-            PUSH_EVENTS.append("quiet")
-        elif quiet < QUIET_S / 2:
-            QUIET_TOLD.discard(wk)   # it wrote again: a later silence is news again
 
 
 def fleet_watch(agents, hosts, now):
@@ -1377,64 +1148,6 @@ def fleet_watch(agents, hosts, now):
             FLEET["told"] = True
             log_event("stopped", blocked=blocked, done=done)
             PUSH_EVENTS.append("stopped")
-
-
-def watch_risks():
-    """The risky commands the watch has seen (or the test fixture's), newest first."""
-    if WATCH_FIXTURE:
-        return [r for r in (_watch_fixture().get("risks") or []) if isinstance(r, dict)]
-    return WATCH.risks(limit=shepr_watch.CMD_KEEP)
-
-
-def _watch_fixture():
-    try:
-        with open(WATCH_FIXTURE) as fh:
-            d = json.load(fh)
-        return d if isinstance(d, dict) else {}
-    except (OSError, ValueError):
-        return {}
-
-
-def note_risks():
-    """Write each newly seen risky command to the activity log once. One that ran after this server started, and only in the
-    last few minutes, also counts as news for a phone that asked to be told (a danger, never a mere note)."""
-    now = time.time()
-    with LOCK:
-        for r in reversed(watch_risks()):   # oldest first, so the log stays in time order
-            rid = r.get("id") or f"{r.get('sid')}@{r.get('t')}"
-            if rid in RISK_SEEN:
-                continue
-            RISK_SEEN.add(rid)
-            ag = SID_AGENT.get(r.get("sid")) or {}
-            label = ag.get("label") or os.path.basename(str(r.get("cwd") or "").rstrip("/")) or str(r.get("sid") or "")[:8]
-            log_event("risk", ag.get("host") or LOCAL, ag.get("pane"), label, t=r.get("t"), level=r.get("level"), what=r.get("what"),
-                      cmd=str(r.get("cmd") or "")[:240], id=rid, helper=bool(r.get("sub")) or None)
-            if r.get("level") == "danger" and (r.get("t") or 0) > max(BOOT_T, now - 600):
-                PUSH_EVENTS.append("risk")
-        pending = bool(PUSH_EVENTS)
-    if pending:
-        _publish()   # hands the events to the push dispatcher
-
-
-def watch_loop():
-    time.sleep(5)   # the first poll goes first
-    first, pruned = True, time.time()
-    while True:
-        try:
-            t0 = time.time()
-            if t0 - pruned > 86400:   # a server that runs for months must not let the activity log grow without end
-                pruned = t0
-                prune_events()
-            if not WATCH_FIXTURE:
-                WATCH.refresh()
-            note_risks()
-            if first:   # one journal line, so a watch that is alive is visibly alive (and how much the first pass cost)
-                first = False
-                print(f"shepr: watch: {len(WATCH.sess)} Claude sessions written in the last {int(shepr_watch.KEEP_S // 3600)} h, {len(WATCH.msgs)} replies, "
-                      f"{len(WATCH.cmds)} risky commands; the first pass took {time.time() - t0:.1f} s", file=sys.stderr, flush=True)
-        except Exception as e:   # the watch must never take the server with it
-            print(f"shepr: watch pass failed: {e!r}", file=sys.stderr, flush=True)
-        time.sleep(WATCH_EVERY_S)
 
 
 def poll_host(host):
@@ -1895,8 +1608,6 @@ def _poll_host(host):
                 a["_auto_trusted"] = True
     with LOCK:
         note_seen(host, all_agents, now, ws, published=agents)
-        if host["kind"] == "local":
-            watch_local(host, all_agents, ws, now, published=agents)
     _prune_runtime_caches(now)
     return host, agents, ws, None
 
@@ -2014,14 +1725,18 @@ def shape_agent(host, a, ws):
         "workspace": ws.get(wid) or wid,
         "wlabel": ws.get(wid) or "",   # the name Fred gave the herdr workspace: what the phone calls the session
         "session": sess[:8], "focused": bool(a.get("focused")), "ask": a.get("_ask"),
-        "active_at": a.get("_active"),   # a working local Claude session: when it last wrote anything (None: not known)
     }
 
 
 def poller():
+    global _LAST_EVENT_PRUNE
+    _LAST_EVENT_PRUNE = time.time()
     while True:
         try:
             poll_all()
+            if time.time() - _LAST_EVENT_PRUNE > 86400:
+                _LAST_EVENT_PRUNE = time.time()
+                prune_events()
         except Exception as e:  # never let the loop die; the age field tells the phone it is stale
             print(f"shepr: poll failed: {e!r}", file=sys.stderr)
         time.sleep(POLL_S)
@@ -2076,11 +1791,6 @@ def build_queue():
         hosts = [dict(h) for h in SNAP["hosts"]]
         ts, polls = SNAP["ts"], SNAP["polls"]
         worked_map = dict(STATE.get("worked") or {})
-        risk_by = {}
-        for r in (watch_risks() if WATCH_ON else []):   # newest first: the first one seen for a session is its latest
-            ag = SID_AGENT.get(r.get("sid"))
-            if ag and now - (r.get("t") or 0) <= 3600:
-                risk_by.setdefault((ag["host"], ag["pane"]), {"level": r.get("level"), "what": r.get("what"), "t": r.get("t")})
         for h in hosts:
             info = HOST_WS_CACHE.get(h["id"], NO_WORKSPACES)
             for list_key in ("asleep_vips", "asleep_projects"):
@@ -2123,9 +1833,6 @@ def build_queue():
             wt = worked_map.get(f"{a['host']}|{wid}") if wid else None
             if wt:
                 a["worked_at"] = wt
-            if (a["host"], a["pane"]) in risk_by:
-                a["risk"] = risk_by[(a["host"], a["pane"])]
-            a.pop("active_at", None)
         real_agents = [a for a in agents if not a.get("readonly")]
         fleet = {"working": sum(1 for a in real_agents if a["status"] == "working"), "blocked": sum(1 for a in real_agents if a["status"] == "blocked"),
                  "done": sum(1 for a in real_agents if a["status"] == "done"), "stopped_at": FLEET["stopped_at"] if FLEET["had_work"] else None}
@@ -2136,20 +1843,20 @@ def build_queue():
     return {"now": now, "age_s": int(now - ts) if ts else None, "polls": polls, "hosts": hosts,
             "agents": agents, "boss_active": sorted(boss_repos), "writes": not READONLY, "viewer": None, "poll_s": POLL_S,
             "build": shell_build(), "server_build": BOOT_BUILD,
-            "fleet": fleet, "quiet_min": int(QUIET_S // 60), "watch": WATCH_ON}
+            "fleet": fleet, "quiet_min": int(QUIET_S // 60)}
 
 
 # --------------------------------------------------------------------------------------------
 # reading a dialog, and planning a send
 # --------------------------------------------------------------------------------------------
-BARE_OPT_RE = re.compile(r"^(\s*)((?:❯|>)\s+)?(\S.*?)\s*$")   # Claude draws its cursor as ❯, agy as >
-BARE_NAV_OPT_RE = re.compile(r"^(\s*)((?:❯|>)\s+)?(?:([✔✓])\s+)?(\S.*?)\s*$")   # cursor + optional current-selection check (e.g. " ❯ ✔ Dark mode")
+BARE_OPT_RE = re.compile(r"^(\s*)((?:❯|>)\s+)?(\S.*?)\s*$")   # cursor prefix (❯ or >) followed by option text
+BARE_NAV_OPT_RE = re.compile(r"^(\s*)((?:❯|>)\s+)?(?:([✔✓])\s+)?(\S.*?)\s*$")   # cursor + optional current-selection check (e.g. " > ✔ Dark mode")
 _NAV_RULE_CHARS = set("─━═╌┄┈╭╮╰╯-_ .·")
 
 
 def parse_bare_nav_menu(text):
     """An unnumbered interactive picker with an explicit arrow-navigation footer on the last non-blank line
-    (e.g. Claude Code's onboarding /theme picker: ' ❯ ✔ Dark mode' / '     Light mode' / ... /
+    (e.g. an onboarding /theme picker: ' > ✔ Dark mode' / '   Light mode' / ... /
     ' ↑/↓ to navigate · enter to continue'). Allows a preview box between options and footer.
     Never used for auto-trust; always requires a person to tap and confirm."""
     lines = text.rstrip().split("\n")[-40:]
@@ -2202,12 +1909,12 @@ def parse_bare_nav_menu(text):
 
 
 def parse_bare_trust_menu(text):
-    """Claude Code's folder-trust dialog draws its two options WITHOUT numbers ("❯ No, exit" / "  Yes, I trust this folder";
-    seen on Fred's screen 2026-11-21, which v52 missed because parse_menu only reads numbered rows). Read only when the screen is that
-    dialog (its wording AND its key hint at the bottom), so an idle Claude's empty "❯" input line can never pass for a menu. The rows
-    are the cursor row plus the unbroken lines beside it whose text starts in the same column; each gets a number 1..k for the phone."""
+    """A folder-trust dialog that draws its two options WITHOUT numbers ("> Yes, I trust this folder" / "  No, exit").
+    Read only when the screen is that dialog (its wording AND its key hint at the bottom), so an idle prompt line can
+    never pass for a menu. The rows are the cursor row plus the unbroken lines beside it whose text starts in the same
+    column; each gets a number 1..k for the phone."""
     lines = text.split("\n")[-22:]
-    f = _trust_foot(lines)   # the key hint at the bottom (Claude: the last line; agy: right above its status line): a live dialog
+    f = _trust_foot(lines)   # the key hint at the bottom (agy: right above its status line): a live dialog
     if f is None or not TRUST_RE.search("\n".join(lines[:f + 1])):
         return None
     lines = lines[:f]   # the hint, and agy's status line under it, are never options
@@ -2313,7 +2020,7 @@ def parse_menu(text):
 
 
 def _parse_numbered_menu(text):
-    """Find the live menu at the bottom of a pane, e.g. Claude Code's AskUserQuestion or a permission dialog.
+    """Find the live menu at the bottom of a pane, e.g. an interactive question or a permission dialog.
     Single choice: {"current": n, "options": [{"n","label","approves"}]}.
     Multi-select adds "multi": True, a "checked" flag on each toggle, and "action": the Submit / Next row. In that
     layout the cursor can sit on the unnumbered action row, which is why "idx" (position among everything the
@@ -2421,8 +2128,6 @@ def pane_view(host, pane, n):
             am = None
         elif a.get("agent") == "agy":
             am = agy_menu_in(got)
-        elif a.get("agent") == "claude":
-            am = claude_nav_menu_in(got)
         else:
             am = None
         hit = ("trust", tm) if tm else (("ask", am) if am else None)
@@ -2436,7 +2141,7 @@ def pane_view(host, pane, n):
                 a["_trust"] = True
             a["_ask"] = {"q": m.get("question"), "n": len(m["options"]), "menu": True, **({"multi": True} if m.get("multi") else {})}
             menu = m
-    text, queued = clean_tail("\n".join(got.split("\n")[-n:]))
+    text = clean_tail("\n".join(got.split("\n")[-n:]))
     if blocked and menu is None:
         menu = parse_menu(got)
     if menu:
@@ -2453,7 +2158,7 @@ def pane_view(host, pane, n):
         wt = STATE.get("worked", {}).get(f"{host['id']}|{wid}") if wid else None
         if wt:
             shaped["worked_at"] = wt
-    return {"text": text, "queued": queued, "lines": n, "menu": menu, "agent": shaped, "at": now}
+    return {"text": text, "lines": n, "menu": menu, "agent": shaped, "at": now}
 
 
 def human_keys(keys):
@@ -2527,10 +2232,6 @@ def need_write_host(hid):
     return h
 
 
-CLAUDE_MODELS = ("fable", "opus", "sonnet", "haiku")
-CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
-
-
 def _typed_text(text):
     """Your own words for a "Type something" row: one line, no control characters (a newline would submit early, a tab would move)."""
     if text is None or (isinstance(text, str) and not text.strip()):
@@ -2558,7 +2259,7 @@ def build_plan(body):
     if body.get("kind") == "open_folder":
         return plan_open_folder(body)
     kind = body.get("kind")
-    if kind not in ("text", "keys", "choose", "multi", "model", "effort", "sendnow"):
+    if kind not in ("text", "keys", "choose", "multi"):
         raise HerdrError("bad_kind", f"this host's Shepr does not know the action {str(kind)[:30]!r}. It is older than the app on your "
                                      "phone: restart Shepr on the host so the two match.")
     host = need_write_host(str(body.get("host", "")))
@@ -2568,10 +2269,9 @@ def build_plan(body):
     a = get_agent(host, pane)
     status = a["agent_status"]
     steps, lines, approves = [], [], False
-    risky = None        # a permission dialog whose command the watch would flag
+    risky = None        # a permission dialog whose command the risk scanner would flag
     bare_text = False   # words typed at a blocked pane that was not a numbered menu
     keys_menu, menu_fp, dialog_fp, expect_cur = False, None, None, None
-    queued_line = False
 
     menu = None
     if kind == "text":
@@ -2624,28 +2324,7 @@ def build_plan(body):
             steps = [{"op": "prompt", "text": text}]
             lines = [("Sends as a prompt", text)]
             if status == "working":
-                lines.append(("Note", "the agent is working right now; Claude queues this until it is free"))
-    elif kind == "sendnow":
-        # Claude Code shows "ctrl+enter to send now" under a message that is queued behind running work. This is the one ctrl chord the phone
-        # may send, and only while that line is on screen, so it can never land as a stray keystroke.
-        if a.get("agent") != "claude":
-            raise HerdrError("not_claude", "send now only works for Claude Code sessions")
-        if not QUEUED_RE.search(read_tail(host, pane, 60)):
-            raise HerdrError("nothing_queued", "no message is waiting in the queue of that session right now")
-        steps = [{"op": "keys", "keys": ["ctrl+enter"]}]
-        lines = [("Presses", "Ctrl+Enter"), ("Does", "Claude Code sends your queued message now instead of waiting for the current work to end")]
-        queued_line = True
-    elif kind in ("model", "effort"):
-        # Claude Code takes /model <name> and /effort <level> as plain arguments (verified on 2.1.293): no menu, no model call.
-        if a.get("agent") != "claude":
-            raise HerdrError("not_claude", f"changing the {kind} from here only works for Claude Code sessions")
-        if status not in ("idle", "done"):
-            raise HerdrError("not_idle", f"change the {kind} while the agent is waiting for its next prompt, not while it is {status}")
-        value = body.get("value")
-        if value not in (CLAUDE_MODELS if kind == "model" else CLAUDE_EFFORTS):
-            raise HerdrError("bad_value", f"{str(value)[:20]!r} is not a {kind} Shepr offers")
-        steps = [{"op": "prompt", "text": f"/{kind} {value}"}]
-        lines = [("Sends", f"/{kind} {value}"), ("Note", f"changes this session's {kind}; Claude Code also makes it the default for new sessions")]
+                lines.append(("Note", "the agent is working right now; it queues this until it is free"))
     elif kind == "keys":
         keys = body.get("keys")
         if not isinstance(keys, list) or not 1 <= len(keys) <= 8:
@@ -2743,7 +2422,7 @@ def build_plan(body):
         if not flip and not advance and not text:
             raise HerdrError("nothing", "that is already how it looks on screen")
         # A digit toggles that option in place and leaves the cursor where it was, so the ticks need no navigation.
-        # Each digit is its own keypress with a pause after it: sent together, Claude reads "13" as pasted text and ticks nothing.
+        # Each digit is its own keypress with a pause after it: sent together, the terminal reads "13" as pasted text and ticks nothing.
         keys, steps, cur = [str(n) for n in flip], [], menu["cur_idx"]
         act = menu["action"]
         if free_o and flip and cur == free_o["idx"]:   # digits typed while the cursor is on the text row would land in the text
@@ -2808,8 +2487,6 @@ def build_plan(body):
         plan["snap"]["bare"] = True
     if keys_menu:
         plan["snap"]["menu_at"] = menu_fp
-    if queued_line:
-        plan["snap"]["queued"] = True
     with LOCK:
         for k in [k for k, p in PLANS.items() if p["expires"] < time.time()]:
             del PLANS[k]
@@ -2823,7 +2500,7 @@ def build_plan(body):
     }
 
 
-AWAIT_CLEAR_S = float(os.environ.get("SHEPR_AWAIT_CLEAR_S", "20"))   # how long to wait for a question to close after Esc. Claude Code takes a few seconds to take the Esc in before its state leaves "blocked": 5 was too short (2026-11-04)
+AWAIT_CLEAR_S = float(os.environ.get("SHEPR_AWAIT_CLEAR_S", "20"))   # how long to wait for a question to close after Esc before timing out
 
 
 def run_step(host, pane, step):
@@ -2954,9 +2631,6 @@ def _commit_pane_plan(host, plan):
         tail_now = _tail80()
         if _menu_fp(parse_menu(tail_now), tail_now) != snap["menu_at"]:
             raise HerdrError("moved_on", "the question on screen is not the one these keys were for, so nothing was sent")
-    # Send now is allowed only while "ctrl+enter to send now" is on screen. That line can go without the state counter moving.
-    if snap.get("queued") and not QUEUED_RE.search(read_tail(host, plan["pane"], 60)):
-        raise HerdrError("moved_on", "the queued message is no longer on screen, so Ctrl+Enter was not sent")
     done = []
     steps = plan["steps"]
     for i, step in enumerate(steps):
@@ -3720,12 +3394,11 @@ def hosts_view():
 # --------------------------------------------------------------------------------------------
 BUILTIN_CMDS = [("clear", "Clear the conversation"), ("compact", "Summarise the conversation to free context"),
                 ("context", "Show what is using the context window"), ("cost", "Show token use and cost"),
-                ("model", "Switch model"), ("effort", "Set the thinking effort"), ("resume", "Resume an earlier session"),
+                ("model", "Switch model"), ("plan", "Plan before making changes"), ("resume", "Resume an earlier session"),
                 ("rename", "Rename this session"), ("memory", "Edit memory files"), ("config", "Open settings"),
                 ("status", "Show account and session status"), ("mcp", "Manage MCP servers"), ("agents", "Manage subagents"),
-                ("permissions", "Manage tool permissions"), ("review", "Review a pull request"), ("init", "Create a CLAUDE.md"),
-                ("help", "Show help"), ("rc", "Remote control"), ("btw", "Ask a side question"),
-                ("exit", "Ends the session"), ("quit", "Ends the session")]
+                ("permissions", "Manage tool permissions"), ("review", "Review a pull request"), ("init", "Initialize project instructions"),
+                ("help", "Show help"), ("exit", "Ends the session"), ("quit", "Ends the session")]
 NEVER_RECENT = {"exit", "quit", "logout", "login"}   # a chip that ends the session is a trap on a phone
 _cmd_cache = {"at": 0.0, "all": []}
 _CMD_LOCK = threading.Lock()
@@ -3771,54 +3444,24 @@ def scan_commands():
     def add(name, desc, kind):
         if name and re.match(r"^[A-Za-z][\w:.-]*$", name) and name not in found:
             found[name] = {"name": name, "desc": one_line(desc), "kind": kind}
-    for p in sorted(glob.glob(os.path.join(CLAUDE_HOME, "skills", "*", "SKILL.md"))):
-        fm = read_frontmatter(p)
-        add(fm.get("name") or os.path.basename(os.path.dirname(p)), fm.get("description", ""), "skill")
-    for p in sorted(glob.glob(os.path.join(CLAUDE_HOME, "commands", "**", "*.md"), recursive=True)):
-        rel = os.path.relpath(p, os.path.join(CLAUDE_HOME, "commands"))[:-3].replace(os.sep, ":")
-        add(rel, read_frontmatter(p).get("description", ""), "command")
-    # plugins: cache/<marketplace>/<plugin>/<version>/{skills/*/SKILL.md, commands/*.md}; newest version of each plugin
-    base = os.path.join(CLAUDE_HOME, "plugins", "cache")
-    for plug_dir in sorted(glob.glob(os.path.join(base, "*", "*"))):
-        vers = sorted(glob.glob(os.path.join(plug_dir, "*")), key=_safe_mtime)
-        if not vers:
-            continue
-        v, plug = vers[-1], os.path.basename(plug_dir)
-        for p in sorted(glob.glob(os.path.join(v, "skills", "*", "SKILL.md"))):
+    skill_roots = [
+        os.path.expanduser("~/.agents/skills"),
+        os.path.expanduser("~/.gemini/config/skills"),
+        os.path.join(AGY_HOME, "builtin", "skills"),
+        os.path.join(CODEX_HOME, "skills"),
+    ]
+    for root in skill_roots:
+        for p in sorted(glob.glob(os.path.join(root, "*", "SKILL.md"))):
             fm = read_frontmatter(p)
-            add(f"{plug}:{fm.get('name') or os.path.basename(os.path.dirname(p))}", fm.get("description", ""), "plugin")
-        for p in sorted(glob.glob(os.path.join(v, "commands", "*.md"))):
-            add(f"{plug}:{os.path.basename(p)[:-3]}", read_frontmatter(p).get("description", ""), "plugin")
+            add(fm.get("name") or os.path.basename(os.path.dirname(p)), fm.get("description", ""), "skill")
     for n, d in BUILTIN_CMDS:
         add(n, d, "builtin")
     return sorted(found.values(), key=lambda c: c["name"].lower())
 
 
 def recent_commands(limit=6, scan=6000):
-    """The slash commands actually typed lately, newest first, from Claude Code's own prompt history."""
-    names = []
-    try:
-        with open(os.path.join(CLAUDE_HOME, "history.jsonl"), "rb") as f:
-            f.seek(0, os.SEEK_END)
-            size = f.tell()
-            f.seek(max(0, size - 1_500_000))
-            lines = f.read().decode("utf-8", "replace").splitlines()[-scan:]
-    except OSError:
-        return names
-    for line in reversed(lines):
-        try:
-            disp = json.loads(line).get("display") or ""
-        except (ValueError, AttributeError):   # not JSON, or JSON that is not an object
-            continue
-        if not isinstance(disp, str):
-            continue
-        # "/name" then whitespace or end: a path like /home/pi/x never matches
-        m = re.match(r"^/([A-Za-z][\w:.-]*)(?:\s|$)", disp)
-        if m and m.group(1) not in names and m.group(1).lower() not in NEVER_RECENT:
-            names.append(m.group(1))
-            if len(names) >= limit:
-                break
-    return names
+    """Recently typed slash commands (kept client-side in Shepr)."""
+    return []
 
 
 def commands_view(host):
@@ -3916,17 +3559,16 @@ WAKE_GAP_S = 0.5
 
 
 # --------------------------------------------------------------------------------------------
-# waking a PROJECT: a herdr workspace whose terminal has no agent in it. Shepr types `claude --continue` (or a fresh
-# `claude`) into that terminal, but ONLY when the terminal is an idle shell prompt, and only after you confirm.
+# waking a PROJECT: a herdr workspace whose terminal has no agent in it. Shepr starts Antigravity (`agy`) or Codex
+# (`codex`) in that terminal, but ONLY when the terminal is an idle shell prompt, and only after you confirm.
 # --------------------------------------------------------------------------------------------
 SHELLS = {"bash", "zsh", "fish", "sh", "dash"}
-START_CMD = os.environ.get("SHEPR_CLAUDE_CMD", "claude")   # the command typed into the terminal (tests use an echo)
 CODEX_CMD = os.environ.get("SHEPR_CODEX_CMD", "codex")
 CODEX_HOME = os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
 AGY_CMD = os.environ.get("SHEPR_AGY_CMD", "agy")   # Antigravity CLI (herdr's agent name for it is "agy")
 AGY_HOME = os.environ.get("SHEPR_AGY_HOME") or os.path.expanduser("~/.gemini/antigravity-cli")
-AGENTS = {"claude": "Claude", "codex": "Codex", "agy": "Antigravity"}
-AGENT_CHOICES = "claude, codex or agy"
+AGENTS = {"agy": "Antigravity", "codex": "Codex"}
+AGENT_CHOICES = "agy or codex"
 _codex_idx = {"t": 0.0, "map": {}, "cwd_of": {}}
 _agy_idx = {"t": 0.0, "map": {}}
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
@@ -3992,7 +3634,7 @@ def agy_last_active(cwd):
 
 def last_active(agent, cwd):
     """Local only: when the newest conversation of this agent in this folder was last written, or None."""
-    return {"claude": project_last_active, "codex": codex_last_active, "agy": agy_last_active}[agent](cwd)
+    return {"codex": codex_last_active, "agy": agy_last_active}[agent](cwd)
 
 
 def agy_launcher(cwd, mode, local):
@@ -4037,15 +3679,6 @@ def codex_last_active(cwd):
                         continue
             ix["map"], ix["t"] = m, time.time()
         return ix["map"].get(cwd)
-
-
-def project_last_active(cwd):
-    """Local only: when the newest Claude conversation in this directory was last written, or None if it has none."""
-    d = os.path.join(CLAUDE_HOME, "projects", re.sub(r"[^A-Za-z0-9]", "-", cwd or ""))
-    try:
-        return max((e.stat().st_mtime for e in os.scandir(d) if e.name.endswith(".jsonl")), default=None)
-    except OSError:
-        return None
 
 
 def ago(ts):
@@ -4147,7 +3780,7 @@ def plan_start(body):
     mode = body.get("mode")
     if mode not in ("continue", "fresh"):
         raise HerdrError("bad_mode", "mode must be continue or fresh")
-    agent = body.get("agent", "claude")
+    agent = body.get("agent", "agy")
     if agent not in AGENTS:
         raise HerdrError("bad_agent", f"agent must be {AGENT_CHOICES}")
     info, pi = pane_idle_shell(host, pane)
@@ -4158,10 +3791,7 @@ def plan_start(body):
     except (HerdrError, KeyError, TypeError, AttributeError):
         label = None
     label = label or os.path.basename(cwd.rstrip("/")) or pane
-    if agent == "claude":
-        cmd = START_CMD + (" --continue" if mode == "continue" else "")
-        last = project_last_active(cwd) if host["kind"] == "local" else None
-    elif agent == "agy":
+    if agent == "agy":
         cmd, hit = agy_launcher(cwd, mode, host["kind"] == "local")
         last = hit[0] if hit else None
     else:
@@ -4201,11 +3831,11 @@ def commit_start(plan):
 
 
 # --------------------------------------------------------------------------------------------
-# a NEW project: a new herdr workspace (its title-bar name), a folder under ~/Projects, and the start command (SHEPR_NEW_CMD) typed in it
+# a NEW project: a new herdr workspace (its title-bar name), a folder under ~/Projects, and the start command typed in it
 # --------------------------------------------------------------------------------------------
-NEW_CMD = os.environ.get("SHEPR_NEW_CMD", "claude")           # what is typed to start the session; a shell alias of your own works too (set SHEPR_NEW_CMD in the service)
-_NEW_AGENT_RAW = os.environ.get("SHEPR_NEW_AGENT", "claude").strip().lower()
-NEW_AGENT = _NEW_AGENT_RAW if _NEW_AGENT_RAW in AGENTS else "claude"   # default agent for Start new -> New project (claude, codex or agy)
+NEW_CMD = os.environ.get("SHEPR_NEW_CMD", "")                 # optional override for the default agent command (a shell alias works too)
+_NEW_AGENT_RAW = os.environ.get("SHEPR_NEW_AGENT", "agy").strip().lower()
+NEW_AGENT = _NEW_AGENT_RAW if _NEW_AGENT_RAW in AGENTS else "agy"   # default agent for Start new -> New project (agy or codex)
 PROJECTS_DIR = os.environ.get("SHEPR_PROJECTS", "~/Projects")   # where project folders live (tests point it at /tmp)
 DIR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")      # one plain folder name: no slash, no leading dot or dash
 
@@ -4258,11 +3888,8 @@ def plan_new_project(body):
     if not isinstance(agent, str) or agent not in AGENTS:
         raise HerdrError("bad_agent", f"agent must be {AGENT_CHOICES}")
     # The message and the folder are data for the shell: each quoted as ONE word, so quotes, $, backticks and ; in them can never run anything.
-    if agent == "claude":
-        base_cmd = NEW_CMD
-        launch = base_cmd + (f" {shlex.quote(msg)}" if msg else "")
-    elif agent == "agy":
-        base_cmd = AGY_CMD
+    if agent == "agy":
+        base_cmd = NEW_CMD or AGY_CMD
         launch = base_cmd + (f" --prompt-interactive {shlex.quote(msg)}" if msg else "")
     else:
         base_cmd = CODEX_CMD
@@ -4369,7 +3996,7 @@ def folders_view(host):
 
 
 def plan_open_folder(body):
-    """Open a folder that already exists as a new herdr project and start Claude, Codex or Antigravity in it. It never creates the folder, and
+    """Open a folder that already exists as a new herdr project and start Antigravity or Codex in it. It never creates the folder, and
     nothing in it is touched: a folder that is not there is refused, with no mkdir anywhere in the command."""
     host = need_write_host(str(body.get("host", "")))
     if host["kind"] != "local":
@@ -4377,7 +4004,7 @@ def plan_open_folder(body):
     d = body.get("dir")
     if not isinstance(d, str) or not DIR_RE.match(d) or d.endswith("."):
         raise HerdrError("bad_dir", "the folder must be one plain name: letters, digits, dot, dash or underscore, starting with a letter or digit")
-    agent = body.get("agent", "claude")
+    agent = body.get("agent", "agy")
     if agent not in AGENTS:
         raise HerdrError("bad_agent", f"agent must be {AGENT_CHOICES}")
     mode = body.get("mode")
@@ -4397,9 +4024,7 @@ def plan_open_folder(body):
     last = max((t for t in (last_active(agent, real), last_active(agent, os.path.realpath(real))) if t), default=None)
     if mode == "continue" and not last:
         raise HerdrError("nothing_to_resume", f"there is no {who} conversation recorded in that folder to resume. Choose Fresh session.")
-    if agent == "claude":
-        launcher = NEW_CMD + (" --continue" if mode == "continue" else "")
-    elif agent == "agy":
+    if agent == "agy":
         launcher, _hit = agy_launcher(real, mode, True)
     else:
         launcher = CODEX_CMD + (" resume --last" if mode == "continue" else "")
@@ -4415,9 +4040,10 @@ def plan_open_folder(body):
     except (HerdrError, KeyError, TypeError, AttributeError):
         pass
     lines.append(("Then types", cmd))
-    ex = alias_expansion(NEW_CMD) if agent == "claude" else None
+    base_cmd = AGY_CMD if agent == "agy" else CODEX_CMD
+    ex = alias_expansion(base_cmd)
     if ex:
-        lines.append((f"{NEW_CMD} runs", ex))
+        lines.append((f"{base_cmd} runs", ex))
     lines.append(("Note", "makes a new herdr project in the background (it will not take over your screen), then types that command into it."))
     plan = {"nonce": secrets.token_urlsafe(18), "host": host["id"], "pane": "", "kind": "open_folder",
             "steps": [{"op": "new_project", "label": name, "cmd": cmd, "cwd": real}], "expires": time.time() + NONCE_TTL_S}
@@ -4818,11 +4444,11 @@ def prune_waits():
 
 
 # ---- subscription budget: how much of each plan is used, and whether that is ahead of or behind an even spend. Shepr measures it itself
-# (usage.py: Claude Code's own login to Anthropic's usage endpoint, Codex's and Grok's own files, Kimi's endpoint when a key is set), so it works
+# (usage.py: Google via agy, Codex's and Grok's own files, Kimi's endpoint when a key is set), so it works
 # without any other app. SHEPR_USAGE=0 switches it off. SHEPR_USAGE_FIXTURE is for tests only: a view in this same format, returned as it is.
 USAGE_FIXTURE = os.environ.get("SHEPR_USAGE_FIXTURE")
 USAGE_FIXTURE_MAX = 2_000_000
-METER = usage.Meter(STATE_DIR, CLAUDE_HOME)
+METER = usage.Meter(STATE_DIR)
 
 # The Lock Screen Live Activity (the optional native app in ios/). The host builds the status once, here, so the phone and the pushes draw the same thing.
 LIVE = shepr_live.Live(STATE_DIR, ecdsa_sign, LOCAL, valid=lambda: set(devices()), locker=state_lock)
@@ -4886,10 +4512,10 @@ def ledger_view(now=None, agents=None):
 
 
 # --------------------------------------------------------------------------------------------
-# the watch, as the phone sees it: activity (what happened), burn (who used the plan), changes (what a project's git says)
+# fleet activity and git changes, as the phone sees them
 # --------------------------------------------------------------------------------------------
 ACTIVITY_MAX = 300
-SENT_KINDS = {"text", "choose", "multi", "keys", "sendnow", "model", "effort", "wake", "start", "new_project", "open_folder"}
+SENT_KINDS = {"text", "choose", "multi", "keys", "wake", "start", "new_project", "open_folder"}
 
 
 def _sent_text(rec):
@@ -4953,35 +4579,7 @@ def activity_view(since=None, limit=ACTIVITY_MAX, now=None):
             if e.get(k) is not None:
                 row[k] = e[k]
         out.append(row)
-    return {"since": since, "now": now, "items": out, "summary": summary, "total": len(items), "watch": WATCH_ON}
-
-
-BURN_SPANS = {"1h": 3600, "5h": 5 * 3600, "24h": 24 * 3600}
-
-
-def burn_view(span="5h"):
-    """Who has been using the plan: each session's share of this host's token use over the span, by Claude Code's own counts."""
-    if span not in BURN_SPANS:
-        raise HerdrError("bad_request", "span must be 1h, 5h or 24h")
-    if not WATCH_ON:
-        return {"available": False, "reason": "The watch is switched off on this host (SHEPR_WATCH=0).", "rows": [], "span": span}
-    if WATCH_FIXTURE:
-        b = dict(_watch_fixture().get("burn") or {}, ready=True)
-    else:
-        b = WATCH.burn(BURN_SPANS[span])
-    rows = []
-    with LOCK:
-        for r in b.get("rows") or []:
-            ag = SID_AGENT.get(r.get("sid")) or {}
-            row = {k: r.get(k) for k in ("share", "out", "ctx", "think", "replies", "model", "models", "helpers", "last")}
-            row.update(label=ag.get("label") or os.path.basename(str(r.get("cwd") or "").rstrip("/")) or str(r.get("sid") or "")[:8],
-                       title=one_line(str(r.get("title") or ""), 80), host=ag.get("host"), pane=ag.get("pane"), status=ag.get("status"),
-                       open=bool(ag), sid=str(r.get("sid") or "")[:8])
-            rows.append(row)
-    out = {k: b.get(k) for k in ("others", "sessions", "replies", "out", "ctx", "series", "models", "now")}
-    out.update(available=True, ready=bool(b.get("ready")), span=span, span_s=BURN_SPANS[span], rows=rows, host=LOCAL,
-               note="Shares are estimated from Claude Code's own token counts on this host. Sessions on other machines are not counted.")
-    return out
+    return {"since": since, "now": now, "items": out, "summary": summary, "total": len(items)}
 
 
 # ---- changes: what git says about the project a session runs in. Read only: status, log and diff, nothing else, with the
@@ -6313,23 +5911,9 @@ class Handler(SimpleHTTPRequestHandler):
                 if not PANE_RE.match(pane):
                     raise HerdrError("bad_pane", "not a pane id")
                 a = get_agent(host, pane, check_trust=False)
-                tf = transcript_file(a) if host["kind"] == "local" else None
-                if tf:
-                    try:
-                        before = int(q["before"]) if q.get("before") not in (None, "") else None
-                    except ValueError:
-                        raise HerdrError("bad_request", "before must be a number")
-                    try:
-                        entries, nxt, size, note = history_page(tf, before)
-                        return self.json_out(200, {"source": "transcript", "entries": entries, "before": nxt, "size": size,
-                                                   "note": note, "at": time.time()})
-                    except OSError:
-                        pass   # transcript vanished or became unreadable mid-request: fall back to pane tail
-                # No transcript to read (another host, or an agent that is not Claude): the most herdr keeps.
                 text = read_tail(host, pane, 1000, max_bytes=600 * 1024, pane_only=True) if a.get("_pane_only") else read_tail(host, pane, 1000, max_bytes=600 * 1024)
                 return self.json_out(200, {"source": "pane", "text": text, "entries": [], "before": None, "at": time.time(),
-                                           "note": "the full history is only available for Claude sessions on this host; "
-                                                   "showing available scrollback without moving the terminal"})
+                                           "note": "showing available scrollback without moving the terminal"})
             if not post and u.path == "/api/asleep":
                 return self.json_out(200, asleep_view())
             if not post and u.path == "/api/folders":
@@ -6383,8 +5967,6 @@ class Handler(SimpleHTTPRequestHandler):
                 except ValueError:
                     raise HerdrError("bad_request", "limit must be a number")
                 return self.json_out(200, activity_view(q.get("since"), lim))
-            if not post and u.path == "/api/burn":
-                return self.json_out(200, burn_view(q.get("span", "5h")))
             if not post and u.path == "/api/changes":
                 return self.json_out(200, changes_view(need_host(q.get("host", "")), q.get("pane", "")))
             if not post and u.path == "/api/changes/diff":
@@ -7450,8 +7032,6 @@ def main():
     load_push()
     prune_waits()
     prune_events()
-    if WATCH_ON:
-        threading.Thread(target=watch_loop, daemon=True).start()   # reads Claude Code's session files on its own slow clock
     threading.Thread(target=poller, daemon=True).start()
     if AUTOADD and not os.environ.get("SHEPR_LOCAL_ONLY"):
         threading.Thread(target=autoscan_loop, daemon=True).start()

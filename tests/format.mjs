@@ -23,15 +23,15 @@ const SAMPLE = `● I checked the three open PRs and merged the two that were gr
 Do you want to proceed?
 ❯ 1. Yes
   2. Yes, and don't ask again for git commands in /home/pi/Projects/burnbar
-  3. No, and tell Claude what to do differently (esc)
+  3. No, and tell the agent what to do differently (esc)
 ────────────────────────────────────────────────────────────────────────────────────────────────────
 ❯
 ────────────────────────────────────────────────────────────────────────────────────────────────────
-  nixfredOS | LARRY:gus | Fable 5.1 · xhigh | ctx ▪▪▪▪▪▪▪▪▫▫▫▫ 37% 371k/1M | ⏱ 1d | cache 95% 372761 tokens
+  nixfredOS | LARRY:gus | Gemini Pro · xhigh | ctx ▪▪▪▪▪▪▪▪▫▫▫▫ 37% 371k/1M | ⏱ 1d | cache 95% 372761 tokens
   ▸ ~/Projects/burnbar | ⌥ master | +0 −0 | ⛨ hooks 41/41
   currentVersion: 2.1.293
   ◎ 3,938 sessions · 6,086 decisions · 1,305 learnings | ⌕ recalled 19m ago | ✿ 5.9
-  Update available! Run: mise upgrade claude
+  Update available! Run: mise upgrade agy
   ⏳ week 66% · +1% banked ≈1h ahead | ↻Sun | 5h 16%
   /rc
   ATL 22:49 ☁ 68° · tmrw ↑73° ↓60° ☂ 98% | ▣ ollama gemma3 8.8/12G | load 6.75 | 🔇
@@ -51,10 +51,10 @@ await p.evaluate((txt) => {
   document.getElementById('tail').scrollTop = 0;
 }, SAMPLE);
 await p.waitForTimeout(400);
-await p.screenshot({ path: '/tmp/claude-1000/shots/f1-format-top.png' });
+await p.screenshot({ path: '/tmp/shepr-test-shots/f1-format-top.png' });
 await p.evaluate(() => { const t = document.getElementById('tail'); t.scrollTop = t.scrollHeight; });
 await p.waitForTimeout(200);
-await p.screenshot({ path: '/tmp/claude-1000/shots/f2-format-bottom.png' });
+await p.screenshot({ path: '/tmp/shepr-test-shots/f2-format-bottom.png' });
 const vis = () => p.evaluate(() => [...document.querySelectorAll('#tail .chips span')].filter((n) => getComputedStyle(n).display !== 'none' && !n.classList.contains('more')).map((n) => n.textContent));
 const compact = await vis();
 console.log('compact status:', JSON.stringify(compact));
@@ -62,12 +62,12 @@ const stats = await p.evaluate(() => ({ blocks: document.querySelectorAll('#tail
   noHorizontalScroll: document.getElementById('tail').scrollWidth <= document.getElementById('tail').clientWidth + 1 }));
 console.log(JSON.stringify(stats));
 const has = (re) => compact.some((c) => re.test(c));
-await p.screenshot({ path: '/tmp/claude-1000/shots/f3-compact.png' });
+await p.screenshot({ path: '/tmp/shepr-test-shots/f3-compact.png' });
 await p.click('#tail .chips .more'); await p.waitForTimeout(200);
 const all = await vis();
 await p.evaluate(() => { const t = document.getElementById('tail'); t.scrollTop = t.scrollHeight; });
-await p.screenshot({ path: '/tmp/claude-1000/shots/f4-expanded.png' });
-const ok = has(/fable|xhigh/i) && has(/banked/i) && has(/^ctx/i) && compact.length >= 4 && compact.length <= 7 && all.length >= 12 && stats.rules === 1 && stats.noHorizontalScroll;
+await p.screenshot({ path: '/tmp/shepr-test-shots/f4-expanded.png' });
+const ok = has(/gemini|xhigh/i) && has(/banked/i) && has(/^ctx/i) && compact.length >= 4 && compact.length <= 7 && all.length >= 12 && stats.rules === 1 && stats.noHorizontalScroll;
 console.log(ok ? `PASS compact strip (${compact.length} chips: model, context, banked...) expands to all ${all.length}; empty prompt box is one rule; no sideways scroll` : 'FAIL');
 await b.close();
 process.exit(ok ? 0 : 1);

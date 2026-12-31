@@ -10,18 +10,18 @@ extension LiveStatus {
             r: [.init(n: "herder.remote", h: "gus", s: "b", a: n - 742), .init(n: "mastra-demo", h: "gus", s: "b", a: n - 95),
                 .init(n: "mkimage", h: "vic", s: "d", a: n - 300), .init(n: "sigkill", h: "gus", s: "w"), .init(n: "burnbar", h: "vic", s: "w"),
                 .init(n: "bot-office", h: "gus", s: "w")],
-            m: [.init(n: "Claude", l: "5h", p: 63, e: n + 5400), .init(n: "Codex", l: "5h", p: 18, e: n + 9000), .init(n: "Grok", l: "week", p: 4)])
+            m: [.init(n: "Google", l: "5h", p: 63, e: n + 5400), .init(n: "Codex", l: "5h", p: 18, e: n + 9000), .init(n: "Grok", l: "week", p: 4)])
     }
 
     public static var calm: LiveStatus {
-        LiveStatus(t: now, i: 5, z: 3, h: [.init(n: "gus"), .init(n: "vic")], m: [.init(n: "Claude", l: "5h", p: 12)])
+        LiveStatus(t: now, i: 5, z: 3, h: [.init(n: "gus"), .init(n: "vic")], m: [.init(n: "Google", l: "5h", p: 12)])
     }
 
     public static var down: LiveStatus {
         let n = now
         return LiveStatus(t: n, b: 1, w: 1, h: [.init(n: "gus"), .init(n: "vic", o: false)],
             r: [.init(n: "herder.remote", h: "gus", s: "b", a: n - 3700), .init(n: "sigkill", h: "gus", s: "w")],
-            m: [.init(n: "Claude", l: "5h", p: 93, e: n + 600)])
+            m: [.init(n: "Google", l: "5h", p: 93, e: n + 600)])
     }
 
     /// The most the Lock Screen has to hold: eight sessions with long names, three hosts, three meters.
@@ -35,7 +35,7 @@ extension LiveStatus {
                 .init(n: "finished-session-with-a-long-name", h: "gus", s: "d", a: n - 1200),
                 .init(n: "fifth", h: "vic", s: "d", a: n - 60),
                 .init(n: "sixth", h: "gus", s: "w"), .init(n: "seventh", h: "gus", s: "w"), .init(n: "eighth", h: "vic", s: "w")],
-            m: [.init(n: "Claude", l: "5h", p: 97, e: n + 900), .init(n: "Codex", l: "week", p: 71), .init(n: "Kimi", l: "month", p: 33)])
+            m: [.init(n: "Google", l: "5h", p: 97, e: n + 900), .init(n: "Codex", l: "week", p: 71), .init(n: "Kimi", l: "month", p: 33)])
     }
 
     public static var samples: [(name: String, status: LiveStatus)] {

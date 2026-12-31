@@ -34,10 +34,10 @@ def status(home, state, herdr, *flags):
 
 
 AG = [
-    {"pane_id": "w1:p1", "workspace_id": "w1", "agent": "claude", "agent_status": "blocked", "cwd": "/x/alpha", "terminal_title_stripped": "Do you want to proceed?"},
+    {"pane_id": "w1:p1", "workspace_id": "w1", "agent": "agy", "agent_status": "blocked", "cwd": "/x/alpha", "terminal_title_stripped": "Do you want to proceed?"},
     {"pane_id": "w2:p1", "workspace_id": "w2", "agent": "codex", "agent_status": "working", "cwd": "/x/beta", "terminal_title_stripped": ""},
-    {"pane_id": "w3:p1", "workspace_id": "w9", "agent": "claude", "agent_status": "blocked", "cwd": "/x/gamma", "terminal_title_stripped": ""},
-    {"pane_id": "w4:p1", "workspace_id": "w4", "agent": "claude", "agent_status": "idle", "cwd": "/x/delta", "terminal_title_stripped": ""},
+    {"pane_id": "w3:p1", "workspace_id": "w9", "agent": "agy", "agent_status": "blocked", "cwd": "/x/gamma", "terminal_title_stripped": ""},
+    {"pane_id": "w4:p1", "workspace_id": "w4", "agent": "agy", "agent_status": "idle", "cwd": "/x/delta", "terminal_title_stripped": ""},
 ]
 WS = [{"workspace_id": "w1", "label": "alpha-project"}, {"workspace_id": "w2", "label": "beta"}, {"workspace_id": "w4", "label": "delta"}]
 
@@ -160,10 +160,10 @@ with tempfile.TemporaryDirectory() as td:
 
     # 7. status strictly collapses multi-tab herdr workspaces to one main pane per workspace (active main tab stays, sub-tab never steals)
     ag_mt = [
-        {"pane_id": "w1:p1", "workspace_id": "w1", "tab_id": "w1:t1", "agent": "claude", "agent_status": "idle", "cwd": "/x/alpha", "terminal_title_stripped": ""},
-        {"pane_id": "w1:p2", "workspace_id": "w1", "tab_id": "w1:t2", "agent": "claude", "agent_status": "working", "cwd": "/x/alpha", "terminal_title_stripped": ""},
-        {"pane_id": "w2:p1", "workspace_id": "w2", "tab_id": "w2:t1", "agent": "claude", "agent_status": "idle", "cwd": "/x/beta", "terminal_title_stripped": ""},
-        {"pane_id": "w2:p2", "workspace_id": "w2", "tab_id": "w2:t2", "agent": "claude", "agent_status": "blocked", "cwd": "/x/beta", "terminal_title_stripped": "Approve?"},
+        {"pane_id": "w1:p1", "workspace_id": "w1", "tab_id": "w1:t1", "agent": "agy", "agent_status": "idle", "cwd": "/x/alpha", "terminal_title_stripped": ""},
+        {"pane_id": "w1:p2", "workspace_id": "w1", "tab_id": "w1:t2", "agent": "agy", "agent_status": "working", "cwd": "/x/alpha", "terminal_title_stripped": ""},
+        {"pane_id": "w2:p1", "workspace_id": "w2", "tab_id": "w2:t1", "agent": "agy", "agent_status": "idle", "cwd": "/x/beta", "terminal_title_stripped": ""},
+        {"pane_id": "w2:p2", "workspace_id": "w2", "tab_id": "w2:t2", "agent": "agy", "agent_status": "blocked", "cwd": "/x/beta", "terminal_title_stripped": "Approve?"},
     ]
     ws_mt = [
         {"workspace_id": "w1", "label": "alpha", "active_tab_id": "w1:t2"},

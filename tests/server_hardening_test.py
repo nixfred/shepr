@@ -3,7 +3,7 @@ network or the real state directory.  Run: python3 tests/server_hardening_test.p
 import hashlib, importlib.util, json, os, shutil, subprocess, sys, tempfile, threading, time
 here = os.path.dirname(os.path.abspath(__file__))
 os.environ["SHEPR_STATE"] = tempfile.mkdtemp()
-for _k in ("SHEPR_NEW_CMD", "SHEPR_CLAUDE_CMD", "SHEPR_CODEX_CMD", "SHEPR_PROJECTS", "SHEPR_PUSH_ALLOW", "SHEPR_READONLY"): os.environ.pop(_k, None)   # a test pins its own settings, not the shell's
+for _k in ("SHEPR_NEW_CMD", "SHEPR_CODEX_CMD", "SHEPR_AGY_CMD", "SHEPR_PROJECTS", "SHEPR_PUSH_ALLOW", "SHEPR_READONLY"): os.environ.pop(_k, None)   # a test pins its own settings, not the shell's
 os.environ.pop("SHEPR_AWAIT_CLEAR_S", None)   # the default wait is one of the things tested
 os.environ["SHEPR_POLL"] = "15"
 spec = importlib.util.spec_from_file_location("shepr_server", os.path.join(here, "..", "server.py"))
@@ -159,7 +159,7 @@ srv.run_herdr = lambda machine, args, timeout=10, want_json=True: {"result": {"w
 p1 = srv.plan_new_project({"host": "gus", "name": "N", "dir": "d", "message": "it's fine"})
 p2 = srv.plan_new_project({"host": "gus", "name": "N", "dir": "d"})
 c1 = next(l["v"] for l in p1["lines"] if l["k"] == "Then types"); c2 = next(l["v"] for l in p2["lines"] if l["k"] == "Then types")
-check("first message: it is appended to the command, quoted; with none, the command is unchanged", c1.endswith("claude 'it'\"'\"'s fine'") and c2.endswith("&& claude") and any(l["k"] == "First message" for l in p1["lines"]) and not any(l["k"] == "First message" for l in p2["lines"]))
+check("first message: it is appended to the command, quoted; with none, the command is unchanged", c1.endswith("agy --prompt-interactive 'it'\"'\"'s fine'") and c2.endswith("&& agy") and any(l["k"] == "First message" for l in p1["lines"]) and not any(l["k"] == "First message" for l in p2["lines"]))
 for bad in ("two\nlines", "x" * 501, "bell\x07", 5):
     try: srv.plan_new_project({"host": "gus", "name": "N", "dir": "d", "message": bad}); refused = False
     except srv.HerdrError as e: refused = e.code == "bad_message"
@@ -298,9 +298,9 @@ open(fixture, "w").write("{not json")
 check("budget: a corrupt fixture is unavailable, not a crash", srv.budget_view()["available"] is False)
 open(fixture, "w").write("[1, 2, 3]")
 check("budget: a fixture that is not an object is unavailable", srv.budget_view()["available"] is False)
-open(fixture, "w").write(json.dumps({"available": True, "agents": [{"id": "claude", "name": "Claude", "rows": []}], "now": 1}))
+open(fixture, "w").write(json.dumps({"available": True, "agents": [{"id": "google", "name": "Google", "rows": []}], "now": 1}))
 v = srv.budget_view(now=5.0)
-check("budget: a fixture is returned as it is, with the current time put on it", v["available"] is True and v["agents"][0]["id"] == "claude" and v["now"] == 5000)
+check("budget: a fixture is returned as it is, with the current time put on it", v["available"] is True and v["agents"][0]["id"] == "google" and v["now"] == 5000)
 open(fixture, "w").write(" " * (srv.USAGE_FIXTURE_MAX + 10))
 check("budget: an oversized fixture is refused", srv.budget_view()["available"] is False)
 srv.USAGE_FIXTURE = None
@@ -310,37 +310,21 @@ src = open(os.path.join(here, "..", "server.py")).read() + open(os.path.join(her
 check("budget: Shepr reads no Burn Bar or Omarchy file: neither the path nor the variable is in the code", ".local/state/omarchy" not in src and "SHEPR_BURN" not in src and "burnbar/history" not in src)
 
 
-# ---- model and effort: /model <name> and /effort <level>, only to a Claude session waiting for its next prompt
+# ---- removed legacy kinds (model, effort, sendnow) are rejected as bad_kind
 srv.need_host = lambda h: {"id": "gus", "machine": None, "kind": "local", "enabled": True}
-def agent_is(kind, status):
-    srv.get_agent = lambda host, pane: {"agent": kind, "agent_status": status, "state_change_seq": 9, "agent_session": {"value": "s9"}}
 def refused(body):
     try:
         srv.build_plan(dict(body, host="gus", pane="w1:p1")); return None
     except srv.HerdrError as e:
         return e.code
-agent_is("claude", "idle")
-p = srv.build_plan({"kind": "model", "value": "opus", "host": "gus", "pane": "w1:p1"})
-check("model: an idle Claude gets exactly '/model opus' as a prompt, and the sheet says it is saved as the default",
-      srv.PLANS[p["nonce"]]["steps"] == [{"op": "prompt", "text": "/model opus"}] and any("default for new sessions" in l["v"] for l in p["lines"]))
-p = srv.build_plan({"kind": "effort", "value": "xhigh", "host": "gus", "pane": "w1:p1"})
-check("effort: '/effort xhigh'", srv.PLANS[p["nonce"]]["steps"] == [{"op": "prompt", "text": "/effort xhigh"}])
-agent_is("claude", "done")
-check("model: a finished Claude is allowed too", refused({"kind": "model", "value": "haiku"}) is None)
-check("model: values outside the offered lists are refused, including ones that would smuggle in more text",
-      all(refused({"kind": k, "value": v}) == "bad_value" for k, v in [("model", "opus\n/exit"), ("model", "gpt-5"), ("effort", "extreme"), ("effort", None), ("model", ["opus"]), ("effort", "high; rm -rf")]))
-agent_is("claude", "working")
-check("model: not while the agent is working", refused({"kind": "model", "value": "opus"}) == "not_idle")
-agent_is("claude", "blocked")
-check("model: not while it is waiting on a question (that dialog would eat the text)", refused({"kind": "effort", "value": "low"}) == "not_idle")
-agent_is("codex", "idle")
-check("model: only Claude Code sessions", refused({"kind": "model", "value": "opus"}) == "not_claude")
+check("removed kinds (model, effort, sendnow) are refused as bad_kind",
+      all(refused({"kind": k}) == "bad_kind" for k in ("model", "effort", "sendnow")))
 
-# ---- typed words at a numbered question, queued messages, and the hints that do nothing from a phone
+# ---- typed words at a numbered question and the hints that do nothing from a phone
 HERE = os.path.dirname(os.path.abspath(__file__))
 fx = lambda n: open(os.path.join(HERE, n)).read()
 srv.need_host = lambda h: {"id": "gus", "machine": None, "kind": "local", "enabled": True}
-srv.get_agent = lambda host, pane: {"agent": "claude", "agent_status": "blocked", "state_change_seq": 7, "agent_session": {"value": "s1"}}
+srv.get_agent = lambda host, pane: {"agent": "agy", "agent_status": "blocked", "state_change_seq": 7, "agent_session": {"value": "s1"}}
 PLAIN = "Do you want to proceed?\n\u276f 1. Yes\n  2. Yes, and do not ask again\n  3. No\n\nEsc to cancel\n"
 srv.read_tail = lambda host, pane, n, **k: PLAIN
 try:
@@ -356,33 +340,17 @@ check("typing: with a 'Type something' row the words go into that row (arrow to 
 srv.read_tail = lambda host, pane, n, **k: "Some prompt that is not a numbered menu\n> "
 p = srv.build_plan({"kind": "text", "text": "yes", "host": "gus", "pane": "w1:p1"})
 check("typing: a blocked agent that is NOT at a numbered menu still gets the words typed and Enter", [x["op"] for x in srv.PLANS[p["nonce"]]["steps"]] == ["text", "keys"])
-srv.get_agent = lambda host, pane: {"agent": "claude", "agent_status": "working", "state_change_seq": 8, "agent_session": {"value": "s1"}}
-srv.read_tail = lambda host, pane, n, **k: fx("sample-queued.txt")
-p = srv.build_plan({"kind": "sendnow", "host": "gus", "pane": "w1:p1"})
-check("send now: with a message queued it plans exactly Ctrl+Enter", srv.PLANS[p["nonce"]]["steps"] == [{"op": "keys", "keys": ["ctrl+enter"]}])
-srv.read_tail = lambda host, pane, n, **k: "just working\n"
-try:
-    srv.build_plan({"kind": "sendnow", "host": "gus", "pane": "w1:p1"}); code = None
-except srv.HerdrError as e:
-    code = e.code
-check("send now: refused when nothing is queued on screen, so Ctrl+Enter can never land as a stray key", code == "nothing_queued")
 srv.get_agent = lambda host, pane: {"agent": "codex", "agent_status": "working", "state_change_seq": 8, "agent_session": {"value": "s1"}}
-srv.read_tail = lambda host, pane, n, **k: fx("sample-queued.txt")
-try:
-    srv.build_plan({"kind": "sendnow", "host": "gus", "pane": "w1:p1"}); code = None
-except srv.HerdrError as e:
-    code = e.code
-check("send now: only for Claude Code", code == "not_claude")
 for k in ("ctrl+c", "ctrl+enter", "ctrl+d"):
     try:
         srv.build_plan({"kind": "keys", "keys": [k], "host": "gus", "pane": "w1:p1"}); code = None
     except srv.HerdrError as e:
         code = e.code
     check(f"keys: {k} is still not a key the phone may send on its own", code in ("bad_keys",))
-text, queued = srv.clean_tail(fx("sample-queued.txt"))
-check("tail: the queued hint lines and the (ctrl+o to expand) fragment are removed, the queued message itself stays, and queued is reported",
-      queued and "Press up to edit" not in text and "send now" not in text and "ctrl+o" not in text and "QUEUED-SECOND" in text)
-check("tail: ordinary text that merely mentions the shortcut is left alone", srv.clean_tail("press ctrl+enter to send now, he said") == ("press ctrl+enter to send now, he said", False))
+text = srv.clean_tail(fx("sample-queued.txt"))
+check("tail: keyboard hint lines and the (ctrl+o to expand) fragment are removed while message text stays",
+      "Press up to edit" not in text and "send now" not in text and "ctrl+o" not in text and "QUEUED-SECOND" in text)
+check("tail: ordinary text that merely mentions the shortcut is left alone", srv.clean_tail("press ctrl+enter to send now, he said") == "press ctrl+enter to send now, he said")
 
 # ---- hosts: a down machine reports when it was last answering
 srv.machine_profiles = lambda: [{"label": "vic", "id": "p1", "enabled": True, "target": "x"}]
@@ -462,7 +430,7 @@ state["status"] = "working"
 pw = srv.build_plan({"host": "gus", "pane": "w1:p1", "kind": "text", "text": "hello", "skip": True})
 check("skip: on an agent that is not blocked the flag does nothing, so Esc can never interrupt its work", [s["op"] for s in srv.PLANS[pw["nonce"]]["steps"]] == ["prompt"])
 state["status"] = "blocked"
-check("skip: the wait for a closing question is 20 seconds by default (Claude took longer than 5 to take an Esc in)", srv.AWAIT_CLEAR_S == 20)
+check("skip: the wait for a closing question is 20 seconds by default (agents can take longer than 5 to take an Esc in)", srv.AWAIT_CLEAR_S == 20)
 srv.AWAIT_CLEAR_S = 0.8
 flip = {"n": 0}
 def closing(host, pane):
@@ -509,7 +477,7 @@ LOCALH = {"id": "gus", "machine": None, "kind": "local", "enabled": True}
 srv.need_host = lambda h: LOCALH
 srv.run_herdr = lambda machine, args, timeout=10, want_json=True: ({"result": {"panes": [{"pane_id": "w1:p1", "foreground_cwd": os.path.join(froot, "busy", "sub"), "cwd": "/x"}]}}
                                                                    if args[:2] == ["pane", "list"] else {"result": {"workspaces": [{"label": "dup"}]}})
-srv.project_last_active = lambda cwd: 2000.0 if cwd.endswith("has-history") else None
+srv.agy_last = lambda cwd: (2000.0, "conv-123") if cwd.endswith("has-history") else None
 srv.codex_last_active = lambda cwd: 1000.0 if cwd.endswith("with-git") else None
 before = sorted(os.listdir(froot))
 fv = srv.folders_view(LOCALH)
@@ -518,7 +486,7 @@ check("folders: only plain folders directly inside the projects folder are liste
 check("folders: one herdr already has a terminal in is left out and counted", "busy" not in fnames and fv["open"] == 1)
 check("folders: newest conversation first, then the rest by name", fnames == ["has-history", "with-git", "linked", "plain"])
 fi = {i["dir"]: i for i in fv["items"]}
-check("folders: each says whether it is a git repo and when Claude or Codex last ran there", fi["with-git"]["git"] is True and fi["plain"]["git"] is False and fi["has-history"]["claude"] == 2000.0 and fi["with-git"]["codex"] == 1000.0 and fi["plain"]["last"] is None)
+check("folders: each says whether it is a git repo and when Antigravity or Codex last ran there", fi["with-git"]["git"] is True and fi["plain"]["git"] is False and fi["has-history"]["agy"] == 2000.0 and fi["with-git"]["codex"] == 1000.0 and fi["plain"]["last"] is None)
 try: srv.folders_view({"id": "vic", "machine": "vic", "kind": "remote"}); remote_code = None
 except srv.HerdrError as e: remote_code = e.code
 check("folders: another machine cannot be listed from here", remote_code == "local_only")
@@ -529,16 +497,16 @@ check("open folder: path tricks and odd names are refused", all(opf(dir=x, mode=
 check("open folder: a folder that is not there is never created, it is refused", opf(dir="nope", mode="fresh") == "no_folder" and not os.path.exists(os.path.join(froot, "nope")))
 check("open folder: a bad mode, agent or name is refused", opf(dir="plain", mode="x") == "bad_mode" and opf(dir="plain", mode="fresh", agent="gpt") == "bad_agent"
       and opf(dir="plain", mode="fresh", name="a\nb") == "bad_name" and opf(dir="plain", mode="fresh", name="x" * 61) == "bad_name")
-check("open folder: resuming where nothing is recorded is refused, for Claude and for Codex", opf(dir="plain", mode="continue") == "nothing_to_resume" and opf(dir="plain", mode="continue", agent="codex") == "nothing_to_resume")
-check("start command: the default is plain claude, so a stranger with no ccc alias works (ccc is the author's own alias)", srv.NEW_CMD == "claude" and srv.CODEX_CMD == "codex")
+check("open folder: resuming where nothing is recorded is refused, for Antigravity and for Codex", opf(dir="plain", mode="continue") == "nothing_to_resume" and opf(dir="plain", mode="continue", agent="codex") == "nothing_to_resume")
+check("start command: the default is plain agy and codex, so a stranger with no custom alias works", srv.NEW_CMD == "" and srv.AGY_CMD == "agy" and srv.CODEX_CMD == "codex")
 _h = tempfile.mkdtemp(); _old_home = os.environ.get("HOME"); os.environ["HOME"] = _h
 try:
-    open(os.path.join(_h, ".bashrc"), "w").write("alias zz='claude --some-flag'\nalias other='ls'\n")
-    check("start command: a shell alias of your own is explained on the confirm sheet, a plain command is not", srv.alias_expansion("zz") == "claude --some-flag" and srv.alias_expansion("claude") is None)
+    open(os.path.join(_h, ".bashrc"), "w").write("alias zz='agy --some-flag'\nalias other='ls'\n")
+    check("start command: a shell alias of your own is explained on the confirm sheet, a plain command is not", srv.alias_expansion("zz") == "agy --some-flag" and srv.alias_expansion("agy") is None)
 finally:
     os.environ["HOME"] = _old_home if _old_home is not None else ""; shutil.rmtree(_h, ignore_errors=True)
-srv.NEW_CMD, srv.CODEX_CMD = "ccc", "codex"
-cases = {("has-history", "continue", "claude"): f"cd {froot}/has-history && ccc --continue", ("plain", "fresh", "claude"): f"cd {froot}/plain && ccc",
+srv.AGY_CMD, srv.CODEX_CMD = "myagy", "codex"
+cases = {("has-history", "continue", "agy"): f"cd {froot}/has-history && myagy --conversation conv-123", ("plain", "fresh", "agy"): f"cd {froot}/plain && myagy",
          ("with-git", "continue", "codex"): f"cd {froot}/with-git && codex resume --last", ("plain", "fresh", "codex"): f"cd {froot}/plain && codex"}
 good = True
 for (d, mode, agent), want in cases.items():
@@ -547,8 +515,8 @@ for (d, mode, agent), want in cases.items():
 check("open folder: the command is cd then the agent, resuming or fresh, never mkdir, and the plan approves nothing", good)
 # the projects folder is data for the shell too: a space or an apostrophe in SHEPR_PROJECTS must neither split the command
 # nor swallow the && after it. Run the real command in a throwaway home and look at where the folder and the agent land.
-_save = (srv.PROJECTS_DIR, srv.NEW_CMD, os.environ.get("HOME"))
-srv.NEW_CMD = "touch STARTED"
+_save = (srv.PROJECTS_DIR, srv.NEW_CMD, srv.AGY_CMD, os.environ.get("HOME"))
+srv.NEW_CMD = ""; srv.AGY_CMD = "touch STARTED"
 def _lands(top, spelled, kind):
     """True when the command made/entered exactly <home>/<top>/proj, started there, and wrote nothing anywhere else."""
     qroot = tempfile.mkdtemp(); home = os.path.join(qroot, "home"); start = os.path.join(qroot, "start"); os.makedirs(home); os.makedirs(start)
@@ -572,9 +540,9 @@ try:
     check("projects path: a plain ~/Projects/name is typed exactly as before", srv.shell_path("~/Projects/alpha") == "~/Projects/alpha" and srv.shell_path("/srv/p/alpha") == "/srv/p/alpha"
           and srv.PLANS[srv.build_plan({"kind": "new_project", "host": "gus", "name": "N", "dir": "alpha"})["nonce"]]["steps"][0]["cmd"] == "mkdir -p ~/Projects/alpha && cd ~/Projects/alpha && touch STARTED")
 finally:
-    srv.PROJECTS_DIR, srv.NEW_CMD = _save[0], _save[1]
-    if _save[2] is None: os.environ.pop("HOME", None)
-    else: os.environ["HOME"] = _save[2]
+    srv.PROJECTS_DIR, srv.NEW_CMD, srv.AGY_CMD = _save[0], _save[1], _save[2]
+    if _save[3] is None: os.environ.pop("HOME", None)
+    else: os.environ["HOME"] = _save[3]
 pl = srv.build_plan({"kind": "open_folder", "host": "gus", "dir": "plain", "mode": "fresh", "name": "dup"})
 lk = {l["k"]: l["v"] for l in pl["lines"]}
 check("open folder: the sheet says the folder exists and nothing will be created, and warns that a herdr project has that name", "exists" in lk["Folder"] and "nothing will be created" in lk["Folder"] and any(l["k"] == "Heads up" for l in pl["lines"]))
@@ -590,14 +558,14 @@ calls.clear()   # planning looks at herdr too; only what the COMMIT does is of i
 srv.commit_plan(pl["nonce"])
 check("open folder: committing makes the herdr project in that folder, then types the command, and the folder itself is untouched",
       calls[0][:4] == ["workspace", "create", "--label", "plain"] and calls[0][calls[0].index("--cwd") + 1] == os.path.join(froot, "plain") and calls[1][:3] == ["pane", "run", "w9:p1"]
-      and calls[1][3] == f"cd {froot}/plain && ccc" and sorted(os.listdir(froot)) == before and os.listdir(os.path.join(froot, "plain")) == [])
+      and calls[1][3] == f"cd {froot}/plain && myagy" and sorted(os.listdir(froot)) == before and os.listdir(os.path.join(froot, "plain")) == [])
 shutil.rmtree(froot)
 
 # ---- words for a blocked pane that is not a menu must not be typed if a numbered question appears first
 bare_screen = {"t": "Some prompt that is not a numbered menu\n> "}
 srv.READONLY = False
 srv.need_host = lambda h: {"id": "gus", "machine": None, "kind": "local", "enabled": True}
-srv.get_agent = lambda host, pane: {"agent": "claude", "agent_status": "blocked", "state_change_seq": 7, "agent_session": {"value": "s1"}, "cwd": "/tmp/x"}
+srv.get_agent = lambda host, pane: {"agent": "agy", "agent_status": "blocked", "state_change_seq": 7, "agent_session": {"value": "s1"}, "cwd": "/tmp/x"}
 srv.read_tail = lambda host, pane, n, **k: bare_screen["t"]
 sent_bare = []
 srv.run_step = lambda host, pane, step: sent_bare.append(dict(step))
@@ -624,7 +592,7 @@ NONMENU = "Some prompt that is not a numbered menu\n> "
 kscreen = {"t": MENU_A}
 srv.READONLY = False
 srv.need_host = lambda h: {"id": "gus", "machine": None, "kind": "local", "enabled": True}
-srv.get_agent = lambda host, pane: {"agent": "claude", "agent_status": "blocked", "state_change_seq": 7, "agent_session": {"value": "s1"}, "cwd": "/tmp/x"}
+srv.get_agent = lambda host, pane: {"agent": "agy", "agent_status": "blocked", "state_change_seq": 7, "agent_session": {"value": "s1"}, "cwd": "/tmp/x"}
 srv.read_tail = lambda host, pane, n, **k: kscreen["t"]
 sent_k = []
 srv.run_step = lambda host, pane, step: sent_k.append(dict(step))
@@ -646,30 +614,6 @@ err = commit_keys(MENU_A, MENU_A, ["1", "enter"])
 check("keys: the same question still receives the keys", err is None and sent_k == [{"op": "keys", "keys": ["1", "enter"]}])
 err = commit_keys(NONMENU, NONMENU, ["enter"])
 check("keys: a blocked pane that stays a non-menu still receives Enter", err is None and sent_k == [{"op": "keys", "keys": ["enter"]}])
-# ---- Send now is Ctrl+Enter only while the queue line is still on screen. The state counter need not move when it goes.
-qscreen = {"t": fx("sample-queued.txt")}
-srv.READONLY = False
-srv.need_host = lambda h: {"id": "gus", "machine": None, "kind": "local", "enabled": True}
-srv.get_agent = lambda host, pane: {"agent": "claude", "agent_status": "working", "state_change_seq": 8, "agent_session": {"value": "s1"}, "cwd": "/tmp/x"}
-srv.read_tail = lambda host, pane, n, **k: qscreen["t"]
-sent_q = []
-srv.run_step = lambda host, pane, step: sent_q.append(dict(step))
-srv.LAST_SENT.clear()
-pq = srv.build_plan({"kind": "sendnow", "host": "gus", "pane": "w1:p1"})
-qscreen["t"] = "still working, the queue line is gone\n"
-try:
-    srv.commit_plan(pq["nonce"]); qerr = None
-except srv.HerdrError as e:
-    qerr = e.code
-check("send now: if the queue line disappears before the commit, Ctrl+Enter is not sent", qerr == "moved_on" and sent_q == [])
-qscreen["t"] = fx("sample-queued.txt")
-sent_q.clear(); srv.LAST_SENT.clear()
-pq = srv.build_plan({"kind": "sendnow", "host": "gus", "pane": "w1:p1"})
-try:
-    srv.commit_plan(pq["nonce"]); qok = None
-except srv.HerdrError as e:
-    qok = e.code
-check("send now: while the queue line is still on screen, Ctrl+Enter is sent", qok is None and sent_q == [{"op": "keys", "keys": ["ctrl+enter"]}])
 # ---- skip waits for the question to close, then must not prompt a different session that now owns the pane
 calls_s = []
 srv.run_herdr = lambda machine, args, timeout=10, want_json=True: calls_s.append(list(args)) or ""
@@ -681,8 +625,8 @@ n_s = {"i": 0}
 def ga_changed(host, pane):
     n_s["i"] += 1
     if n_s["i"] <= 2:
-        return {"agent": "claude", "agent_status": "blocked", "state_change_seq": 9, "agent_session": {"value": "sess-A"}, "cwd": "/tmp/proj"}
-    return {"agent": "claude", "agent_status": "idle", "state_change_seq": 1, "agent_session": {"value": "sess-B"}, "cwd": "/tmp/other"}
+        return {"agent": "agy", "agent_status": "blocked", "state_change_seq": 9, "agent_session": {"value": "sess-A"}, "cwd": "/tmp/proj"}
+    return {"agent": "agy", "agent_status": "idle", "state_change_seq": 1, "agent_session": {"value": "sess-B"}, "cwd": "/tmp/other"}
 srv.get_agent = ga_changed
 srv.LAST_SENT.clear()
 ps = srv.build_plan({"kind": "text", "text": "the words", "skip": True, "host": "gus", "pane": "w1:p1"})
@@ -697,8 +641,8 @@ calls_s.clear()
 def ga_same(host, pane):
     n_s["i"] += 1
     if n_s["i"] <= 2:
-        return {"agent": "claude", "agent_status": "blocked", "state_change_seq": 9, "agent_session": {"value": "sess-A"}, "cwd": "/tmp/proj"}
-    return {"agent": "claude", "agent_status": "idle", "state_change_seq": 10, "agent_session": {"value": "sess-A"}, "cwd": "/tmp/proj"}
+        return {"agent": "agy", "agent_status": "blocked", "state_change_seq": 9, "agent_session": {"value": "sess-A"}, "cwd": "/tmp/proj"}
+    return {"agent": "agy", "agent_status": "idle", "state_change_seq": 10, "agent_session": {"value": "sess-A"}, "cwd": "/tmp/proj"}
 srv.get_agent = ga_same
 srv.LAST_SENT.clear()
 ps = srv.build_plan({"kind": "text", "text": "the words", "skip": True, "host": "gus", "pane": "w1:p1"})
@@ -710,14 +654,14 @@ prompts = [c for c in calls_s if len(c) >= 2 and c[:2] == ["agent", "prompt"]]
 check("skip: the same session, once the question has closed, still gets the words", serr is None and prompts == [["agent", "prompt", "w1:p1", "the words"]])
 # ---- a tapped option (choose) or a set of ticks (multi) must not answer the NEXT question of the same dialog, which keeps
 # herdr's state counter and can have the very same options
-Q_A = "Allow Claude to read notes.txt?\n❯ 1. Yes\n  2. No\n"
-Q_B = "Allow Claude to run rm -rf ~/Projects?\n❯ 1. Yes\n  2. No\n"
-T_A = "Which files may Claude read?\n\n❯ 1. [ ] notes.txt\n  2. [ ] todo.md\n     Submit\n"
-T_B = T_A.replace("may Claude read?", "may Claude DELETE?")
+Q_A = "Allow agent to read notes.txt?\n❯ 1. Yes\n  2. No\n"
+Q_B = "Allow agent to run rm -rf ~/Projects?\n❯ 1. Yes\n  2. No\n"
+T_A = "Which files may agent read?\n\n❯ 1. [ ] notes.txt\n  2. [ ] todo.md\n     Submit\n"
+T_B = T_A.replace("may agent read?", "may agent DELETE?")
 qs = {"t": Q_A}
 srv.READONLY = False
 srv.need_host = lambda h: {"id": "gus", "machine": None, "kind": "local", "enabled": True}
-srv.get_agent = lambda host, pane: {"agent": "claude", "agent_status": "blocked", "state_change_seq": 7, "agent_session": {"value": "s1"}, "cwd": "/tmp/x"}
+srv.get_agent = lambda host, pane: {"agent": "agy", "agent_status": "blocked", "state_change_seq": 7, "agent_session": {"value": "s1"}, "cwd": "/tmp/x"}
 srv.read_tail = lambda host, pane, n, **k: qs["t"]
 sent_q2 = []
 srv.run_step = lambda host, pane, step: sent_q2.append(dict(step))
@@ -873,7 +817,7 @@ check("slow callers: afterwards a body is read again (the answer is a bad signat
 # ---- Batch 2 regression checks: multi cursor-on-free-row without text, plan_new_project/plan_wake guards, devices() lock, do_pair rate limit, READONLY upload, sends.jsonl 0600, bad URL, cli_revoke("")
 MULTI_ON_FREE = "Pick any\n\n  1. [ ] Alpha\n  2. [ ] Bravo\n❯ 3. [ ] Type something\n     Submit\n─────────\n  4. Chat about this\n"
 srv.read_tail = lambda host, pane, lines: MULTI_ON_FREE
-srv.get_agent = lambda host, pane: {"pane_id": pane, "agent_status": "blocked", "state_change_seq": 1, "cwd": "/x", "agent": "claude"}
+srv.get_agent = lambda host, pane: {"pane_id": pane, "agent_status": "blocked", "state_change_seq": 1, "cwd": "/x", "agent": "agy"}
 srv.READONLY = False
 pm = srv.build_plan({"host": "gus", "pane": "w1:p1", "kind": "multi", "picks": [1], "advance": True})
 steps_m = srv.PLANS[pm["nonce"]]["steps"]
@@ -885,7 +829,7 @@ for bad_new in ({"host": "gus", "name": "a\rb", "dir": "d"}, {"host": "gus", "na
     except srv.HerdrError as e: r_ok = e.code in ("bad_name", "bad_message")
     check(f"S2-06: plan_new_project rejects {bad_new}", r_ok)
 
-srv.get_agent = lambda host, pane: {"pane_id": pane, "agent_status": "idle", "state_change_seq": 1, "cwd": "/x", "agent": "claude"}
+srv.get_agent = lambda host, pane: {"pane_id": pane, "agent_status": "idle", "state_change_seq": 1, "cwd": "/x", "agent": "agy"}
 for bad_wake in ("hi\rrm -rf /", "hi\x03", "hi\x1b[A"):
     try: srv.plan_wake({"targets": [{"host": "gus", "pane": "w1:p1"}], "text": bad_wake}); w_ok = False
     except srv.HerdrError as e: w_ok = e.code == "bad_text"

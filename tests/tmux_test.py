@@ -257,7 +257,7 @@ check("S2-07: plan_wake refuses a tmux host with tmux_read_only", wake_refused)
 # fleet working count ignores readonly tmux panes; down tmux host does not hold fleet_watch
 srv.SNAP["hosts"] = [{"id": "gus", "kind": "local", "status": "ok", "counts": {"working": 0}},
                      {"id": "lab", "kind": "tmux", "status": "ok", "counts": {"working": 2}}]
-srv.SNAP["agents"] = [{"host": "lab", "pane": "w1:p1", "status": "working", "readonly": True, "label": "x", "project": "x", "agent": "claude", "seq": 1}]
+srv.SNAP["agents"] = [{"host": "lab", "pane": "w1:p1", "status": "working", "readonly": True, "label": "x", "project": "x", "agent": "agy", "seq": 1}]
 srv.SNAP["at"] = NOW
 q = srv.build_queue()
 check("S2-07: build_queue excludes readonly tmux panes from fleet.working", q["fleet"]["working"] == 0)

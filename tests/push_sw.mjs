@@ -13,7 +13,7 @@ if (!pw) { console.error('playwright not found: npm i -g playwright, or set PW_P
 const { chromium, devices } = pw;
 const BASE = process.env.SHEPR_TEST_BASE || 'http://localhost:8743', PUSH_PORT = 9988;
 const SERVER = new URL('../server.py', import.meta.url).pathname;
-const ENV = { ...process.env, SHEPR_STATE: process.env.SHEPR_STATE || '/tmp/claude-1000/shepr-state', SHEPR_URL: BASE,
+const ENV = { ...process.env, SHEPR_STATE: process.env.SHEPR_STATE || '/tmp/shepr-test-state', SHEPR_URL: BASE,
               HERDR_SOCKET_PATH: process.env.HERDR_SOCKET_PATH || '/home/pi/.config/herdr/sessions/hrtest/herdr.sock' };
 const res = []; const check = (n, c) => { res.push(!!c); console.log((c ? 'PASS ' : 'FAIL ') + n); };
 const got = [];
@@ -78,13 +78,13 @@ await p.evaluate((port) => {
 }, PUSH_PORT);
 await p.click('.tab[data-view=settings]'); await p.click('#setseg [data-seg=alerts]'); await p.waitForSelector('#notifycard');
 check('keys: the Notifications card offers to turn them on', !!(await p.$('#pushon')));
-await p.screenshot({ path: '/tmp/claude-1000/shots/n1-notify-card.png' });
+await p.screenshot({ path: '/tmp/shepr-test-shots/n1-notify-card.png' });
 await p.click('#pushon'); await p.waitForSelector('#notifycard .chk', { timeout: 8000 });
 const cfg = await p.evaluate(async () => { const S = window.shepr.S; return { c: S.push, key: window.__subKey }; });
 check('subscribing sends the host\'s VAPID key to the browser (65 bytes, uncompressed) and the host stores the subscription', cfg.key.length === 65 && cfg.key[0] === 4 && cfg.c.subscribed);
 check('the card then shows the five choices: "waiting on me" on, and finished, everything stopped, gone quiet and ran something risky off until asked for', (await p.$$eval('#notifycard .chk input', (n) => n.map((x) => x.checked))).join() === 'true,false,false,false,false'
   && /Everything has stopped/.test(await p.textContent('#notifycard')) && /gone quiet \(15 min/.test(await p.textContent('#notifycard')) && /ran something risky/.test(await p.textContent('#notifycard')));
-await p.screenshot({ path: '/tmp/claude-1000/shots/n2-notify-on.png' });
+await p.screenshot({ path: '/tmp/shepr-test-shots/n2-notify-on.png' });
 await p.click('#notifycard .chk:nth-of-type(2) input'); await p.waitForTimeout(500);
 check('turning on "finished" is saved on the host', (await p.evaluate(() => window.shepr.S.push.prefs)).done === true);
 got.length = 0;

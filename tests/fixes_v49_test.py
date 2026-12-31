@@ -3,8 +3,8 @@ herdr, tailscale and systemd are stubbed; a real server is started only on a fre
 Run: python3 tests/fixes_v49_test.py"""
 import functools, http.client, importlib.util, json, os, socket, stat, subprocess, sys, tempfile, threading, time
 os.environ["SHEPR_STATE"] = tempfile.mkdtemp()
-for _k in ("SHEPR_NEW_CMD", "SHEPR_CLAUDE_CMD", "SHEPR_CODEX_CMD", "SHEPR_PROJECTS", "SHEPR_PUSH_ALLOW", "SHEPR_READONLY", "SHEPR_SESSIONS",
-           "SHEPR_LOCAL_ONLY", "HERDR_SOCKET_PATH", "SHEPR_ALLOW_PROXY", "SHEPR_OWNER", "SHEPR_URL", "SHEPR_WATCH_FIXTURE"): os.environ.pop(_k, None)
+for _k in ("SHEPR_NEW_CMD", "SHEPR_CODEX_CMD", "SHEPR_PROJECTS", "SHEPR_PUSH_ALLOW", "SHEPR_READONLY", "SHEPR_SESSIONS",
+           "SHEPR_LOCAL_ONLY", "HERDR_SOCKET_PATH", "SHEPR_ALLOW_PROXY", "SHEPR_OWNER", "SHEPR_URL"): os.environ.pop(_k, None)
 here = os.path.dirname(os.path.abspath(__file__))
 SERVER = os.path.join(here, "..", "server.py")
 spec = importlib.util.spec_from_file_location("shepr_server", SERVER)
@@ -118,7 +118,7 @@ calls = []
 PANE = "\n".join(["line %d" % i for i in range(60)] + ["Do you want to proceed?", "❯ 1. Yes", "  2. No"])
 def fake_run(machine, args, timeout=10, want_json=True):
     calls.append(list(args))
-    if args[:2] == ["agent", "get"]: return {"result": {"agent": {"pane_id": args[2], "agent_status": state["st"], "state_change_seq": 1, "cwd": "/x/alpha", "agent": "claude"}}}
+    if args[:2] == ["agent", "get"]: return {"result": {"agent": {"pane_id": args[2], "agent_status": state["st"], "state_change_seq": 1, "cwd": "/x/alpha", "agent": "agy"}}}
     if args[:2] == ["agent", "read"]: return "\n".join(PANE.split("\n")[-int(args[args.index("--lines") + 1]):])
     raise srv.HerdrError("error", "not stubbed")
 state = {"st": "blocked"}
@@ -142,19 +142,14 @@ check("S14: a list or an object where a key name belongs is refused as a bad key
       and code_of(lambda: srv.build_plan({"kind": "keys", "host": "h", "pane": "w1:p1", "keys": [{"k": 1}]})) == "bad_keys")
 srv.run_herdr = real_herdr
 
-# ---- S8, S9, S13: files that are not what was expected
+# ---- S8: Codex session files that are not what was expected
 ch = tempfile.mkdtemp(); os.makedirs(os.path.join(ch, "sessions", "d"))
 open(os.path.join(ch, "sessions", "d", "a.jsonl"), "w").write("[1, 2, 3]\n")
 open(os.path.join(ch, "sessions", "d", "b.jsonl"), "w").write('"just a string"\n')
 open(os.path.join(ch, "sessions", "d", "c.jsonl"), "w").write(json.dumps({"type": "session_meta", "payload": {"cwd": "/x/alpha"}}) + "\n")
 srv.CODEX_HOME = ch; srv._codex_idx.update(t=0.0, map={}, cwd_of={})
 check("S8: Codex session files whose first line is not an object are skipped, and the good one is still found", srv.codex_last_active("/x/alpha") is not None)
-hh = tempfile.mkdtemp()
-open(os.path.join(hh, "history.jsonl"), "w").write('[1]\n"x"\n{"display": 5}\n{"display": "/deploy now"}\nnot json\n')
-srv.CLAUDE_HOME = hh
-check("S9: prompt history lines that are JSON but not what Claude Code writes are skipped", srv.recent_commands() == ["deploy"])
-srv.transcript_file = lambda a: os.path.join(hh, "gone.jsonl")
-check("S13: a session file that vanished between the look and the stat gives no time, not an error", srv.transcript_mtime({}) is None)
+check("S9: recent_commands returns empty list without reading external prompt histories", srv.recent_commands() == [])
 
 # ---- S10 + S16: push
 srv.PUSH["old"] = {"sub": {"endpoint": "https://web.push.apple.com/x"}, "t": 1}   # saved by a build that had no prefs at all

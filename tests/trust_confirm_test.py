@@ -1,7 +1,5 @@
-"""2026-11-21: (1) Claude Code's folder-trust prompt reads as idle to herdr, so it never reached the Queue and could not be answered;
-Shepr now reads an idle Claude's screen, shows the trust dialog as a blocked question, and (SHEPR_AUTOTRUST, on by default, Fred's word)
-presses the trust option itself, once, and nothing else. (2) A tap on a blocked dialog (a hook confirmation that sat 13 min) is no longer
-refused as "moved on" when only herdr's state counter moved and the same dialog is still on screen.
+"""Folder-trust prompt detection & auto-accept on Antigravity (agy) panes, plus blocked-dialog stability across
+state counter bumps when the same dialog remains on screen.
 Pure Python: no herdr, no network.   Run: python3 tests/trust_confirm_test.py"""
 import importlib.util, os, sys, tempfile
 here = os.path.dirname(os.path.abspath(__file__))
@@ -15,10 +13,10 @@ def check(name, cond):
     print(("PASS " if cond else "FAIL ") + name); ok = ok and bool(cond)
 
 TRUST = "\n".join(["", " Quick safety check: Is this a project you created or one you trust?", "", " /srv/work/newthing", "",
-                   " Claude Code'll be able to read, edit, and execute files here.", "",
+                   " The agent will be able to read, edit, and execute files here.", "",
                    " ❯ 1. Yes, I trust this folder", "   2. No, exit", "", " Enter to confirm · Esc to cancel"])
 TRUST_OLD = TRUST.replace("Quick safety check: Is this a project you created or one you trust?", "Do you trust the files in this folder?")
-PERM = "Allow Claude to run rm -rf ~/Projects?\n❯ 1. Yes\n  2. No\n"            # an ordinary permission dialog: never auto-answered
+PERM = "Allow agent to run rm -rf ~/Projects?\n❯ 1. Yes\n  2. No\n"            # an ordinary permission dialog: never auto-answered
 HOOK = ("Hook PreToolUse:Bash requires confirmation for this command:\n[PAI SECURITY] ⚠ Table destruction\n\n"
         " Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel · Tab to amend\n")
 
@@ -30,23 +28,23 @@ def fake_run(machine, args, **k):
     pressed.append(list(args)); return {}
 srv.run_herdr = fake_run
 srv.log_event = lambda *a, **k: None
-def idle(agent="claude", status="idle", seq=5):
+def idle(agent="agy", status="idle", seq=5):
     return {"pane_id": "w1:p1", "agent": agent, "agent_status": status, "state_change_seq": seq, "cwd": "/srv/work/newthing"}
 def reset():
     srv.TRUST_CACHE.clear(); srv.TRUST_SENT.clear(); pressed.clear()
 
-# ---- the dialog is seen, in both of Claude Code's wordings, and shown as a blocked question
+# ---- the dialog is seen, in both wordings, and shown as a blocked question
 for name, txt in (("new wording", TRUST), ("old wording", TRUST_OLD)):
     reset(); screen["t"] = txt; a = idle()
     m = srv.apply_trust(host, a)
-    check(f"trust ({name}): an idle Claude on the dialog is shown as blocked with its menu", bool(m) and a["agent_status"] == "blocked" and a["_ask"]["menu"] and a["_ask"]["n"] == 2)
+    check(f"trust ({name}): an idle agy on the dialog is shown as blocked with its menu", bool(m) and a["agent_status"] == "blocked" and a["_ask"]["menu"] and a["_ask"]["n"] == 2)
 reset(); screen["t"] = TRUST; a = idle(status="unknown"); srv.apply_trust(host, a)
 check("trust: an agent herdr calls unknown is read the same way", a["agent_status"] == "blocked")
 
-# ---- only that dialog, only a Claude, only an agent that is not already working or blocked
+# ---- only that dialog, only agy, only an agent that is not already working or blocked
 reset(); screen["t"] = PERM; a = idle(); m = srv.apply_trust(host, a)
 check("trust: an ordinary permission dialog on an idle pane is NOT taken for the trust prompt", m is None and a["agent_status"] == "idle")
-reset(); screen["t"] = TRUST; a = idle(agent="codex"); check("trust: only Claude Code's prompt, not another agent's", srv.apply_trust(host, a) is None)
+reset(); screen["t"] = TRUST; a = idle(agent="codex"); check("trust: only supported trust agent, not codex", srv.apply_trust(host, a) is None)
 reset(); a = idle(status="working"); check("trust: a working agent's screen is never read for it", srv.apply_trust(host, a) is None and pressed == [])
 reset(); screen["t"] = TRUST.replace("1. Yes, I trust this folder", "1. Yes, delete everything"); a = idle()
 check("trust: trust wording without a trusting option is not the trust prompt", srv.apply_trust(host, a) is None)
@@ -85,7 +83,7 @@ srv.run_herdr = fake_run
 srv.READONLY = False
 srv.need_host = lambda h: host
 state = {"seq": 7, "status": "blocked", "sess": "s1"}
-srv.get_agent = lambda h, pane: {"agent": "claude", "agent_status": state["status"], "state_change_seq": state["seq"], "agent_session": {"value": state["sess"]}, "cwd": "/tmp/x"}
+srv.get_agent = lambda h, pane: {"agent": "agy", "agent_status": state["status"], "state_change_seq": state["seq"], "agent_session": {"value": state["sess"]}, "cwd": "/tmp/x"}
 sent = []
 srv.run_step = lambda h, pane, step: sent.append(dict(step))
 def commit(before, after, body, **after_state):
@@ -113,15 +111,14 @@ r = commit("ready\n> ", "ready\n> ", {"kind": "text", "text": "hi"}, seq=9, stat
 check("a message to an idle agent whose counter moved is still refused", r == "moved_on" and sent == [])
 
 
-# ---- 2026-11-21, the screen Fred actually got: Claude Code draws the trust options WITHOUT numbers, "No, exit" first, cursor on it.
-# v52 only read numbered menus, so this was never seen and nothing was pressed.
+# ---- Unnumbered trust options ("No, exit" first, cursor on it)
 BARE = "\n".join(["─" * 60, " Accessing workspace:", "", " /srv/work/app", "",
                   " Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source",
                   " project, or work from your team). If not, take a moment to review what's in this folder first.", "",
-                  " Claude Code'll be able to read, edit, and execute files here.", "", " Security guide", "",
+                  " The agent will be able to read, edit, and execute files here.", "", " Security guide", "",
                   " ❯ No, exit", "   Yes, I trust this folder", "", " Enter to confirm · Esc to cancel"])
 m = srv.parse_menu(BARE)
-check("bare trust: Fred's real unnumbered dialog parses as a 2-option menu", bool(m) and [o["label"] for o in m["options"]] == ["No, exit", "Yes, I trust this folder"] and m["cur_idx"] == 0)
+check("bare trust: unnumbered dialog parses as a 2-option menu", bool(m) and [o["label"] for o in m["options"]] == ["No, exit", "Yes, I trust this folder"] and m["cur_idx"] == 0)
 check("bare trust: 'Security guide' is not taken for an option", m and all("Security" not in o["label"] for o in m["options"]))
 reset(); screen["t"] = BARE; a = idle(); mm = srv.apply_trust(host, a)
 check("bare trust: shown as blocked with its menu", bool(mm) and a["agent_status"] == "blocked" and a["_ask"]["n"] == 2)
@@ -131,27 +128,27 @@ reset(); screen["t"] = BARE.replace(" ❯ No, exit", "   No, exit").replace("   
 a = idle(); mm = srv.apply_trust(host, a); srv.auto_trust(host, a, mm, "x")
 check("bare trust auto: cursor already on Yes -> Enter only", pressed == [["pane", "send-keys", "w1:p1", "enter"]])
 # A herdr that calls the trust prompt BLOCKED: the poller's one read of a blocked pane does the auto-yes (no second read: S7 in fixes_v49)
-def poll_once(status, txt, agent="claude"):
-    reset(); screen["t"] = txt; reads = []; saved = (srv.run_herdr, srv.read_tail, srv.note_seen, srv.watch_local)
+def poll_once(status, txt, agent="agy"):
+    reset(); screen["t"] = txt; reads = []; saved = (srv.run_herdr, srv.read_tail, srv.note_seen)
     def fr(machine, args, **k):
         if args[:2] == ["agent", "list"]: return {"result": {"agents": [dict(idle(agent=agent, status=status))]}}
         if args[:2] == ["workspace", "list"]: return {"result": {"workspaces": []}}
         if args[:2] == ["pane", "list"]: return {"result": {"panes": []}}
         pressed.append(list(args)); return {}
     srv.run_herdr = fr; srv.read_tail = lambda h, pane, n, **k: (reads.append(pane), screen["t"])[1]
-    srv.note_seen = lambda *a, **k: None; srv.watch_local = lambda *a, **k: None
+    srv.note_seen = lambda *a, **k: None
     try: srv._poll_host(dict(host))
-    finally: srv.run_herdr, srv.read_tail, srv.note_seen, srv.watch_local = saved
+    finally: srv.run_herdr, srv.read_tail, srv.note_seen = saved
     return reads
 r = poll_once("blocked", BARE)
 check("poller: a herdr that calls it blocked still gets the auto-yes (down, Enter)", pressed == [["pane", "send-keys", "w1:p1", "down", "enter"]])
 check("poller: ...from ONE read of that pane", r == ["w1:p1"])
 poll_once("blocked", HOOK); check("poller: a blocked HOOK confirmation is never pressed", pressed == [])
 poll_once("blocked", PERM); check("poller: a blocked permission dialog is never pressed", pressed == [])
-poll_once("blocked", BARE, agent="codex"); check("poller: only Claude's trust prompt", pressed == [])
+poll_once("blocked", BARE, agent="codex"); check("poller: only supported trust agent", pressed == [])
 r = poll_once("idle", BARE)
 check("poller: the idle case (what herdr really says) presses it too", pressed == [["pane", "send-keys", "w1:p1", "down", "enter"]])
-check("bare: an idle Claude's empty-ish input line is never a menu", srv.parse_menu("done.\n\n─────\n ❯ fix the thing\n─────\n  ? for shortcuts") is None)
+check("bare: an idle agent's empty-ish input line is never a menu", srv.parse_menu("done.\n\n─────\n ❯ fix the thing\n─────\n  ? for shortcuts") is None)
 check("bare: an unnumbered list WITHOUT the trust wording is never a menu",
       srv.parse_menu(" Pick one\n ❯ Delete everything\n   Keep\n\n Enter to confirm · Esc to cancel") is None)
 check("bare: trust wording but no key hint at the bottom (old scrollback) is not a menu", srv.parse_menu(BARE + "\n\nlater output\n$ ") is None)

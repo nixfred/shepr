@@ -129,14 +129,14 @@ try {
     if (pane === 'w1:p1') {
       await new Promise((r) => setTimeout(r, 400));
       return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({
-        text: 'pane A text\nOpus 5.5 · high\n❯ 1. Yes\n  2. No\n',
-        agent: { host: 'hub', pane: 'w1:p1', status: 'blocked', agent: 'claude', seq: 1 },
+        text: 'pane A text\nGemini Pro · high\n❯ 1. Yes\n  2. No\n',
+        agent: { host: 'hub', pane: 'w1:p1', status: 'blocked', agent: 'agy', seq: 1 },
         menu: { current: 1, cur_idx: 0, multi: false, options: [{ n: 1, label: 'Yes', approves: true, checked: null, free: false }, { n: 2, label: 'No', approves: false, checked: null, free: false }] },
       }) });
     }
     return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({
-      text: 'pane B text\nSonnet 5.5 · medium\n',
-      agent: { host: 'hub', pane: 'w2:p1', status: 'done', agent: 'claude', seq: 2 },
+      text: 'pane B text\nGemini Flash · medium\n',
+      agent: { host: 'hub', pane: 'w2:p1', status: 'done', agent: 'agy', seq: 2 },
       menu: null,
     }) });
   });
@@ -148,8 +148,8 @@ try {
       { id: 'lab', kind: 'tmux', status: 'ok', counts: { idle: 1 } },
     ];
     S.q.agents = [
-      { host: 'hub', pane: 'w1:p1', status: 'blocked', agent: 'claude', wlabel: 'projA', project: 'projA', seq: 1 },
-      { host: 'hub', pane: 'w2:p1', status: 'done', agent: 'claude', wlabel: 'projB', project: 'projB', seq: 2 },
+      { host: 'hub', pane: 'w1:p1', status: 'blocked', agent: 'agy', wlabel: 'projA', project: 'projA', seq: 1 },
+      { host: 'hub', pane: 'w2:p1', status: 'done', agent: 'agy', wlabel: 'projB', project: 'projB', seq: 2 },
       { host: 'lab', pane: 'w1:p1', status: 'idle', agent: 'tmux', readonly: true, wlabel: 'work', project: 'work', seq: null },
     ];
     window.shepr.paintMain();
@@ -163,10 +163,8 @@ try {
   const afterSwitch = await page.evaluate(() => ({
     tail: document.getElementById('tail').textContent,
     optsHidden: document.getElementById('optrow').hidden,
-    model: window.shepr.currentModel(),
   }));
   check('WEB-01: rapid session switch loads new session and ignores slow previous response', /pane B text/.test(afterSwitch.tail) && afterSwitch.optsHidden);
-  check('WEB-06: currentModel() detects Sonnet·medium from S.tailText', afterSwitch.model && afterSwitch.model.model === 'sonnet' && afterSwitch.model.effort === 'medium');
 
   const footer = {text:'Session output\n▸ ~/project │ ● Ready │ GPT-6 · high │ ctx ■□□ 33%\nWorkspace │ hooks 4/4 │ weekly 85% left',
     agent:{host:'hub',pane:'w2:p1',agent:'codex',status:'idle',title:'Example',cwd:'/project'}};
@@ -200,7 +198,7 @@ try {
       {n:2,label:'Update the question viewer', detail:'Show the full question and every answer.',checked:true},
       {n:3,label:'Type something',free:true,checked:false}]};
   const questionRoute = route => route.fulfill({json:{text:'terminal context',menu,
-    agent:{host:'hub',pane:'w1:p1',agent:'claude',status:'blocked',seq:4}}});
+    agent:{host:'hub',pane:'w1:p1',agent:'agy',status:'blocked',seq:4}}});
   await page.route('**/api/pane*', questionRoute);
   await page.click('#dprev');
   await page.waitForSelector('#optrow .tog');
@@ -264,7 +262,7 @@ try {
   const tmuxComposeHidden = await page.evaluate(() => document.getElementById('compose').hidden && document.getElementById('optrow').hidden && document.getElementById('keyrow').hidden);
   check('WEB-01: read-only tmux pane keeps compose/opts/keys hidden even after /api/pane error', tmuxComposeHidden);
 
-  // ---- WEB-14: .navrow #dtime visible alongside Sonnet·medium + #dchanges at 390px, and Settings tabs fit 320px
+  // ---- WEB-14: .navrow #dtime visible alongside #dchanges at 390px, and Settings tabs fit 320px
   await page.click('#dprev');
   await page.waitForFunction(() => /pane B text/.test(document.getElementById('tail').textContent), null, { timeout: 5000 });
   const navFit = await page.evaluate(() => {
@@ -272,7 +270,7 @@ try {
     const nr = document.querySelector('.navrow').getBoundingClientRect();
     return { dtW: dt.width, overflow: document.querySelector('.navrow').scrollWidth > nr.width + 1 };
   });
-  check('WEB-14: #dtime remains visible (>= 30px) in .navrow with model chip + changes button', navFit.dtW >= 30 && !navFit.overflow);
+  check('WEB-14: #dtime remains visible (>= 30px) in .navrow with changes button', navFit.dtW >= 30 && !navFit.overflow);
 
   // ---- WEB-02: Attach sheet cancel via #shade revokes URL and aborts in-flight upload; WEB-07 toast above sheet
   let uploadResolve;
@@ -353,25 +351,6 @@ try {
   });
   check('WEB-10: New project host selector omits read-only tmux hosts', npCheck.opts.join(',') === 'hub,vic');
   check('WEB-05: Existing folder falls back to S.q.host when S.hello is null', /0 folders/.test(npCheck.exText));
-
-  // ---- WEB-11: fetchBurn(true) supersedes slow span request cleanly
-  await page.route('**/api/burn*', async (route) => {
-    const sp = new URL(route.request().url()).searchParams.get('span');
-    if (sp === '1h') await new Promise((r) => setTimeout(r, 350));
-    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({
-      available: true, ready: true, span: sp, span_s: 3600, host: 'hub', rows: [], sessions: 0, replies: 0, out: 0, ctx: 0, series: [], models: {}, now: NOW,
-    }) });
-  });
-  const burnSpan = await page.evaluate(async () => {
-    window.shepr.BURN.span = '1h';
-    window.shepr.fetchBurn(true);
-    await new Promise((r) => setTimeout(r, 40));
-    window.shepr.BURN.span = '24h';
-    window.shepr.fetchBurn(true);
-    await new Promise((r) => setTimeout(r, 450));
-    return window.shepr.BURN.data && window.shepr.BURN.data.span;
-  });
-  check('WEB-11: rapid fetchBurn span switch supersedes slow earlier request', burnSpan === '24h');
 
   // ---- WEB-15: catchUpCard with note-only risk (risk: 1, risk_danger: 0) renders a chip
   const cuChips = await page.evaluate(() => {

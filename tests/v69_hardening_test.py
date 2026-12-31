@@ -70,7 +70,7 @@ try:
     stripped_s = srv._strip_tmux_splits(shifted)
     check("_strip_tmux_splits: cuts cleanly at split_col+1 divider without leaving right pane", "right shifted" not in stripped_s and "0123456789X" in stripped_s, stripped_s)
 
-    # 5. pane_view does ONE read_tail on idle/done Claude/agy AND populates wlabel from HOST_WS_CACHE
+    # 5. pane_view does ONE read_tail on idle/done agy AND populates wlabel from HOST_WS_CACHE
     orig_run, orig_tail = srv.run_herdr, srv.read_tail
     try:
         reads = []
@@ -84,7 +84,7 @@ try:
         srv.run_herdr, srv.read_tail = orig_run, orig_tail
 
     # 6. _poll_host caches workspace map across transient workspace list failure (multi-tab doesn't explode)
-    orig_run, orig_tail, orig_note, orig_watch = srv.run_herdr, srv.read_tail, srv.note_seen, srv.watch_local
+    orig_run, orig_tail, orig_note = srv.run_herdr, srv.read_tail, srv.note_seen
     try:
         ws_fail = {"on": False}
         config = os.path.join(tmp_state, "pinned.json")
@@ -96,12 +96,12 @@ try:
         spaces = [{"workspace_id": "w1", "label": "Proj", "active_tab_id": "w1:t1", "agent_status": "idle"},
                   {"workspace_id": "w2", "label": None, "agent_status": "unknown"},
                   {"workspace_id": "w3", "label": "Regular", "agent_status": "unknown"}]
-        watch_seen = []
+        seen_counts = []
         def fake_poll_herdr(m, args, **k):
             if args[:2] == ["agent", "list"]:
                 return {"result": {"agents": [
-                    {"pane_id": "w1:p1", "workspace_id": "w1", "tab_id": "w1:t1", "agent": "claude", "agent_status": "idle", "state_change_seq": 10},
-                    {"pane_id": "w1:p2", "workspace_id": "w1", "tab_id": "w1:t2", "agent": "claude", "agent_status": "idle", "state_change_seq": 2},
+                    {"pane_id": "w1:p1", "workspace_id": "w1", "tab_id": "w1:t1", "agent": "agy", "agent_status": "idle", "state_change_seq": 10},
+                    {"pane_id": "w1:p2", "workspace_id": "w1", "tab_id": "w1:t2", "agent": "agy", "agent_status": "idle", "state_change_seq": 2},
                 ]}}
             if args[:2] == ["workspace", "list"]:
                 if ws_fail["on"]:
@@ -114,8 +114,7 @@ try:
             raise AssertionError(args)
         srv.run_herdr = fake_poll_herdr
         srv.read_tail = lambda h, p, n, **k: "idle\n> "
-        srv.note_seen = lambda *a, **k: None
-        srv.watch_local = lambda host, ags, ws, now, **k: watch_seen.append(len(ags))
+        srv.note_seen = lambda host, ags, now, ws=None, **k: seen_counts.append(len(ags))
         h = {"id": "hub", "machine": None, "kind": "local", "enabled": True}
         _, ag1, ws1, _ = srv._poll_host(h)
         check("VIP matches trimmed label and workspace id, ignores missing projects",
@@ -123,7 +122,7 @@ try:
         ws_fail["on"] = True
         _, ag2, ws2, _ = srv._poll_host(h)
         check("_poll_host: preserves cached workspace map & tab collapse on transient workspace list failure",
-              len(ag1) == 1 and len(ag2) == 1 and ws2.get("w1") == "Proj" and watch_seen == [2, 2], (ag1, ag2, ws2, watch_seen))
+              len(ag1) == 1 and len(ag2) == 1 and ws2.get("w1") == "Proj" and seen_counts == [2, 2], (ag1, ag2, ws2, seen_counts))
         srv._poll_and_publish(h)
         sample = srv.HOST_SNAP["hub"]
         check("VIP survives transient failure once per project, asleep VIP is not an agent",
@@ -200,7 +199,7 @@ try:
             os.environ.pop("HERDR_PLUGIN_CONFIG_DIR", None)
         else:
             os.environ["HERDR_PLUGIN_CONFIG_DIR"] = prev_dir
-        srv.run_herdr, srv.read_tail, srv.note_seen, srv.watch_local = orig_run, orig_tail, orig_note, orig_watch
+        srv.run_herdr, srv.read_tail, srv.note_seen = orig_run, orig_tail, orig_note
 
     # 7. _asleep_host skips remote tmux workspaces and prefers active_tab_id; plan_wake & _agent_dir reject _pane_only
     orig_run, orig_need, orig_get = srv.run_herdr, srv.need_host, srv.get_agent
@@ -283,31 +282,13 @@ try:
     check("keep-alive: IDLE_SECS >= 120, FIRST_SECS >= 20, KEEP_HINT_S < IDLE_SECS",
           srv.IDLE_SECS >= 120 and srv.FIRST_SECS >= 20 and srv.KEEP_HINT_S < srv.IDLE_SECS)
 
-    # 11. watch.py streaming chunk dedup keeps final/largest output_tokens
+    # 11. watch.py risk scanner flags dangerous commands cleanly
     spec_w = importlib.util.spec_from_file_location("shepr_watch_v69", os.path.join(root, "watch.py"))
     wmod = importlib.util.module_from_spec(spec_w)
     spec_w.loader.exec_module(wmod)
-    wdir = tempfile.mkdtemp(prefix="shepr-w69-")
-    try:
-        pdir = os.path.join(wdir, "projects", "-tmp-x")
-        os.makedirs(pdir, exist_ok=True)
-        now = 1_900_000_000.0
-        iso = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(now - 60))
-        fp = os.path.join(pdir, "sess1.jsonl")
-        with open(fp, "w") as f:
-            for out_tok in (1, 12, 450):
-                f.write(json.dumps({
-                    "type": "assistant", "timestamp": iso, "cwd": "/tmp/x",
-                    "message": {"id": "msg_stream_1", "model": "claude-sonnet-5-5",
-                                "usage": {"output_tokens": out_tok, "input_tokens": 100}, "content": []}
-                }) + "\n")
-        os.utime(fp, (now, now))
-        wt = wmod.Watch(wdir, clock=lambda: now)
-        wt.refresh()
-        check("watch.py: streaming chunks with same message.id keep max output_tokens (450, counted once)",
-              len(wt.msgs) == 1 and wt.msgs[0][3] == 450, wt.msgs)
-    finally:
-        shutil.rmtree(wdir, ignore_errors=True)
+    check("watch.py: risk_scan flags force push and ignores quoted mention",
+          wmod.risk_scan("git push --force origin main") == ("danger", "force push")
+          and wmod.risk_scan("git commit -m 'git push --force'") is None)
 
     # 12. live.py preserves in-memory tokens on corrupt live.json
     spec_l = importlib.util.spec_from_file_location("shepr_live_v69", os.path.join(root, "live.py"))
@@ -402,8 +383,8 @@ Promise.resolve(responded).then(async (res) => {
     check("S3: empty ws_active_tab still collapses per workspace by natural pane_id (p2 < p10)",
           [a["pane_id"] for a in no_tabs_map] == ["wY:p2"], no_tabs_map)
 
-    # S5/S6/S8: note_seen + watch_local do not re-arm quiet push for hidden panes or false-answer on seq-only bump
-    srv.STATE["seen"].clear(); srv.STATE["hosts"].clear(); srv.WORKING.clear(); srv.QUIET_TOLD.clear(); srv.PUSH_EVENTS.clear()
+    # S5/S6/S8: note_seen does not false-answer on seq-only bump
+    srv.STATE["seen"].clear(); srv.STATE["hosts"].clear(); srv.WORKING.clear(); srv.PUSH_EVENTS.clear()
     lh = {"id": "loc", "kind": "local", "machine": None}
     t_now = 1_900_000_000.0
     srv.STATE["hosts"]["loc"] = {"watching_since": t_now - 60, "last_ok": t_now - 10}
@@ -441,43 +422,6 @@ Promise.resolve(responded).then(async (res) => {
     # S10: _GIT_NO_ALIAS disables alias.status/diff/log/rev-parse/config
     check("S10: _GIT_NO_ALIAS blocks all read-path git aliases",
           all(f"alias.{k}=" in srv._GIT_NO_ALIAS for k in ("status", "diff", "log", "rev-parse", "config")))
-
-    # S11/S12: watch.py rebuilds _msg_idx across _prune and detects same-size inode replacement
-    wdir2 = tempfile.mkdtemp(prefix="shepr-w71-")
-    try:
-        pdir2 = os.path.join(wdir2, "projects", "-tmp-y")
-        os.makedirs(pdir2, exist_ok=True)
-        now2 = 1_900_000_000.0
-        iso2 = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(now2 - 30))
-        fp2 = os.path.join(pdir2, "sess2.jsonl")
-        with open(fp2, "w") as f:
-            f.write(json.dumps({"type": "assistant", "timestamp": iso2, "cwd": "/tmp/y",
-                                "message": {"id": "msg_cross_pass", "model": "claude-sonnet-5-5",
-                                            "usage": {"output_tokens": 10, "input_tokens": 50}, "content": []}}) + "\n")
-        os.utime(fp2, (now2, now2))
-        wt2 = wmod.Watch(wdir2, clock=lambda: now2)
-        wt2.refresh()   # calls _prune()
-        with open(fp2, "a") as f:
-            f.write(json.dumps({"type": "assistant", "timestamp": iso2, "cwd": "/tmp/y",
-                                "message": {"id": "msg_cross_pass", "model": "claude-sonnet-5-5",
-                                            "usage": {"output_tokens": 999, "input_tokens": 50}, "content": []}}) + "\n")
-        os.utime(fp2, (now2 + 1, now2 + 1))
-        wt2.refresh()
-        check("S11: watch.py streaming reply crossing _prune() pass updates to 999 tokens",
-              len(wt2.msgs) == 1 and wt2.msgs[0][3] == 999, wt2.msgs)
-        # Atomic same-size inode replacement
-        fp2_tmp = fp2 + ".new"
-        with open(fp2_tmp, "w") as f:
-            f.write(json.dumps({"type": "assistant", "timestamp": iso2, "cwd": "/tmp/y",
-                                "message": {"id": "msg_new_inode", "model": "claude-sonnet-5-5",
-                                            "usage": {"output_tokens": 777, "input_tokens": 50}, "content": []}}) + "\n" * 400)
-        os.replace(fp2_tmp, fp2)
-        os.utime(fp2, (now2 + 2, now2 + 2))
-        wt2.refresh()
-        check("S12: watch.py detects larger/same-size inode replacement and parses new message",
-              any(m[3] == 777 for m in wt2.msgs), wt2.msgs)
-    finally:
-        shutil.rmtree(wdir2, ignore_errors=True)
 
     # S14/S15/S16 + Talk checks
     check("S15: app.js has publishedPane workspace resolver", "function publishedPane(host, pane)" in app_js)
